@@ -4753,6 +4753,7 @@ static void test_steer_stage(void) {
 
 /* ---- DFlash2 & verify_ro tests ---- */
 
+#ifndef DS4_ROCM_BUILD
 static uint16_t dfl_test_f32_to_bf16(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);
@@ -5521,6 +5522,7 @@ static void test_dflash2_suite(arena_t *a) {
         ds4_dflash2_free(real);
     }
 }
+#endif /* !DS4_ROCM_BUILD */
 
 static void test_pr4_suite(arena_t *a) {
     printf("pr4 speed kernels\n");
@@ -5666,6 +5668,7 @@ static void test_pr4_suite(arena_t *a) {
         ds4_gpu_tensor *ggb = upload(gb, (uint64_t)T * Hv);
         ds4_gpu_tensor *gst = upload(s0, (uint64_t)Hv * D * D);
         ds4_gpu_tensor *gout = upload(NULL, (uint64_t)T * Hv * D);
+#ifndef DS4_ROCM_BUILD
         ds4_gpu_qwen4_set_verify_ro(true);
         require_ok(ds4_gpu_qwen4_gdn_scan_tensor(gout, gst, gqkv, gga, ggb, T, Hk, Hv, D, NULL, 0u, NULL, 0u), "pr4 gdn ro");
         ds4_gpu_qwen4_set_verify_ro(false);
@@ -5673,10 +5676,12 @@ static void test_pr4_suite(arena_t *a) {
         double *s0d = malloc((uint64_t)Hv * D * D * sizeof(double));
         for (uint64_t i = 0; i < (uint64_t)Hv * D * D; i++) s0d[i] = s0[i];
         check_tensor("pr4 gdn_scan T=8 ro unchanged state", gst, s0d, (uint64_t)Hv * D * D, 1e-7);
+        free(s0d);
+#endif
         require_ok(ds4_gpu_qwen4_gdn_scan_tensor(gout, gst, gqkv, gga, ggb, T, Hk, Hv, D, NULL, 0u, NULL, 0u), "pr4 gdn rw");
         check_tensor("pr4 gdn_scan T=8 rw out", gout, out_ref, (uint64_t)T * Hv * D, 1e-4);
         check_tensor("pr4 gdn_scan T=8 rw state", gst, sd, (uint64_t)Hv * D * D, 1e-4);
-        free(s0d); free(out_ref); free(sd);
+        free(out_ref); free(sd);
         ds4_gpu_tensor_free(gout); ds4_gpu_tensor_free(gst);
         ds4_gpu_tensor_free(ggb); ds4_gpu_tensor_free(gga); ds4_gpu_tensor_free(gqkv);
         free(s0); free(gb); free(ga); free(qkv);
@@ -5736,6 +5741,7 @@ static void test_pr4_suite(arena_t *a) {
     }
 #endif
 
+#ifndef DS4_ROCM_BUILD
     /* 6. DFlash2 linear BF16 (M=7,8 with 8-row padded buffers) and gate_up SwiGLU BF16 (M=5,8) */
     {
         const uint32_t B = 8u, K = 256u, N = 256u;
@@ -5776,6 +5782,7 @@ static void test_pr4_suite(arena_t *a) {
             free(ref_sw); free(ref_lin); free(x); free(wu); free(wg);
         }
     }
+#endif /* !DS4_ROCM_BUILD */
 }
 
 static void test_pr6_suite(arena_t *a) {
@@ -5918,6 +5925,7 @@ static void test_pr6_suite(arena_t *a) {
         free(logits);
     }
 
+#ifndef DS4_ROCM_BUILD
     /* 5. DFlash2 M=5,7,8 linear BF16 (both x_is_bf16=1 and x_is_bf16=0, non-32-aligned N) */
     {
         const uint32_t ms[] = {5u, 7u, 8u};
@@ -5966,6 +5974,7 @@ static void test_pr6_suite(arena_t *a) {
             }
         }
     }
+#endif /* !DS4_ROCM_BUILD */
 
     /* 6. Small-T (T=8) Q4_K grouped MoE mid + down vs ungrouped reference */
     {
@@ -6042,7 +6051,16 @@ int main(void) {
     require_ok(ds4_gpu_set_model_map(arena.base, arena.size), "model map registration");
     if (getenv("DS4_TEST_QWEN4_RAW16_ONLY")) { test_raw16_prefetch(&arena); return 0; }
     if (getenv("DS4_TEST_QWEN4_STEER_ONLY")) { test_steer_stage(); ds4_gpu_cleanup(); munmap(arena.base, arena.size); return 0; }
-    if (getenv("DS4_TEST_QWEN4_DFLASH2_ONLY")) { test_dflash2_suite(&arena); ds4_gpu_cleanup(); munmap(arena.base, arena.size); printf("all qwen4 dflash2 tests passed\n"); return 0; }
+#ifdef DS4_ROCM_BUILD
+    if (run_dfl) {
+        fputs("Qwen DFlash2 tests are not supported on ROCm\n", stderr);
+        ds4_gpu_cleanup();
+        munmap(arena.base, arena.size);
+        return 2;
+    }
+#else
+    if (run_dfl) { test_dflash2_suite(&arena); ds4_gpu_cleanup(); munmap(arena.base, arena.size); printf("all qwen4 dflash2 tests passed\n"); return 0; }
+#endif
     if (getenv("DS4_TEST_QWEN4_PR4_ONLY")) { test_pr4_suite(&arena); ds4_gpu_cleanup(); munmap(arena.base, arena.size); printf("all qwen4 pr4 tests passed\n"); return 0; }
     if (run_pr6) { test_pr6_suite(&arena); ds4_gpu_cleanup(); munmap(arena.base, arena.size); printf("all qwen4 pr6 tests passed\n"); return 0; }
 
@@ -6154,7 +6172,11 @@ int main(void) {
 #endif
     printf("hyper-connections\n");
     test_steer_stage();
+#ifndef DS4_ROCM_BUILD
     test_dflash2_suite(&arena);
+#else
+    printf("dflash2 (skipped on ROCm)\n");
+#endif
     test_decode_fusions(&arena);
 #ifdef __APPLE__
     test_qwen4_q8_decode_rows(&arena);

@@ -2511,7 +2511,12 @@ extern "C" int ds4_gpu_qwen4_steer_stage_tensor(
 extern "C" void ds4_gpu_qwen4_set_verify_ro(bool on) { (void)on; }
 extern "C" int ds4_gpu_qwen4_copy_f32_tensor(
         ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint64_t n_floats) {
-    (void)dst; (void)src; (void)n_floats; return 0;
+    using namespace qwen4_rocm;
+    if (!n_floats) return 1;
+    const uint64_t bytes = n_floats * sizeof(float);
+    if (!tensor(dst, bytes) || !tensor(src, bytes)) return 0;
+    return cuda_ok(cudaMemcpyAsync(dst->ptr, src->ptr, bytes, cudaMemcpyDeviceToDevice, 0),
+                   "Qwen copy_f32") ? 1 : 0;
 }
 extern "C" int ds4_gpu_qwen4_hist_advance_tensor(
         ds4_gpu_tensor *hist, const ds4_gpu_tensor *rows, uint32_t n_commit, uint32_t C, uint32_t H) {

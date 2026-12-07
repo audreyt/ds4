@@ -1277,6 +1277,7 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
             cfg->engine.tp.role == DS4_TP_LEADER ||
             getenv("DS4_CLI_FORCE_SESSION") != NULL ||
             cfg->gen.sampling.temperature > 0.0f || cfg->gen.sampling.presence_penalty != 0.0f ||
+            cfg->opencc != NULL ||
             ds4_engine_mtp_draft_tokens(engine) > 1) {
             /* TP leaders always drive the session path: the sync/eval
              * mirroring that keeps the worker in lockstep lives there.

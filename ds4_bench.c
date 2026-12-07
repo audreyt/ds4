@@ -396,7 +396,10 @@ static bench_config parse_options(int argc, char **argv) {
         fprintf(stderr, "ds4-bench: --dspark requires --mtp-model FILE\n");
         exit(2);
     }
-    if ((c.dspark || c.dflash2_path != NULL) && c.teacher_forced_decode) {
+    const char *env_dflash2 = getenv("DS4_DFLASH2");
+    const bool dflash2_enabled = (c.dflash2_path && c.dflash2_path[0]) ||
+                                 (env_dflash2 && env_dflash2[0]);
+    if ((c.dspark || dflash2_enabled) && c.teacher_forced_decode) {
         fprintf(stderr,
                 "ds4-bench: speculative decoding cannot be combined with "
                 "--teacher-forced-decode\n");
