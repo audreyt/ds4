@@ -82059,6 +82059,17 @@ int ds4_session_copy_logits(ds4_session *s, float *out, int cap) {
     return (int)DS4_N_VOCAB;
 }
 
+int ds4_session_read_logits_at(const ds4_session *s, const int *token_ids, int count, float *out) {
+    if (!s || !s->logits || count < 0 || (count > 0 && (!token_ids || !out))) return -1;
+    for (int i = 0; i < count; i++) {
+        if (token_ids[i] < 0 || token_ids[i] >= (int)DS4_N_VOCAB) return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        out[i] = s->logits[token_ids[i]];
+    }
+    return count;
+}
+
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n) {
     if (!s || !logits || n != (int)DS4_N_VOCAB) return 1;
     memcpy(s->logits, logits, (size_t)DS4_N_VOCAB * sizeof(s->logits[0]));

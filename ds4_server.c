@@ -7149,13 +7149,17 @@ static void append_cors_headers(buf *h) {
         "Access-Control-Allow-Headers: *\r\n");
 }
 
-static bool http_response(int fd, bool enable_cors, int code, const char *type, const char *body) {
+static bool http_response_with_headers(int fd, bool enable_cors, int code, const char *type,
+                                       const char *extra_headers, const char *body) {
     const char *reason = code == 200 ? "OK" :
                          code == 204 ? "No Content" :
                          code == 400 ? "Bad Request" :
                          code == 404 ? "Not Found" :
                          code == 409 ? "Conflict" :
-                         code == 500 ? "Internal Server Error" : "Error";
+                         code == 422 ? "Unprocessable Entity" :
+                         code == 500 ? "Internal Server Error" :
+                         code == 503 ? "Service Unavailable" :
+                         code == 529 ? "Overloaded" : "Error";
     const size_t body_len = body ? strlen(body) : 0;
     buf h = {0};
     buf_printf(&h,
@@ -7167,12 +7171,17 @@ static bool http_response(int fd, bool enable_cors, int code, const char *type, 
         buf_puts(&h, type);
         buf_puts(&h, "\r\n");
     }
+    if (extra_headers && extra_headers[0]) buf_puts(&h, extra_headers);
     if (enable_cors) append_cors_headers(&h);
     buf_puts(&h, "Connection: close\r\n\r\n");
     bool ok = send_all(fd, h.ptr, h.len);
     if (ok && body_len) ok = send_all(fd, body, body_len);
     buf_free(&h);
     return ok;
+}
+
+static bool http_response(int fd, bool enable_cors, int code, const char *type, const char *body) {
+    return http_response_with_headers(fd, enable_cors, code, type, NULL, body);
 }
 
 static bool http_error(int fd, bool enable_cors, int code, const char *msg) {
@@ -10607,6 +10616,14 @@ struct server {
     FILE *trace;
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
+    /* /v1/systemone and /v1/clairic slot table and shared-prefix snapshot cache */
+    bool sys1_slots_ready;
+    int sys1_slot_count;
+    int sys1_slot_ids[255];
+    char sys1_slot_labels[255][4];
+    ds4_session_snapshot sys1_prefix_snap;
+    ds4_tokens sys1_prefix_tokens;
+    bool sys1_prefix_valid;
 };
 
 static void server_inference_lock(server *s) {
@@ -10642,9 +10659,13 @@ static bool server_encode_image(server *s, const server_image_input *input,
 /* Jobs are stack-owned by the client thread.  A resident-slot worker signals
  * completion after it has written the response, so request data and the socket
  * remain valid without heap-allocating per-request job objects. */
+typedef void (*server_custom_job_fn)(server *s, server_slot *slot, job *j);
+
 struct job {
     int fd;
     request req;
+    server_custom_job_fn custom_fn;
+    void *custom_ud;
     bool done;
     bool cancelled;
     pthread_mutex_t mu;
@@ -15243,7 +15264,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     pthread_mutex_unlock(&s->model_mu);
 
     ds4_session_set_cancel(slot->session, job_cancelled, j);
-    if (!job_cancelled(j)) generate_job_inner(s, slot, j);
+    if (!job_cancelled(j)) {
+        if (j->custom_fn) j->custom_fn(s, slot, j);
+        else generate_job_inner(s, slot, j);
+    }
     ds4_session_set_cancel(slot->session, NULL, NULL);
 
     pthread_mutex_lock(&s->model_mu);
@@ -15265,7 +15289,7 @@ static bool live_state_contains_all(const live_tool_state *state,
  * the request has no resident binding. A missing binding is intentionally not
  * treated as ineligible: generate_job() then emits the existing 409 response. */
 static int job_required_slot_locked(server *s, const job *j) {
-    if (!s || !j) return -1;
+    if (!s || !j || j->custom_fn) return -1;
     const request *r = &j->req;
     for (int i = 0; i < s->slot_count; i++) {
         server_slot *slot = &s->slots[i];
@@ -15325,7 +15349,7 @@ static int job_slot_score(server *s, server_slot *slot, const job *j,
     const int live = slot->session &&
                      ds4_session_checkpoint_valid(slot->session)
                      ? ds4_session_pos(slot->session) : 0;
-    const int reuse = slot_probe_reuse_locked(s, slot, &j->req).reuse_tokens;
+    const int reuse = j->custom_fn ? 0 : slot_probe_reuse_locked(s, slot, &j->req).reuse_tokens;
     if (reuse > 0) return reuse;
     if (live == 0) return 0;
     const time_t idle = now > slot->last_used ? now - slot->last_used : 0;
@@ -15764,6 +15788,10 @@ static void wait_for_job_or_disconnect(server *s, job *j) {
     pthread_mutex_unlock(&j->mu);
 }
 
+#define DS4_SYSTEMONE_IMPLEMENTATION
+#include "ds4_systemone.inc"
+#undef DS4_SYSTEMONE_IMPLEMENTATION
+
 static bool server_try_handle_parity_route(server *s, int fd, const http_request *hr) {
     if (!strcmp(hr->method, "GET") && !strcmp(hr->path, "/health")) {
         return http_response(fd, s ? s->enable_cors : false, 200,
@@ -15821,6 +15849,11 @@ static void *client_main(void *arg) {
     }
 
     if (server_try_handle_parity_route(s, fd, &hr)) {
+        http_request_free(&hr);
+        goto done;
+    }
+
+    if (server_try_handle_systemone_route(s, fd, &hr)) {
         http_request_free(&hr);
         goto done;
     }
@@ -16071,6 +16104,7 @@ static void server_close_resources(server *s) {
     kv_cache_close(&s->kv);
     tool_memory_free(&s->tool_mem);
     server_image_cache_clear(&s->image_cache);
+    sys1_snapshot_cache_clear(s);
     for (int i = 0; i < s->slot_count; i++) {
         server_slot *slot = &s->slots[i];
         live_tool_state_free(&slot->responses_live);
@@ -23906,6 +23940,10 @@ static void test_pr2_parity_features(void) {
     }
 }
 
+#define DS4_SYSTEMONE_TESTS
+#include "ds4_systemone.inc"
+#undef DS4_SYSTEMONE_TESTS
+
 void ds4_server_unit_tests_run(void) {
     test_deepseek41_server_stream();
     test_deepseek41_server_tools();
@@ -24079,6 +24117,7 @@ void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
     test_pr2_parity_features();
+    test_systemone_clairic_suite();
 }
 
 #ifndef DS4_SERVER_TEST_NO_MAIN
