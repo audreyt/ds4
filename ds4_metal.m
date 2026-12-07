@@ -4771,7 +4771,17 @@ void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
 uint64_t ds4_gpu_recommended_working_set_size(void) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!g_device) return 0;
-    return (uint64_t)[g_device recommendedMaxWorkingSetSize];
+    uint64_t actual = (uint64_t)[g_device recommendedMaxWorkingSetSize];
+    const char *cap_env = getenv("DS4_METAL_MAX_WORKING_SET_MB");
+    if (cap_env && cap_env[0]) {
+        char *end = NULL;
+        unsigned long long mb = strtoull(cap_env, &end, 10);
+        if (end && end != cap_env && *end == '\0' && mb > 0) {
+            uint64_t cap = (uint64_t)mb * 1024ull * 1024ull;
+            if (cap < actual) return cap;
+        }
+    }
+    return actual;
 }
 
 static int ds4_gpu_model_map_log_enabled(void) {

@@ -1145,7 +1145,11 @@ static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t pre
     const uint64_t state = (uint64_t)n_linear *
         (v_dim * DS4_N_LIN_HEAD_DIM + (DS4_N_LIN_CONV - 1u) * conv_dim) +
         (uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * hc_dim;
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    const uint64_t attn_part = (uint64_t)DS4_DFLASH2_BLOCK_SIZE * (uint64_t)DS4_N_HEAD * 64u * (2u + DS4_N_HEAD_DIM);
+#else
     const uint64_t attn_part = 3u * (uint64_t)DS4_N_HEAD * 64u * (2u + DS4_N_HEAD_DIM);
+#endif
     /* GPU + host logits, session logits/probabilities, and four verify
      * rows. Predictor vocabulary subsets and optional steering are extra
      * model allocations, not graph workspace. */
@@ -60904,7 +60908,11 @@ static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint
     QWEN4_ALLOC(vp, T * kv_dim);
     QWEN4_ALLOC(iq, T * iq_dim);
     QWEN4_ALLOC(ik, T * DS4_N_INDEXER_HEAD_DIM);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    QWEN4_ALLOC(attn_part, ds4_gpu_qwen4_attn_part_floats(DS4_DFLASH2_BLOCK_SIZE, DS4_N_HEAD, DS4_N_HEAD_DIM));
+#else
     QWEN4_ALLOC(attn_part, ds4_gpu_qwen4_attn_part_floats(3u, DS4_N_HEAD, DS4_N_HEAD_DIM));
+#endif
     QWEN4_ALLOC(q, T * q_dim);
     QWEN4_ALLOC(gate, T * q_dim);
     QWEN4_ALLOC(iqn, T * iq_dim);
@@ -61357,12 +61365,26 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                                   up->type, T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK);
 }
 
+static bool qwen4_cuda_q8_pair_ok(const ds4_qwen4_gpu_graph *g, const ds4_tensor *a,
+                                  const ds4_tensor *b, uint32_t T) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    return T <= DS4_DFLASH2_BLOCK_SIZE && g && !g->mtp_R && a && b &&
+           a->type == DS4_TENSOR_Q8_0 && b->type == DS4_TENSOR_Q8_0 &&
+           a->ndim >= 2 && b->ndim >= 2 && ((a->dim[1] | b->dim[1]) & 1u) == 0u &&
+           ds4_gpu_qwen4_decode_fusions_enabled();
+#else
+    (void)g; (void)a; (void)b; (void)T;
+    return false;
+#endif
+}
+
 static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                uint32_t il, uint32_t T) {
     const uint32_t conv_dim = DS4_N_LIN_CONV_DIM;
     bool paired = false;
-    if (T == 1u && !g->mtp_R && ds4_gpu_qwen4_decode_fusions_enabled() &&
-        l->lin_qkv->type == DS4_TENSOR_Q8_0 && l->lin_gate->type == DS4_TENSOR_Q8_0) {
+    if ((qwen4_cuda_q8_pair_ok(g, l->lin_qkv, l->lin_gate, T)) ||
+        (T == 1u && !g->mtp_R && ds4_gpu_qwen4_decode_fusions_enabled() &&
+         l->lin_qkv->type == DS4_TENSOR_Q8_0 && l->lin_gate->type == DS4_TENSOR_Q8_0)) {
         paired = ds4_gpu_qwen4_q8_pair_tensor(g->qkv, g->z, m->map, m->size,
             l->lin_qkv->abs_offset, l->lin_gate->abs_offset, DS4_N_EMBD,
             l->lin_qkv->dim[1], l->lin_gate->dim[1], g->mixed, T) != 0;
@@ -61391,8 +61413,13 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
                                             DS4_N_EMBD, g->snap_after_first ? g->snap_lin_hist[il] : NULL, 0u,
                                             g->snap_after_second ? g->snap2_lin_hist[il] : NULL, 1u) != 0;
     } else {
-        ok = qwen4_gemv(g->ga, m, l->lin_alpha, g->mixed, T) &&
-             qwen4_gemv(g->gb, m, l->lin_beta, g->mixed, T) &&
+        const bool ab_paired = qwen4_cuda_q8_pair_ok(g, l->lin_alpha, l->lin_beta, T) &&
+            ds4_gpu_qwen4_q8_pair_tensor(g->ga, g->gb, m->map, m->size,
+                l->lin_alpha->abs_offset, l->lin_beta->abs_offset, DS4_N_EMBD,
+                l->lin_alpha->dim[1], l->lin_beta->dim[1], g->mixed, T) != 0;
+        ok = (ab_paired ||
+              (qwen4_gemv(g->ga, m, l->lin_alpha, g->mixed, T) &&
+               qwen4_gemv(g->gb, m, l->lin_beta, g->mixed, T))) &&
              ds4_gpu_qwen4_conv_stream_tensor(g->qkv, g->layer_lin_hist[il], m->map, m->size, l->lin_conv->abs_offset,
                                               T, conv_dim, DS4_N_LIN_CONV, true) &&
              ds4_gpu_qwen4_gdn_prep_tensor(g->qkv, g->ga, g->gb, m->map, m->size, l->lin_a->abs_offset,
@@ -61424,8 +61451,13 @@ static bool qwen4_graph_attention_dispatch(ds4_qwen4_gpu_graph *g, uint32_t il,
         ds4_gpu_tensor *out, ds4_gpu_tensor *q, ds4_gpu_tensor *gate,
         uint32_t rows, uint32_t pos0, bool use_sel, uint32_t parent_rows) {
     const float scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    const uint32_t split_rows = DS4_DFLASH2_BLOCK_SIZE;
+#else
+    const uint32_t split_rows = 2u;
+#endif
     return ds4_gpu_qwen4_attn_decode_tensor(out, q, gate, g->layer_k_cache[il],
-            g->layer_v_cache[il], g->sel_tokens, g->n_sel, parent_rows <= 2u ? g->attn_part : NULL,
+            g->layer_v_cache[il], g->sel_tokens, g->n_sel, parent_rows <= split_rows ? g->attn_part : NULL,
             rows, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, pos0, use_sel, g->sel_stride, scale) != 0;
 }
 
@@ -61543,10 +61575,24 @@ static bool qwen4_graph_attention_cache(ds4_qwen4_gpu_graph *g, const ds4_model 
             ok = ds4_gpu_qwen4_multi_gemv_tensor(g->mixed, T, DS4_N_EMBD, need_iq ? 4u : 3u,
                                                 outs, m->map, m->size, offs, types, rows) != 0;
         } else if (ok) {
-            ok = qwen4_gemv(g->kp, m, l->attn_k, g->mixed, T) &&
-                 qwen4_gemv(g->vp, m, l->attn_v, g->mixed, T) &&
-                 (!need_iq || qwen4_gemv(g->iq, m, l->indexer_q_proj, g->mixed, T)) &&
-                 qwen4_gemv(g->ik, m, l->indexer_k_proj, g->mixed, T);
+            const bool kv_paired = qwen4_cuda_q8_pair_ok(g, l->attn_k, l->attn_v, T) &&
+                ds4_gpu_qwen4_q8_pair_tensor(g->kp, g->vp, m->map, m->size,
+                    l->attn_k->abs_offset, l->attn_v->abs_offset, DS4_N_EMBD,
+                    l->attn_k->dim[1], l->attn_v->dim[1], g->mixed, T) != 0;
+            ok = kv_paired ||
+                 (qwen4_gemv(g->kp, m, l->attn_k, g->mixed, T) &&
+                  qwen4_gemv(g->vp, m, l->attn_v, g->mixed, T));
+            if (ok) {
+                const bool idx_paired = need_iq &&
+                    qwen4_cuda_q8_pair_ok(g, l->indexer_q_proj, l->indexer_k_proj, T) &&
+                    ds4_gpu_qwen4_q8_pair_tensor(g->iq, g->ik, m->map, m->size,
+                        l->indexer_q_proj->abs_offset, l->indexer_k_proj->abs_offset, DS4_N_EMBD,
+                        l->indexer_q_proj->dim[1], l->indexer_k_proj->dim[1], g->mixed, T) != 0;
+                if (!idx_paired) {
+                    ok = (!need_iq || qwen4_gemv(g->iq, m, l->indexer_q_proj, g->mixed, T)) &&
+                         qwen4_gemv(g->ik, m, l->indexer_k_proj, g->mixed, T);
+                }
+            }
         }
         if (!ok) return false;
     }
@@ -61775,8 +61821,13 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
      * is read once per row, 5 MB of Q8 per row and layer.  Single tokens and
      * verify rows keep the slot. */
     if (ok && shared_dense) {
-        ok = qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
-             qwen4_gemv(g->sh_up, m, l->ffn_up_shexp, g->mixed, T) &&
+        const bool sh_paired = qwen4_cuda_q8_pair_ok(g, l->ffn_gate_shexp, l->ffn_up_shexp, T) &&
+            ds4_gpu_qwen4_q8_pair_tensor(g->sh_gate, g->sh_up, m->map, m->size,
+                l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset, DS4_N_EMBD,
+                l->ffn_gate_shexp->dim[1], l->ffn_up_shexp->dim[1], g->mixed, T) != 0;
+        ok = (sh_paired ||
+              (qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
+               qwen4_gemv(g->sh_up, m, l->ffn_up_shexp, g->mixed, T))) &&
              ds4_gpu_swiglu_tensor(g->sh_mid, g->sh_gate, g->sh_up, T * DS4_N_FF_EXP, 0.0f, 1.0f) &&
              qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
     }
@@ -62024,7 +62075,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
     const uint32_t pos0 = g->pos;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
-    int ple_prev_save[DS4_MAX_PLE_NGRAM];
+    int ple_prev_save[DS4_MAX_PLE_NGRAM] = {0};
     const int32_t mrope_save = g->mrope_delta;
     if (g->dfl_verify_ro) {
         memcpy(ple_prev_save, g->ple_prev, sizeof(ple_prev_save));
@@ -62122,9 +62173,14 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
                 if (il > 0u) ok = ds4_gpu_flush_commands() != 0;
                 ok = ok && qwen4_graph_stage_ple(g, m, tokens, T, NULL);
             }
+            const bool ple_paired = qwen4_cuda_q8_pair_ok(g, l->ple_key, l->ple_value, T) &&
+                ds4_gpu_qwen4_q8_pair_tensor(g->ple_key, g->ple_val, m->map, m->size,
+                    l->ple_key->abs_offset, l->ple_value->abs_offset, DS4_N_EMBD,
+                    l->ple_key->dim[1], l->ple_value->dim[1], g->ple_emb, T) != 0;
             ok = ok &&
-                 qwen4_gemv(g->ple_key, m, l->ple_key, g->ple_emb, T) &&
-                 qwen4_gemv(g->ple_val, m, l->ple_value, g->ple_emb, T) &&
+                 (ple_paired ||
+                  (qwen4_gemv(g->ple_key, m, l->ple_key, g->ple_emb, T) &&
+                   qwen4_gemv(g->ple_val, m, l->ple_value, g->ple_emb, T))) &&
                  ds4_gpu_qwen4_ple_gate_tensor(g->ple_gated, g->ple_normed, g->R, g->ple_key, g->ple_val,
                                                m->map, m->size, l->ple_norm_key->abs_offset,
                                                l->ple_norm_query->abs_offset, l->ple_norm_conv->abs_offset,

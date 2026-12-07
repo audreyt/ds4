@@ -621,6 +621,36 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
     if (!(threadIdx.x & 31)) out[pair * M + row] = DOWN ? a : silu(a) * b;
 }
 
+static __device__ __forceinline__ float4 load_f4(const float *p, bool vec_x) {
+    if (vec_x) return *(const float4 *)p;
+    return make_float4(p[0], p[1], p[2], p[3]);
+}
+
+static __device__ __forceinline__ void q4k_unpack_lane(const cuda_block_q4_K *b, unsigned lane,
+        float &s0, float &o0, float &s1, float &o1, uint32_t &qs) {
+    const float d = dev_f16_to_f32(b->d);
+    const float dm = dev_f16_to_f32(b->dmin);
+    const unsigned qpair = lane >> 3;
+    const unsigned g0 = qpair * 2u;
+    unsigned sc0, mn0, sc1, mn1;
+    if (qpair < 2u) {
+        sc0 = b->scales[g0] & 63u;
+        mn0 = b->scales[g0 + 4u] & 63u;
+        sc1 = b->scales[g0 + 1u] & 63u;
+        mn1 = b->scales[g0 + 5u] & 63u;
+    } else {
+        sc0 = (b->scales[g0 + 4u] & 15u) | ((b->scales[g0 - 4u] >> 6) << 4);
+        mn0 = (b->scales[g0 + 4u] >> 4) | ((b->scales[g0] >> 6) << 4);
+        sc1 = (b->scales[g0 + 5u] & 15u) | ((b->scales[g0 - 3u] >> 6) << 4);
+        mn1 = (b->scales[g0 + 5u] >> 4) | ((b->scales[g0 + 1u] >> 6) << 4);
+    }
+    s0 = d * (float)sc0;
+    o0 = dm * (float)mn0;
+    s1 = d * (float)sc1;
+    o1 = dm * (float)mn1;
+    memcpy(&qs, b->qs + lane * 4u, sizeof(qs));
+}
+
 template<bool DOWN>
 __global__ void moe_q4k_grouped(float *out, const float *x, const char *w0, const char *w1,
         const int *selected, const int *lists, const int *counts,
@@ -641,42 +671,87 @@ __global__ void moe_q4k_grouped(float *out, const float *x, const char *w0, cons
     if (count == 0u || (unsigned)list[0] != pair) return;
 
     const uint64_t row_off = (uint64_t)(unsigned)expert * ebytes + (uint64_t)row * rb;
-    const char *rw0 = w0 + row_off;
-    const char *rw1 = DOWN ? NULL : (w1 + row_off);
+    const cuda_block_q4_K *b0 = (const cuda_block_q4_K *)(w0 + row_off);
+    const cuda_block_q4_K *b1 = DOWN ? NULL : (const cuda_block_q4_K *)(w1 + row_off);
+    const unsigned nsb = K >> 8;
+    const unsigned k_lo0 = (lane >> 3) * 64u + (lane & 7u) * 4u;
     const bool vec_x = !((uintptr_t)x & 15u);
+
+    if (count == 1u) {
+        const float *xp = x + (uint64_t)(DOWN ? pair : t) * K;
+        float ag0 = 0.0f, au0 = 0.0f;
+        for (unsigned sbi = 0u; sbi < nsb; sbi++) {
+            float s0, o0, s1, o1;
+            uint32_t qs0;
+            q4k_unpack_lane(b0 + sbi, lane, s0, o0, s1, o1, qs0);
+            const unsigned k_lo = sbi * 256u + k_lo0;
+            const unsigned k_hi = k_lo + 32u;
+            const float4 xlo = load_f4(xp + k_lo, vec_x);
+            const float4 xhi = load_f4(xp + k_hi, vec_x);
+            const float sum_xlo = xlo.x + xlo.y + xlo.z + xlo.w;
+            const float sum_xhi = xhi.x + xhi.y + xhi.z + xhi.w;
+            ag0 += s0 * ((float)(qs0 & 15u) * xlo.x + (float)((qs0 >> 8) & 15u) * xlo.y +
+                         (float)((qs0 >> 16) & 15u) * xlo.z + (float)((qs0 >> 24) & 15u) * xlo.w) -
+                   o0 * sum_xlo +
+                   s1 * ((float)((qs0 >> 4) & 15u) * xhi.x + (float)((qs0 >> 12) & 15u) * xhi.y +
+                         (float)((qs0 >> 20) & 15u) * xhi.z + (float)((qs0 >> 28) & 15u) * xhi.w) -
+                   o1 * sum_xhi;
+            if (!DOWN) {
+                float u_s0, u_o0, u_s1, u_o1;
+                uint32_t qs1;
+                q4k_unpack_lane(b1 + sbi, lane, u_s0, u_o0, u_s1, u_o1, qs1);
+                au0 += u_s0 * ((float)(qs1 & 15u) * xlo.x + (float)((qs1 >> 8) & 15u) * xlo.y +
+                               (float)((qs1 >> 16) & 15u) * xlo.z + (float)((qs1 >> 24) & 15u) * xlo.w) -
+                       u_o0 * sum_xlo +
+                       u_s1 * ((float)((qs1 >> 4) & 15u) * xhi.x + (float)((qs1 >> 12) & 15u) * xhi.y +
+                               (float)((qs1 >> 20) & 15u) * xhi.z + (float)((qs1 >> 28) & 15u) * xhi.w) -
+                       u_o1 * sum_xhi;
+            }
+        }
+        const float va = sum(ag0);
+        const float vb = DOWN ? 0.0f : sum(au0);
+        if (!lane) out[(uint64_t)pair * M + row] = DOWN ? va : (silu(va) * vb);
+        return;
+    }
 
     for (unsigned j0 = 0u; j0 < count; j0 += 4u) {
         const unsigned nj = min(4u, count - j0);
-        const float *xt[4] = {};
+        unsigned tok_off[4] = {};
         for (unsigned p = 0u; p < nj; p++) {
             const unsigned pp = (unsigned)list[j0 + p];
-            xt[p] = x + (uint64_t)(DOWN ? pp : (pp / NS)) * K;
+            tok_off[p] = DOWN ? pp : (pp / NS);
         }
         float ag[4] = {}, au[4] = {};
-        if (vec_x) {
-            for (unsigned i = lane * 4u; i < K; i += 128u) {
-                const float4 av = value4<12>(rw0, i, NULL, NULL);
-                const float4 bv = DOWN ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : value4<12>(rw1, i, NULL, NULL);
-                #pragma unroll
-                for (unsigned p = 0u; p < 4u; p++) if (p < nj) {
-                    const float4 xv = *(const float4 *)(xt[p] + i);
-                    ag[p] += av.x * xv.x; ag[p] += av.y * xv.y; ag[p] += av.z * xv.z; ag[p] += av.w * xv.w;
-                    if (!DOWN) {
-                        au[p] += bv.x * xv.x; au[p] += bv.y * xv.y; au[p] += bv.z * xv.z; au[p] += bv.w * xv.w;
-                    }
-                }
-            }
-        } else {
-            for (unsigned i = lane * 4u; i < K; i += 128u) {
-                const float4 av = value4<12>(rw0, i, NULL, NULL);
-                const float4 bv = DOWN ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : value4<12>(rw1, i, NULL, NULL);
-                #pragma unroll
-                for (unsigned p = 0u; p < 4u; p++) if (p < nj) {
-                    const float *xp = xt[p] + i;
-                    ag[p] += av.x * xp[0]; ag[p] += av.y * xp[1]; ag[p] += av.z * xp[2]; ag[p] += av.w * xp[3];
-                    if (!DOWN) {
-                        au[p] += bv.x * xp[0]; au[p] += bv.y * xp[1]; au[p] += bv.z * xp[2]; au[p] += bv.w * xp[3];
-                    }
+        for (unsigned sbi = 0u; sbi < nsb; sbi++) {
+            float s0, o0, s1, o1;
+            uint32_t qs0;
+            q4k_unpack_lane(b0 + sbi, lane, s0, o0, s1, o1, qs0);
+            float u_s0 = 0.0f, u_o0 = 0.0f, u_s1 = 0.0f, u_o1 = 0.0f;
+            uint32_t qs1 = 0u;
+            if (!DOWN) q4k_unpack_lane(b1 + sbi, lane, u_s0, u_o0, u_s1, u_o1, qs1);
+
+            const unsigned k_lo = sbi * 256u + k_lo0;
+            const unsigned k_hi = k_lo + 32u;
+            #pragma unroll
+            for (unsigned p = 0u; p < 4u; p++) if (p < nj) {
+                const float *xp = x + (uint64_t)tok_off[p] * K;
+                const float4 xlo = load_f4(xp + k_lo, vec_x);
+                const float4 xhi = load_f4(xp + k_hi, vec_x);
+                const float sum_xlo = xlo.x + xlo.y + xlo.z + xlo.w;
+                const float sum_xhi = xhi.x + xhi.y + xhi.z + xhi.w;
+                ag[p] += s0 * ((float)(qs0 & 15u) * xlo.x + (float)((qs0 >> 8) & 15u) * xlo.y +
+                               (float)((qs0 >> 16) & 15u) * xlo.z + (float)((qs0 >> 24) & 15u) * xlo.w) -
+                         o0 * sum_xlo +
+                         s1 * ((float)((qs0 >> 4) & 15u) * xhi.x + (float)((qs0 >> 12) & 15u) * xhi.y +
+                               (float)((qs0 >> 20) & 15u) * xhi.z + (float)((qs0 >> 28) & 15u) * xhi.w) -
+                         o1 * sum_xhi;
+                if (!DOWN) {
+                    au[p] += u_s0 * ((float)(qs1 & 15u) * xlo.x + (float)((qs1 >> 8) & 15u) * xlo.y +
+                                     (float)((qs1 >> 16) & 15u) * xlo.z + (float)((qs1 >> 24) & 15u) * xlo.w) -
+                             u_o0 * sum_xlo +
+                             u_s1 * ((float)((qs1 >> 4) & 15u) * xhi.x + (float)((qs1 >> 12) & 15u) * xhi.y +
+                                     (float)((qs1 >> 20) & 15u) * xhi.z + (float)((qs1 >> 28) & 15u) * xhi.w) -
+                             u_o1 * sum_xhi;
                 }
             }
         }
@@ -1204,15 +1279,19 @@ __global__ void matvec_q8(float *out, const char *w, const float *x,
     auto accumulate = [&](unsigned i) {
         const char *b = wr+(i/32)*34;
         const float scale = __half2float(*(const __half *)b);
-        const uint16_t *q = (const uint16_t *)(b+2+i%32);
-        const unsigned q01 = q[0], q23 = q[1];
+        uint32_t q4;
+        memcpy(&q4, b+2+i%32, sizeof(q4));
+        const float w0 = (float)(int8_t)q4;
+        const float w1 = (float)(int8_t)(q4>>8);
+        const float w2 = (float)(int8_t)(q4>>16);
+        const float w3 = (float)(int8_t)(q4>>24);
         #pragma unroll
         for (unsigned t = 0; t < ROWS; t++) if (t < T) {
             const float4 v = *(const float4 *)(x+(uint64_t)t*K+i);
-            float part = (float)(int8_t)q01*v.x;
-            part += (float)(int8_t)(q01>>8)*v.y;
-            part += (float)(int8_t)q23*v.z;
-            part += (float)(int8_t)(q23>>8)*v.w;
+            float part = w0*v.x;
+            part += w1*v.y;
+            part += w2*v.z;
+            part += w3*v.w;
             acc[t] += part*scale;
         }
     };
@@ -1230,8 +1309,9 @@ __global__ void matvec_q8(float *out, const char *w, const float *x,
     }
 }
 
+template<unsigned ROWS>
 __global__ void matvec_q8_pair(float *o0, float *o1, const char *w0, const char *w1,
-        const float *x, unsigned K, unsigned M0, unsigned M1, uint64_t stride) {
+        const float *x, unsigned T, unsigned K, unsigned M0, unsigned M1, uint64_t stride) {
     const unsigned gw = blockIdx.x * 4u + (threadIdx.x >> 5);
     const unsigned lane = threadIdx.x & 31u;
     if (gw >= M0 + M1) return;
@@ -1239,22 +1319,38 @@ __global__ void matvec_q8_pair(float *o0, float *o1, const char *w0, const char 
     const unsigned row = second ? (gw - M0) : gw;
     const char *wr = (second ? w1 : w0) + (uint64_t)row * stride;
     float *out = second ? o1 : o0;
-    float acc = 0.0f;
-    #pragma unroll 4
-    for (unsigned i = lane * 4u; i < K; i += 128u) {
-        const char *b = wr + (i / 32u) * 34u;
+    const unsigned out_m = second ? M1 : M0;
+    float acc[ROWS] = {};
+    auto accumulate = [&](unsigned i) {
+        const char *b = wr + (i >> 5) * 34u;
         const float scale = __half2float(*(const __half *)b);
-        const uint16_t *q = (const uint16_t *)(b + 2u + (i & 31u));
-        const unsigned q01 = q[0], q23 = q[1];
-        const float4 v = *(const float4 *)(x + i);
-        float part = (float)(int8_t)q01 * v.x;
-        part += (float)(int8_t)(q01 >> 8) * v.y;
-        part += (float)(int8_t)q23 * v.z;
-        part += (float)(int8_t)(q23 >> 8) * v.w;
-        acc += part * scale;
+        uint32_t q4;
+        memcpy(&q4, b + 2u + (i & 31u), sizeof(q4));
+        const float qw0 = (float)(int8_t)q4;
+        const float qw1 = (float)(int8_t)(q4 >> 8);
+        const float qw2 = (float)(int8_t)(q4 >> 16);
+        const float qw3 = (float)(int8_t)(q4 >> 24);
+        #pragma unroll
+        for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+            const float4 v = *(const float4 *)(x + (uint64_t)t * K + i);
+            float part = qw0 * v.x;
+            part += qw1 * v.y;
+            part += qw2 * v.z;
+            part += qw3 * v.w;
+            acc[t] += part * scale;
+        }
+    };
+    if constexpr (ROWS == 1) {
+        #pragma unroll 4
+        for (unsigned i = lane * 4u; i < K; i += 128u) accumulate(i);
+    } else {
+        for (unsigned i = lane * 4u; i < K; i += 128u) accumulate(i);
     }
-    const float v = sum(acc);
-    if (!lane) out[row] = v;
+    #pragma unroll
+    for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+        const float v = sum(acc[t]);
+        if (!lane) out[(uint64_t)t * out_m + row] = v;
+    }
 }
 
 __global__ void matvec_q4_0_pair(float *o0, float *o1, const char *w0, const char *w1,
@@ -1716,8 +1812,9 @@ __global__ void vis_add(float *x, const float *add, const float *bias, unsigned 
     x[i] = t;
 }
 
+template<unsigned TYPE>
 __global__ void hc_norm(float *xn, float *inj, const float *R, const float *gamma,
-                        const char *wi, unsigned type, unsigned E, unsigned hc,
+                        const char *wi, unsigned E, unsigned hc,
                         unsigned ni, float eps) {
     const unsigned stream = blockIdx.x / 8, chunk = blockIdx.x % 8, tok = blockIdx.y;
     const unsigned tid = threadIdx.x, dim = E * hc;
@@ -1731,7 +1828,7 @@ __global__ void hc_norm(float *xn, float *inj, const float *R, const float *gamm
     for (unsigned i = chunk * per + tid; i < end; i += blockDim.x) {
         const float v = R[base + i] * inv * gamma[stream * E + i];
         xn[base + i] = v;
-        for (unsigned j = 0; j < ni; j++) acc[j] += scalar(wi, j * dim + stream * E + i, type) * v;
+        for (unsigned j = 0; j < ni; j++) acc[j] += value<TYPE>(wi, j * dim + stream * E + i) * v;
     }
     for (unsigned j = 0; j < ni; j++) {
         const float v = block_sum(acc[j], red);
@@ -2171,8 +2268,13 @@ extern "C" int ds4_gpu_qwen4_hc_norm_tensor(ds4_gpu_tensor *xn, ds4_gpu_tensor *
 #undef QWEN_HC_NORM
         return launched();
     }
-    hc_norm<<<dim3(hc * 8, T), 128, 0, cuda_decode_stream()>>>((float *)xn->ptr,
-        ni ? (float *)inj->ptr : NULL, (const float *)R->ptr, (const float *)gamma, wi, type, E, hc, ni, eps);
+#define QWEN_HC_NORM_DEC(TYPE) hc_norm<TYPE><<<dim3(hc * 8, T), 128, 0, cuda_decode_stream()>>>((float *)xn->ptr, \
+        ni ? (float *)inj->ptr : NULL, (const float *)R->ptr, (const float *)gamma, wi, E, hc, ni, eps)
+    if (type == 0) { QWEN_HC_NORM_DEC(0); }
+    else if (type == 1) { QWEN_HC_NORM_DEC(1); }
+    else if (type == 30) { QWEN_HC_NORM_DEC(30); }
+    else { QWEN_HC_NORM_DEC(8); }
+#undef QWEN_HC_NORM_DEC
     return launched();
 }
 
@@ -2182,10 +2284,11 @@ extern "C" int ds4_gpu_qwen4_hc_gate_mix_tensor(ds4_gpu_tensor *out,
     using namespace qwen4_cuda;
     if (!T || !E || !hc || hc > 4 || !rank || !tensor(out, (uint64_t)T * E * 4) ||
         !tensor(xn, (uint64_t)T * E * hc * 4) || !tensor(lo, (uint64_t)T * rank * 4)) return 0;
-    const char *w = weight(map, size, offset, row_bytes(type, rank) * E * hc);
+    const uint64_t rb = row_bytes(type, rank);
+    const char *w = weight(map, size, offset, rb * E * hc);
     if (!w || (type != 0 && type != 1 && type != 8 && type != 30)) return 0;
 #define QWEN_HC(TYPE) hc_mix<TYPE><<<dim3((E + 3) / 4, T),128,0,cuda_decode_stream()>>>((float *)out->ptr, \
-        (const float *)xn->ptr,(const float *)lo->ptr,w,E,hc,rank,row_bytes(TYPE,rank))
+        (const float *)xn->ptr,(const float *)lo->ptr,w,E,hc,rank,rb)
     if (type == 0) { QWEN_HC(0); }
     else if (type == 1) { QWEN_HC(1); }
     else if (type == 30) { QWEN_HC(30); }
@@ -2370,17 +2473,24 @@ extern "C" int ds4_gpu_qwen4_q8_pair_tensor(ds4_gpu_tensor *o0, ds4_gpu_tensor *
         const void *map, uint64_t size, uint64_t w0, uint64_t w1, uint64_t K,
         uint64_t M0, uint64_t M1, const ds4_gpu_tensor *x, uint64_t T) {
     using namespace qwen4_cuda;
-    if ((M0 & 1) || (M1 & 1) || !T || !K || !M0 || !M1 || K > UINT_MAX || M0 > UINT_MAX || M1 > UINT_MAX) return 0;
-    if (T == 1 && (K % 32u) == 0u && !((uintptr_t)x->ptr & 15u) &&
-        tensor(o0, M0 * sizeof(float)) && tensor(o1, M1 * sizeof(float)) && tensor(x, K * sizeof(float))) {
+    if ((M0 & 1) || (M1 & 1) || !T || !K || !M0 || !M1 || K > UINT_MAX || M0 > UINT_MAX || M1 > UINT_MAX || T > UINT_MAX) return 0;
+    if (T <= 8u && (K % 32u) == 0u && !((uintptr_t)x->ptr & 15u) &&
+        tensor(o0, (uint64_t)T * M0 * sizeof(float)) &&
+        tensor(o1, (uint64_t)T * M1 * sizeof(float)) &&
+        tensor(x, (uint64_t)T * K * sizeof(float))) {
         const uint64_t stride = row_bytes(8u, K);
         const char *p0 = stride ? weight(map, size, w0, stride * M0) : NULL;
         const char *p1 = stride ? weight(map, size, w1, stride * M1) : NULL;
         if (!p0 || !p1) return 0;
-        const uint64_t total_m = M0 + M1;
-        matvec_q8_pair<<<(unsigned)((total_m + 3u) / 4u), 128u, 0, cuda_decode_stream()>>>(
-            (float *)o0->ptr, (float *)o1->ptr, p0, p1, (const float *)x->ptr,
-            (unsigned)K, (unsigned)M0, (unsigned)M1, stride);
+        const unsigned grid = (unsigned)((M0 + M1 + 3u) / 4u);
+#define QWEN_Q8_PAIR_ROWS(N) matvec_q8_pair<N><<<grid, 128u, 0, cuda_decode_stream()>>>( \
+        (float *)o0->ptr, (float *)o1->ptr, p0, p1, (const float *)x->ptr, \
+        (unsigned)T, (unsigned)K, (unsigned)M0, (unsigned)M1, stride)
+        if (T == 1u) { QWEN_Q8_PAIR_ROWS(1); }
+        else if (T == 2u) { QWEN_Q8_PAIR_ROWS(2); }
+        else if (T <= 4u) { QWEN_Q8_PAIR_ROWS(4); }
+        else { QWEN_Q8_PAIR_ROWS(8); }
+#undef QWEN_Q8_PAIR_ROWS
         return launched();
     }
     return ds4_gpu_qwen4_matmul_q8_0_tensor(o0, map, size, w0, K, M0, x, T) &&
