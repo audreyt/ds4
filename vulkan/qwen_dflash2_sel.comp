@@ -1,0 +1,248 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* DFlash2 logits top-k part (mode 0), merge (mode 1), and bigram selection walk (mode 2).
+ * Static SMEM = 3712 B <= 8192 B and subgroup-size independent. */
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t out_a, out_b, in_a, in_b, in_c, in_d;
+    uint mode, p0, p1, p2, p3, p4;
+    int prev_tok;
+    float mul;
+} pc;
+
+shared float s_a[512];
+shared float s_red[8][32];
+shared float s_sc[32];
+shared int   s_i[128]; /* [0..63] sg ids, [64..95] best_i/cand, [96] win/pred, [97] filled */
+
+float bf16_to_f32(uint16_t u) {
+    return uintBitsToFloat(uint(u) << 16);
+}
+
+void wg_top1(float lv, int li, out float mv, out int mi) {
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    float s_mx = subgroupMax(lv);
+    int s_id = subgroupMin(lv == s_mx ? li : 0x7fffffff);
+    if (lane == 0u) {
+        s_a[sg] = s_mx;
+        s_i[sg] = s_id;
+    }
+    barrier();
+    mv = s_a[0];
+    mi = s_i[0];
+    for (uint w = 1u; w < gl_NumSubgroups; w++) {
+        float wv = s_a[w];
+        int wi = s_i[w];
+        if (wv > mv || (wv == mv && wi < mi)) { mv = wv; mi = wi; }
+    }
+    barrier();
+}
+
+float vwarp_sum(float v, uint vsg, uint vlane) {
+    if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+    s_red[vsg][vlane] = v;
+    barrier();
+    float s = 0.0;
+    for (uint i = 0u; i < 32u; i++) s += s_red[vsg][i];
+    barrier();
+    return s;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float ninf = uintBitsToFloat(0xff800000u);
+
+    if (pc.mode == 0u) {
+        /* top16_part: out_a=part_vals, out_b=part_ids, in_a=logits, in_b=suppress_bits
+         * p0=n_draft, p1=V, p2=n_groups, p3=suppress_words, p4=top_k, mul=output_multiplier */
+        uint g = gl_WorkGroupID.x, j = gl_WorkGroupID.y;
+        uint V = pc.p1, ng = pc.p2, tk = pc.p4;
+        if (g >= ng || j >= pc.p0 || tk == 0u || tk > 32u) return;
+        uint rpc = (V + ng - 1u) / ng;
+        uint v0 = g * rpc;
+        uint v1 = min(V, v0 + rpc);
+        uint cnt = (v1 > v0) ? (v1 - v0) : 0u;
+        F row = F(pc.in_a + uint64_t(j) * uint64_t(V) * 4ul);
+        U supb = U(pc.in_b);
+
+        if (tid == 0u) s_i[97] = 0;
+        barrier();
+
+        for (uint base = 0u; base < cnt; base += 256u) {
+            uint vid = v0 + base + tid;
+            float lv = ninf;
+            int li = 0x7fffffff;
+            if (base + tid < cnt) {
+                uint word = vid >> 5u;
+                bool sup = pc.p3 > 0u && word < pc.p3 && ((supb.v[word] >> (vid & 31u)) & 1u) != 0u;
+                if (!sup) {
+                    float sc = row.v[vid] * pc.mul;
+                    if (!isnan(sc) && !isinf(sc)) {
+                        lv = sc;
+                        li = int(vid);
+                    }
+                }
+            }
+            uint want = min(tk, cnt - base);
+            for (uint t = 0u; t < want; t++) {
+                float mv;
+                int mi;
+                wg_top1(lv, li, mv, mi);
+                if (tid == 0u) {
+                    s_i[96] = mi;
+                    if (mv > ninf && mi != 0x7fffffff) {
+                        uint filled = uint(s_i[97]);
+                        if (filled < tk) {
+                            uint pos = filled;
+                            while (pos > 0u && (mv > s_a[64u + pos - 1u] || (mv == s_a[64u + pos - 1u] && mi < s_i[64u + pos - 1u]))) pos--;
+                            for (uint s = filled; s > pos; s--) { s_a[64u + s] = s_a[64u + s - 1u]; s_i[64u + s] = s_i[64u + s - 1u]; }
+                            s_a[64u + pos] = mv; s_i[64u + pos] = mi;
+                            s_i[97] = int(filled + 1u);
+                        } else if (mv > s_a[64u + tk - 1u] || (mv == s_a[64u + tk - 1u] && mi < s_i[64u + tk - 1u])) {
+                            uint pos = tk - 1u;
+                            while (pos > 0u && (mv > s_a[64u + pos - 1u] || (mv == s_a[64u + pos - 1u] && mi < s_i[64u + pos - 1u]))) pos--;
+                            for (uint s = tk - 1u; s > pos; s--) { s_a[64u + s] = s_a[64u + s - 1u]; s_i[64u + s] = s_i[64u + s - 1u]; }
+                            s_a[64u + pos] = mv; s_i[64u + pos] = mi;
+                        }
+                    }
+                }
+                barrier();
+                if (li == s_i[96] && s_i[96] != 0x7fffffff) {
+                    lv = ninf;
+                    li = 0x7fffffff;
+                }
+            }
+        }
+        if (tid == 0u) {
+            uint filled = uint(s_i[97]);
+            uint64_t off_b = uint64_t(j * ng + g) * uint64_t(tk) * 4ul;
+            F pv = F(pc.out_a + off_b); I pi = I(pc.out_b + off_b);
+            for (uint t = 0u; t < tk; t++) {
+                pv.v[t] = (t < filled) ? s_a[64u + t] : ninf;
+                pi.v[t] = (t < filled) ? s_i[64u + t] : 0x7fffffff;
+            }
+        }
+    } else if (pc.mode == 1u) {
+        /* top16_merge: out_a=top_vals, out_b=top_ids, in_a=part_vals, in_b=part_ids */
+        uint j = gl_WorkGroupID.x, ng = pc.p2, tk = pc.p4;
+        if (j >= pc.p0 || ng > 1024u || tk == 0u || tk > 32u) return;
+        F pv = F(pc.in_a + uint64_t(j * ng * tk) * 4ul);
+        I pi = I(pc.in_b + uint64_t(j * ng * tk) * 4ul);
+        F tv = F(pc.out_a);
+        I ti = I(pc.out_b);
+
+        uint p[4] = uint[4](0u, 0u, 0u, 0u);
+        float cv[4];
+        int ci[4];
+        for (uint k = 0u; k < 4u; k++) {
+            uint g = tid + k * 256u;
+            if (g < ng) {
+                cv[k] = pv.v[g * tk];
+                ci[k] = pi.v[g * tk];
+            } else {
+                cv[k] = ninf;
+                ci[k] = 0x7fffffff;
+            }
+        }
+        for (uint t = 0u; t < tk; t++) {
+            float bv = cv[0]; int bi = ci[0];
+            for (uint k = 1u; k < 4u; k++) {
+                if (cv[k] > bv || (cv[k] == bv && ci[k] < bi)) { bv = cv[k]; bi = ci[k]; }
+            }
+            float mv; int mi;
+            wg_top1(bv, bi, mv, mi);
+            if (tid == 0u) {
+                tv.v[j * tk + t] = mv;
+                ti.v[j * tk + t] = mi;
+                s_i[96] = mi;
+            }
+            barrier();
+            int win = s_i[96];
+            for (uint k = 0u; k < 4u; k++) {
+                if (ci[k] == win && win != 0x7fffffff) {
+                    p[k]++;
+                    uint g = tid + k * 256u;
+                    if (g < ng && p[k] < tk) {
+                        cv[k] = pv.v[g * tk + p[k]];
+                        ci[k] = pi.v[g * tk + p[k]];
+                    } else {
+                        cv[k] = ninf;
+                        ci[k] = 0x7fffffff;
+                    }
+                }
+            }
+        }
+    } else {
+        /* sel_walk: out_a=out_toks, in_a=hp, in_b=top_vals, in_c=top_ids, in_d=pred_cb, out_b=succ_cb
+         * p0=n_draft, p1=V, p2=rank, p3=top_k, prev_tok */
+        uint rk = pc.p2, tk = pc.p3, nd = pc.p0, V = pc.p1;
+        if (rk == 0u || rk > 512u || tk == 0u || tk > 32u || nd == 0u) return;
+        uint vsg = tid >> 5u;
+        uint vlane = tid & 31u;
+        F hp = F(pc.in_a), tvals = F(pc.in_b);
+        I tids = I(pc.in_c), out_toks = I(pc.out_a);
+
+        if (tid == 0u) s_i[96] = (pc.prev_tok >= 0 && uint(pc.prev_tok) < V) ? pc.prev_tok : -1;
+        barrier();
+
+        uint n_passes = (tk + 7u) / 8u;
+        for (uint j = 0u; j < nd; j++) {
+            int pred = s_i[96];
+            for (uint r = tid; r < rk; r += 256u) {
+                if (pred >= 0 && uint(pred) < V) {
+                    s_a[r] = bf16_to_f32(U16(pc.in_d + uint64_t(pred) * uint64_t(rk) * 2ul).v[r]) * hp.v[j * rk + r];
+                } else {
+                    s_a[r] = 0.0;
+                }
+            }
+            barrier();
+
+            for (uint pass = 0u; pass < n_passes; pass++) {
+                uint c = pass * 8u + vsg;
+                bool valid_c = c < tk;
+                int cand = valid_c ? tids.v[j * tk + c] : -1;
+                float tval = valid_c ? tvals.v[j * tk + c] : ninf;
+                bool ok = valid_c && cand >= 0 && uint(cand) < V && !isnan(tval) && !isinf(tval);
+                float sm = 0.0;
+                if (ok) {
+                    U16 sr = U16(pc.out_b + uint64_t(cand) * uint64_t(rk) * 2ul);
+                    for (uint r = vlane; r < rk; r += 32u) {
+                        sm = fma(s_a[r], bf16_to_f32(sr.v[r]), sm);
+                    }
+                }
+                sm = vwarp_sum(ok ? sm : 0.0, vsg, vlane);
+                if (valid_c && vlane == 0u) {
+                    s_sc[c] = ok ? (tval + sm) : ninf;
+                    s_i[64u + c] = ok ? cand : -1;
+                }
+            }
+            barrier();
+
+            if (tid == 0u) {
+                int best = -1;
+                float bv = ninf;
+                for (uint c = 0u; c < tk; c++) {
+                    if (s_i[64u + c] >= 0) {
+                        float v = s_sc[c];
+                        if (best < 0 || v > bv) { bv = v; best = int(c); }
+                    }
+                }
+                int chosen = (best >= 0) ? s_i[64u + uint(best)] : 0;
+                s_i[96] = chosen;
+                out_toks.v[j] = chosen;
+            }
+            barrier();
+        }
+    }
+}

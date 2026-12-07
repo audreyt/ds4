@@ -63855,7 +63855,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
             glm_graph_begin_commands_if_needed(); \
         } \
     } while (0)
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
     const bool capture_recurrent =
         (T == 1u || (T == DS4_DFLASH2_BLOCK_SIZE && g->dfl_verify_ro)) &&
         DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B &&
@@ -63908,7 +63908,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
                                                g->snap_after_second ? g->snap2_ple_hist : NULL, 1u);
         }
         QWEN4_PROF(0);
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
         /* A recurrent layer reads no position argument. The PLE input has
          * already been staged, and non-F16 HC injection keeps R and inj in place. */
         ds4_decode_graph_key replay_key;
@@ -63994,7 +63994,7 @@ qwen_encode_tail:
             }
         }
         QWEN4_PROF(5);
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
         if (replay_tail_state == 0) {
             if (!ok) ds4_gpu_decode_graph_abort(&replay_tail_key);
             else if (ds4_gpu_decode_graph_end(&replay_tail_key) == 0) goto qwen_tail_done;

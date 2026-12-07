@@ -1,0 +1,148 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* DFlash2 BF16 dense linear (mode 0) and fused gate_up SwiGLU (mode 1).
+ * Uses 4 virtual 32-lane warps per workgroup (512 B SMEM fallback for sub-32 subgroup sizes). */
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t out_data, w_a, w_b, x_data;
+    uint mode, M, N, K, x_is_bf16;
+} pc;
+
+shared float s_red[4][32];
+
+float bf16_to_f32(uint16_t u) {
+    return uintBitsToFloat(uint(u) << 16);
+}
+
+float vwarp_sum(float v, uint vsg, uint vlane) {
+    if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+    s_red[vsg][vlane] = v;
+    barrier();
+    float s = 0.0;
+    for (uint i = 0u; i < 32u; i++) s += s_red[vsg][i];
+    barrier();
+    return s;
+}
+
+float silu(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint vsg = tid >> 5u;
+    uint vlane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + vsg;
+    uint M = pc.M, N = pc.N, K = pc.K;
+    if (M == 0u || M > 8u) return;
+
+    bool row_ok = row < N;
+    F y = F(pc.out_data);
+
+    if (pc.mode == 0u) {
+        float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        if (row_ok) {
+            U16 wr = U16(pc.w_a + uint64_t(row) * uint64_t(K) * 2ul);
+            if (pc.x_is_bf16 != 0u) {
+                U16 xb = U16(pc.x_data);
+                if ((K & 3u) == 0u) {
+                    for (uint k = vlane * 4u; k < K; k += 128u) {
+                        float w0 = bf16_to_f32(wr.v[k + 0u]);
+                        float w1 = bf16_to_f32(wr.v[k + 1u]);
+                        float w2 = bf16_to_f32(wr.v[k + 2u]);
+                        float w3 = bf16_to_f32(wr.v[k + 3u]);
+                        for (uint m = 0u; m < M; m++) {
+                            uint base = m * K + k;
+                            acc[m] = fma(w0, bf16_to_f32(xb.v[base + 0u]), acc[m]);
+                            acc[m] = fma(w1, bf16_to_f32(xb.v[base + 1u]), acc[m]);
+                            acc[m] = fma(w2, bf16_to_f32(xb.v[base + 2u]), acc[m]);
+                            acc[m] = fma(w3, bf16_to_f32(xb.v[base + 3u]), acc[m]);
+                        }
+                    }
+                } else {
+                    for (uint k = vlane; k < K; k += 32u) {
+                        float wv = bf16_to_f32(wr.v[k]);
+                        for (uint m = 0u; m < M; m++) {
+                            acc[m] = fma(wv, bf16_to_f32(xb.v[m * K + k]), acc[m]);
+                        }
+                    }
+                }
+            } else {
+                F xf = F(pc.x_data);
+                if ((K & 3u) == 0u) {
+                    for (uint k = vlane * 4u; k < K; k += 128u) {
+                        float w0 = bf16_to_f32(wr.v[k + 0u]);
+                        float w1 = bf16_to_f32(wr.v[k + 1u]);
+                        float w2 = bf16_to_f32(wr.v[k + 2u]);
+                        float w3 = bf16_to_f32(wr.v[k + 3u]);
+                        for (uint m = 0u; m < M; m++) {
+                            uint base = m * K + k;
+                            acc[m] = fma(w0, xf.v[base + 0u], acc[m]);
+                            acc[m] = fma(w1, xf.v[base + 1u], acc[m]);
+                            acc[m] = fma(w2, xf.v[base + 2u], acc[m]);
+                            acc[m] = fma(w3, xf.v[base + 3u], acc[m]);
+                        }
+                    }
+                } else {
+                    for (uint k = vlane; k < K; k += 32u) {
+                        float wv = bf16_to_f32(wr.v[k]);
+                        for (uint m = 0u; m < M; m++) {
+                            acc[m] = fma(wv, xf.v[m * K + k], acc[m]);
+                        }
+                    }
+                }
+            }
+        }
+        for (uint m = 0u; m < M; m++) {
+            float s = vwarp_sum(row_ok ? acc[m] : 0.0, vsg, vlane);
+            if (row_ok && vlane == 0u) y.v[m * N + row] = s;
+        }
+    } else {
+        float ag[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        float au[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        if (row_ok) {
+            U16 wg = U16(pc.w_a + uint64_t(row) * uint64_t(K) * 2ul);
+            U16 wu = U16(pc.w_b + uint64_t(row) * uint64_t(K) * 2ul);
+            F xf = F(pc.x_data);
+            if ((K & 3u) == 0u) {
+                for (uint k = vlane * 4u; k < K; k += 128u) {
+                    float g0 = bf16_to_f32(wg.v[k + 0u]), g1 = bf16_to_f32(wg.v[k + 1u]);
+                    float g2 = bf16_to_f32(wg.v[k + 2u]), g3 = bf16_to_f32(wg.v[k + 3u]);
+                    float u0 = bf16_to_f32(wu.v[k + 0u]), u1 = bf16_to_f32(wu.v[k + 1u]);
+                    float u2 = bf16_to_f32(wu.v[k + 2u]), u3 = bf16_to_f32(wu.v[k + 3u]);
+                    for (uint m = 0u; m < M; m++) {
+                        uint base = m * K + k;
+                        float x0 = xf.v[base + 0u], x1 = xf.v[base + 1u], x2 = xf.v[base + 2u], x3 = xf.v[base + 3u];
+                        ag[m] = fma(g0, x0, ag[m]); ag[m] = fma(g1, x1, ag[m]);
+                        ag[m] = fma(g2, x2, ag[m]); ag[m] = fma(g3, x3, ag[m]);
+                        au[m] = fma(u0, x0, au[m]); au[m] = fma(u1, x1, au[m]);
+                        au[m] = fma(u2, x2, au[m]); au[m] = fma(u3, x3, au[m]);
+                    }
+                }
+            } else {
+                for (uint k = vlane; k < K; k += 32u) {
+                    float gv = bf16_to_f32(wg.v[k]), uv = bf16_to_f32(wu.v[k]);
+                    for (uint m = 0u; m < M; m++) {
+                        float xv = xf.v[m * K + k];
+                        ag[m] = fma(gv, xv, ag[m]);
+                        au[m] = fma(uv, xv, au[m]);
+                    }
+                }
+            }
+        }
+        for (uint m = 0u; m < M; m++) {
+            float gs = vwarp_sum(row_ok ? ag[m] : 0.0, vsg, vlane);
+            float us = vwarp_sum(row_ok ? au[m] : 0.0, vsg, vlane);
+            if (row_ok && vlane == 0u) y.v[m * N + row] = silu(gs) * us;
+        }
+    }
+}

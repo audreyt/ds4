@@ -1,0 +1,140 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Qwen4 CAST & subspace activation steering kernel (<= 4096 B hidden, 256 B SMEM). */
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Stats { uint v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t y, sub_in, sub_out, sub_scale, cast_gate, cast_add, cast_params, stats;
+    uint n_tokens, n_embd, preserve_norm, n_sub, n_cast, sub_off, cast_off, has_stats;
+} pc;
+
+shared float sh_red[64];
+
+float wg_sum(float v) {
+    float r = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sh_red[gl_SubgroupID] = r;
+    barrier();
+    float tot = 0.0;
+    for (uint q = 0u; q < gl_NumSubgroups; q++) tot += sh_red[q];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tok = gl_WorkGroupID.x;
+    uint D = pc.n_embd;
+    if (tok >= pc.n_tokens || D == 0u || D > 4096u) return;
+
+    uint64_t y_row_addr = pc.y + uint64_t(tok) * uint64_t(D) * 4ul;
+    F y_row = F(y_row_addr);
+
+    float y_orig[16];
+    float y_out[16];
+    for (uint c = 0u, d = tid; d < D; c++, d += 256u) {
+        float v = y_row.v[d];
+        y_orig[c] = v;
+        y_out[c] = v;
+    }
+
+    float norm_before = 0.0;
+    if (pc.preserve_norm != 0u || pc.n_cast > 0u) {
+        float ss = 0.0;
+        for (uint c = 0u, d = tid; d < D; c++, d += 256u) {
+            float v = y_orig[c];
+            ss = fma(v, v, ss);
+        }
+        norm_before = sqrt(wg_sum(ss));
+    }
+
+    bool any_edit = false;
+    if (pc.n_sub > 0u) {
+        F sub_sc = F(pc.sub_scale);
+        for (uint k = 0u; k < pc.n_sub; k++) {
+            uint s_idx = pc.sub_off + k;
+            float sc = sub_sc.v[s_idx];
+            if (sc == 0.0) continue;
+            F iv = F(pc.sub_in + uint64_t(s_idx) * uint64_t(D) * 4ul);
+            F ov = F(pc.sub_out + uint64_t(s_idx) * uint64_t(D) * 4ul);
+            float dot_part = 0.0;
+            for (uint c = 0u, d = tid; d < D; c++, d += 256u) {
+                dot_part = fma(iv.v[d], y_orig[c], dot_part);
+            }
+            float ck = wg_sum(dot_part);
+            float wk = sc * ck;
+            if (wk != 0.0) {
+                any_edit = true;
+                for (uint c = 0u, d = tid; d < D; c++, d += 256u) {
+                    y_out[c] = fma(-wk, ov.v[d], y_out[c]);
+                }
+            }
+        }
+    }
+
+    if (pc.n_cast > 0u) {
+        F cparams = F(pc.cast_params);
+        Stats st = Stats(pc.stats);
+        for (uint m = 0u; m < pc.n_cast; m++) {
+            uint m_idx = pc.cast_off + m;
+            float tau = cparams.v[m_idx * 4u + 0u];
+            float cap = cparams.v[m_idx * 4u + 1u];
+            float al  = cparams.v[m_idx * 4u + 2u];
+            if (al == 0.0 || cap <= 0.0) continue;
+            F gv = F(pc.cast_gate + uint64_t(m_idx) * uint64_t(D) * 4ul);
+            F av = F(pc.cast_add + uint64_t(m_idx) * uint64_t(D) * 4ul);
+            float gdot = 0.0;
+            for (uint c = 0u, d = tid; d < D; c++, d += 256u) {
+                gdot = fma(gv.v[d], y_orig[c], gdot);
+            }
+            float gsum = wg_sum(gdot);
+            float cos_val = (norm_before > 1e-8) ? (gsum / norm_before) : 0.0;
+            if (pc.has_stats != 0u && tid == 0u) {
+                uint old_lo = atomicAdd(st.v[2], 1u);
+                if (old_lo == 0xffffffffu) atomicAdd(st.v[3], 1u);
+            }
+            float excess = cos_val - tau;
+            if (excess > 0.0) {
+                float clamped = min(excess, cap);
+                float coeff = al * clamped;
+                if (coeff != 0.0) {
+                    any_edit = true;
+                    if (pc.has_stats != 0u && tid == 0u) {
+                        uint old_lo = atomicAdd(st.v[0], 1u);
+                        if (old_lo == 0xffffffffu) atomicAdd(st.v[1], 1u);
+                    }
+                    for (uint c = 0u, d = tid; d < D; c++, d += 256u) {
+                        y_out[c] = fma(coeff, av.v[d], y_out[c]);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!any_edit) return;
+
+    if (pc.preserve_norm != 0u) {
+        float ss_after = 0.0;
+        for (uint c = 0u, d = tid; d < D; c++, d += 256u) {
+            float v = y_out[c];
+            ss_after = fma(v, v, ss_after);
+        }
+        float norm_after = sqrt(wg_sum(ss_after));
+        if (norm_after > 1e-8) {
+            float ratio = norm_before / norm_after;
+            for (uint c = 0u, d = tid; d < D; c++, d += 256u) {
+                y_out[c] *= ratio;
+            }
+        }
+    }
+
+    for (uint c = 0u, d = tid; d < D; c++, d += 256u) {
+        y_row.v[d] = y_out[c];
+    }
+}

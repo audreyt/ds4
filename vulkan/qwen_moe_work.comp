@@ -19,7 +19,7 @@ layout(push_constant) uniform PC {
     uint experts, capacity, rows, finalize, tile_toks;
 } pc;
 
-shared uint s_sg[4];
+shared uint s_sg[32];
 shared uint s_chunk_total;
 
 void main() {
@@ -39,13 +39,16 @@ void main() {
             tiles = (count + tsz - 1u) / tsz;
         }
         uint p = subgroupExclusiveAdd(tiles);
-        if (lane == 31u) s_sg[sg] = p + tiles;
+        if (lane == gl_SubgroupSize - 1u) s_sg[sg] = p + tiles;
         barrier();
-        if (sg == 0u) {
-            uint sv = lane < 4u ? s_sg[lane] : 0u;
-            uint sp = subgroupExclusiveAdd(sv);
-            if (lane < 4u) s_sg[lane] = sp;
-            if (lane == 3u) s_chunk_total = sp + sv;
+        if (tid == 0u) {
+            uint acc = 0u;
+            for (uint s = 0u; s < gl_NumSubgroups; s++) {
+                uint v = s_sg[s];
+                s_sg[s] = acc;
+                acc += v;
+            }
+            s_chunk_total = acc;
         }
         barrier();
         uint first = running + p + s_sg[sg];
