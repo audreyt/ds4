@@ -142,6 +142,13 @@ typedef struct {
     int debug_hash;             /* cross-check hidden state every N tokens */
 } ds4_tp_options;
 
+typedef enum {
+    DS4_VERIFY_ROWS_AUTO = 0,
+    DS4_VERIFY_ROWS_ALL,
+    DS4_VERIFY_ROWS_EXACT,
+    DS4_VERIFY_ROWS_OFF,
+} ds4_verify_rows_mode;
+
 typedef struct {
     const char *model_path;
     const char *mtp_path;
@@ -159,6 +166,8 @@ typedef struct {
     float directional_steering_ffn;
     const char *steer_specs[DS4_STEER_MAX_SPECS];
     int n_steer_specs;
+    ds4_verify_rows_mode verify_rows;
+    const char *suppress_tokens_path;
     int power_percent;
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
@@ -262,6 +271,26 @@ int ds4_engine_create_with_gpu_config(ds4_engine **out,
 void ds4_engine_close(ds4_engine *e);
 void ds4_engine_summary(ds4_engine *e);
 int ds4_engine_vocab_size(ds4_engine *e);
+int ds4_parse_verify_rows_arg(const char *s, ds4_verify_rows_mode *out);
+ds4_verify_rows_mode ds4_engine_verify_rows(const ds4_engine *e);
+size_t ds4_engine_suppress_tokens_count(const ds4_engine *e);
+int ds4_load_suppress_tokens_file(
+        const char *path,
+        uint32_t n_vocab,
+        uint32_t **out_ids,
+        size_t *out_n,
+        uint8_t **out_mask,
+        char *err,
+        size_t errlen);
+void ds4_suppress_apply_logits(
+        float *logits,
+        uint32_t n_vocab,
+        const uint32_t *ids,
+        size_t n_ids);
+int ds4_session_set_test_suppress_tokens(
+        ds4_session *s,
+        const uint32_t *ids,
+        size_t n);
 uint32_t ds4_engine_prefill_chunk(ds4_engine *e);
 int ds4_engine_power(ds4_engine *e);
 int ds4_engine_set_power(ds4_engine *e, int power_percent);

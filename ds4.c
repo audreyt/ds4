@@ -411,6 +411,7 @@ int         g_gpu_peer_ok[DS4_MAX_GPUS][DS4_MAX_GPUS];
 #endif
 
 #define DS4_NEG_INF (-1.0e30f)
+#define DS4_SUPPRESS_LOGIT (-1.0e35f)
 #define DS4_POS_INF ( 1.0e30f)
 #define DS4_DEFAULT_RMS_EPS ( 1.0e-6f)
 #define DS4_DEFAULT_HC_EPS  ( 1.0e-6f)
@@ -44862,6 +44863,10 @@ struct ds4_engine {
     float directional_steering_attn_scale;
     float directional_steering_ffn_scale;
     ds4_steer_bank *steer_bank;
+    ds4_verify_rows_mode verify_rows;
+    uint32_t *suppress_tokens;
+    size_t n_suppress_tokens;
+    uint8_t *suppress_mask;
 #ifndef DS4_NO_GPU
     struct {
         ds4_gpu_tensor *sub_in;
@@ -46302,6 +46307,7 @@ static void tokenize_rendered_chat_vocab(const ds4_vocab *vocab, const char *tex
 }
 
 void ds4_tokenize_rendered_chat(ds4_engine *e, const char *text, ds4_tokens *out) {
+    if (!e || !out) return;
     tokenize_rendered_chat_vocab(&e->vocab, text, out);
 }
 
@@ -46850,7 +46856,7 @@ static bool sample_build_probabilities(
     float heap_sum = 0.0f;
     for (uint32_t i = 0; i < n_vocab; i++) {
         const float v = logits[i];
-        if (!isfinite(v)) continue;
+        if (!isfinite(v) || v <= -1.0e31f) continue;
         const float raw = expf((v - max_logit) / temperature);
         full_sum += raw;
         sample_candidate cand = {.id = (int)i, .logit = v, .prob = raw};
@@ -47014,7 +47020,7 @@ static bool sample_fast_top_p(
 
     for (uint32_t i = 0; i < n_vocab; i++) {
         const float v = logits[i];
-        if (!isfinite(v)) continue;
+        if (!isfinite(v) || v <= -1.0e31f) continue;
         const float p = expf((v - max_logit) / temperature);
         sum += p;
         sample_candidate cand = {.id = (int)i, .logit = v, .prob = p};
@@ -47091,7 +47097,7 @@ static int sample_full_vocab(
     uint32_t finite = 0;
     for (uint32_t i = 0; i < n_vocab; i++) {
         const float v = logits[i];
-        if (!isfinite(v)) continue;
+        if (!isfinite(v) || v <= -1.0e31f) continue;
         finite++;
         if (v > max_logit) {
             max_logit = v;
@@ -47271,7 +47277,7 @@ static int sample_top_p_min_p(
     int n = 0;
     for (uint32_t i = 0; i < n_vocab; i++) {
         float v = logits[i];
-        if (!isfinite(v)) continue;
+        if (!isfinite(v) || v <= -1.0e31f) continue;
         if (n == top_k && v <= vals[n - 1]) continue;
         int j = n < top_k ? n++ : n - 1;
         while (j > 0 && vals[j - 1] < v) {
@@ -63514,6 +63520,9 @@ struct ds4_session {
     float *sample_probs;
     float presence_penalty;
     float *presence_bias, *penalized_logits;
+    uint32_t *test_suppress_tokens;
+    size_t n_test_suppress_tokens;
+    uint8_t *test_suppress_mask;
     float *mtp_logits;
     int greedy_splitkv_anchor_len;
 #ifndef DS4_NO_GPU
@@ -65476,6 +65485,7 @@ bool ds4_engine_mtp_exact_sampling(ds4_engine *e) {
 }
 
 int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
+    if (e && e->verify_rows == DS4_VERIFY_ROWS_OFF) return 0;
     if (e && ds4_model_is_qwen4()) {
         return e->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && e->backend != DS4_BACKEND_CPU ? 2 : 0;
     }
@@ -74235,6 +74245,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->dspark = opt->dspark;
     e->dspark_strict = opt->dspark_strict;
     e->dspark_exact_sampling = opt->dspark_exact_sampling;
+    e->verify_rows = opt->verify_rows;
     e->cuda_tensor_parallel = opt->cuda_tensor_parallel;
     e->glm_tp_token_prefill = opt->tp.glm_token_prefill;
     e->ssd_streaming = opt->ssd_streaming;
@@ -74873,6 +74884,20 @@ static int ds4_engine_open_internal(ds4_engine **out,
             *out = NULL;
             return 1;
         }
+    }
+    if (!opt->inspect_only && opt->suppress_tokens_path && opt->suppress_tokens_path[0]) {
+        char sup_err[512] = {0};
+        const uint32_t n_vocab = e->vocab.n_vocab > 0 ? (uint32_t)e->vocab.n_vocab : DS4_N_VOCAB;
+        if (ds4_load_suppress_tokens_file(opt->suppress_tokens_path, n_vocab,
+                                          &e->suppress_tokens, &e->n_suppress_tokens,
+                                          &e->suppress_mask, sup_err, sizeof(sup_err)) != 0) {
+            fprintf(stderr, "ds4: %s\n", sup_err[0] ? sup_err : "failed to load --suppress-tokens");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        fprintf(stderr, "ds4: token suppression enabled (count=%zu, path=%s)\n",
+                e->n_suppress_tokens, opt->suppress_tokens_path);
     }
     if (engine_classify_multi_tier(e, gpu_cfg) != 0) {
         fprintf(stderr, "ds4: failed to classify multi-tier placement\n");
@@ -75741,6 +75766,338 @@ void ds4_engine_summary(ds4_engine *e) {
                    e->dspark_weights.metadata_errors);
         }
     }
+}
+
+static const char *sup_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
+
+static bool sup_skip_string(const char **pp) {
+    const char *p = *pp;
+    if (*p != '"') return false;
+    p++;
+    while (*p) {
+        if (*p == '\\') {
+            p++;
+            if (!*p) return false;
+            p++;
+        } else if (*p == '"') {
+            *pp = p + 1;
+            return true;
+        } else {
+            p++;
+        }
+    }
+    return false;
+}
+
+static bool sup_skip_value(const char **pp, int depth);
+
+static bool sup_skip_array(const char **pp, int depth) {
+    if (depth > 64) return false;
+    const char *p = sup_skip_ws(*pp);
+    if (*p != '[') return false;
+    p = sup_skip_ws(p + 1);
+    if (*p == ']') { *pp = p + 1; return true; }
+    for (;;) {
+        if (!sup_skip_value(&p, depth + 1)) return false;
+        p = sup_skip_ws(p);
+        if (*p == ']') { *pp = p + 1; return true; }
+        if (*p != ',') return false;
+        p = sup_skip_ws(p + 1);
+    }
+}
+
+static bool sup_skip_object(const char **pp, int depth) {
+    if (depth > 64) return false;
+    const char *p = sup_skip_ws(*pp);
+    if (*p != '{') return false;
+    p = sup_skip_ws(p + 1);
+    if (*p == '}') { *pp = p + 1; return true; }
+    for (;;) {
+        p = sup_skip_ws(p);
+        if (!sup_skip_string(&p)) return false;
+        p = sup_skip_ws(p);
+        if (*p != ':') return false;
+        p = sup_skip_ws(p + 1);
+        if (!sup_skip_value(&p, depth + 1)) return false;
+        p = sup_skip_ws(p);
+        if (*p == '}') { *pp = p + 1; return true; }
+        if (*p != ',') return false;
+        p = sup_skip_ws(p + 1);
+    }
+}
+
+static bool sup_skip_value(const char **pp, int depth) {
+    const char *p = sup_skip_ws(*pp);
+    if (*p == '"') { *pp = p; return sup_skip_string(pp); }
+    if (*p == '{') { *pp = p; return sup_skip_object(pp, depth + 1); }
+    if (*p == '[') { *pp = p; return sup_skip_array(pp, depth + 1); }
+    if (strncmp(p, "true", 4) == 0) { *pp = p + 4; return true; }
+    if (strncmp(p, "false", 5) == 0) { *pp = p + 5; return true; }
+    if (strncmp(p, "null", 4) == 0) { *pp = p + 4; return true; }
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        char *end = NULL;
+        (void)strtod(p, &end);
+        if (end == p) return false;
+        *pp = end;
+        return true;
+    }
+    return false;
+}
+
+static bool sup_parse_u32_array(
+        const char **pp,
+        uint32_t n_vocab,
+        uint32_t **out_ids,
+        size_t *out_n,
+        uint8_t **out_mask,
+        char *err,
+        size_t errlen) {
+    const char *p = sup_skip_ws(*pp);
+    if (*p != '[') {
+        if (err && errlen) snprintf(err, errlen, "suppress-tokens array must start with '['");
+        return false;
+    }
+    p = sup_skip_ws(p + 1);
+    uint8_t *mask = n_vocab > 0 ? xcalloc(n_vocab, 1u) : NULL;
+    uint32_t *ids = NULL;
+    size_t len = 0, cap = 0;
+
+    if (*p != ']') {
+        for (;;) {
+            p = sup_skip_ws(p);
+            if (*p < '0' || *p > '9') {
+                free(ids);
+                free(mask);
+                if (err && errlen) snprintf(err, errlen, "suppress-tokens IDs must be non-negative integers");
+                return false;
+            }
+            uint64_t val = 0;
+            while (*p >= '0' && *p <= '9') {
+                val = val * 10ull + (uint64_t)(*p - '0');
+                if (val > UINT32_MAX) {
+                    free(ids);
+                    free(mask);
+                    if (err && errlen) snprintf(err, errlen, "suppress-tokens ID exceeds uint32");
+                    return false;
+                }
+                p++;
+            }
+            if (*p == '.' || *p == 'e' || *p == 'E') {
+                free(ids);
+                free(mask);
+                if (err && errlen) snprintf(err, errlen, "suppress-tokens IDs must be integers");
+                return false;
+            }
+            if (n_vocab > 0 && val < (uint64_t)n_vocab && !mask[val]) {
+                mask[val] = 1u;
+                if (len == cap) {
+                    cap = cap ? cap * 2u : 64u;
+                    ids = xrealloc(ids, cap * sizeof(ids[0]));
+                }
+                ids[len++] = (uint32_t)val;
+            }
+            p = sup_skip_ws(p);
+            if (*p == ']') break;
+            if (*p != ',') {
+                free(ids);
+                free(mask);
+                if (err && errlen) snprintf(err, errlen, "expected ',' or ']' in suppress-tokens array");
+                return false;
+            }
+            p++;
+        }
+    }
+    p++; /* ']' */
+    *pp = p;
+    if (len == 0) {
+        free(ids);
+        ids = NULL;
+    }
+    *out_ids = ids;
+    *out_n = len;
+    *out_mask = mask;
+    return true;
+}
+
+int ds4_parse_verify_rows_arg(const char *s, ds4_verify_rows_mode *out) {
+    if (!s || !out) return 1;
+    if (strcmp(s, "auto") == 0) { *out = DS4_VERIFY_ROWS_AUTO; return 0; }
+    if (strcmp(s, "all") == 0) { *out = DS4_VERIFY_ROWS_ALL; return 0; }
+    if (strcmp(s, "exact") == 0) { *out = DS4_VERIFY_ROWS_EXACT; return 0; }
+    if (strcmp(s, "off") == 0) { *out = DS4_VERIFY_ROWS_OFF; return 0; }
+    return 1;
+}
+
+ds4_verify_rows_mode ds4_engine_verify_rows(const ds4_engine *e) {
+    return e ? e->verify_rows : DS4_VERIFY_ROWS_AUTO;
+}
+
+size_t ds4_engine_suppress_tokens_count(const ds4_engine *e) {
+    return e ? e->n_suppress_tokens : 0u;
+}
+
+int ds4_load_suppress_tokens_file(
+        const char *path,
+        uint32_t n_vocab,
+        uint32_t **out_ids,
+        size_t *out_n,
+        uint8_t **out_mask,
+        char *err,
+        size_t errlen) {
+    if (out_ids) *out_ids = NULL;
+    if (out_n) *out_n = 0;
+    if (out_mask) *out_mask = NULL;
+    if (err && errlen) err[0] = '\0';
+    if (!path || !path[0] || !out_ids || !out_n || !out_mask) {
+        if (err && errlen) snprintf(err, errlen, "invalid arguments to ds4_load_suppress_tokens_file");
+        return 1;
+    }
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        if (err && errlen) snprintf(err, errlen, "failed to open suppress-tokens file: %s", path);
+        return 1;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        if (err && errlen) snprintf(err, errlen, "failed to seek suppress-tokens file: %s", path);
+        return 1;
+    }
+    long fsize = ftell(fp);
+    if (fsize <= 0 || fsize > (long)(64u * 1024u * 1024u)) {
+        fclose(fp);
+        if (err && errlen) snprintf(err, errlen, "invalid size for suppress-tokens file: %s", path);
+        return 1;
+    }
+    rewind(fp);
+    char *json = xmalloc((size_t)fsize + 1u);
+    if (fread(json, 1, (size_t)fsize, fp) != (size_t)fsize) {
+        free(json);
+        fclose(fp);
+        if (err && errlen) snprintf(err, errlen, "failed to read suppress-tokens file: %s", path);
+        return 1;
+    }
+    fclose(fp);
+    json[fsize] = '\0';
+
+    const char *p = sup_skip_ws(json);
+    bool ok = false;
+    if (*p == '[') {
+        ok = sup_parse_u32_array(&p, n_vocab, out_ids, out_n, out_mask, err, errlen);
+    } else if (*p == '{') {
+        p = sup_skip_ws(p + 1);
+        bool found = false;
+        ok = true;
+        if (*p != '}') {
+            for (;;) {
+                p = sup_skip_ws(p);
+                const char *kstart = p;
+                if (!sup_skip_string(&p)) { ok = false; break; }
+                size_t klen = (size_t)(p - kstart);
+                bool is_target = (klen == strlen("\"target_token_ids\"") &&
+                                  memcmp(kstart, "\"target_token_ids\"", klen) == 0);
+                p = sup_skip_ws(p);
+                if (*p != ':') { ok = false; break; }
+                p = sup_skip_ws(p + 1);
+                if (is_target) {
+                    if (found) {
+                        free(*out_ids); *out_ids = NULL;
+                        free(*out_mask); *out_mask = NULL;
+                        *out_n = 0;
+                    }
+                    if (!sup_parse_u32_array(&p, n_vocab, out_ids, out_n, out_mask, err, errlen)) {
+                        ok = false;
+                        break;
+                    }
+                    found = true;
+                } else if (!sup_skip_value(&p, 1)) {
+                    ok = false;
+                    break;
+                }
+                p = sup_skip_ws(p);
+                if (*p == '}') { p++; break; }
+                if (*p != ',') { ok = false; break; }
+                p++;
+            }
+        } else {
+            p++;
+        }
+        if (ok && !found) {
+            if (err && errlen) {
+                snprintf(err, errlen, "suppress-tokens JSON object missing 'target_token_ids' array");
+            }
+            ok = false;
+        }
+    } else {
+        if (err && errlen) snprintf(err, errlen, "suppress-tokens must be JSON array or object");
+    }
+
+    if (ok) {
+        p = sup_skip_ws(p);
+        if (*p != '\0') {
+            free(*out_ids); *out_ids = NULL;
+            free(*out_mask); *out_mask = NULL;
+            *out_n = 0;
+            if (err && errlen) snprintf(err, errlen, "trailing data in suppress-tokens JSON");
+            ok = false;
+        }
+    } else {
+        free(*out_ids); *out_ids = NULL;
+        free(*out_mask); *out_mask = NULL;
+        *out_n = 0;
+        if (err && errlen && err[0] == '\0') {
+            snprintf(err, errlen, "malformed JSON in suppress-tokens file: %s", path);
+        }
+    }
+
+    free(json);
+    return ok ? 0 : 1;
+}
+
+void ds4_suppress_apply_logits(
+        float *logits,
+        uint32_t n_vocab,
+        const uint32_t *ids,
+        size_t n_ids) {
+    if (!logits || !ids || n_ids == 0u || n_vocab == 0u) return;
+    for (size_t i = 0; i < n_ids; i++) {
+        uint32_t id = ids[i];
+        if (id < n_vocab) logits[id] = DS4_SUPPRESS_LOGIT;
+    }
+}
+
+int ds4_session_set_test_suppress_tokens(
+        ds4_session *s,
+        const uint32_t *ids,
+        size_t n) {
+    if (!s) return 1;
+    free(s->test_suppress_tokens);
+    free(s->test_suppress_mask);
+    s->test_suppress_tokens = NULL;
+    s->test_suppress_mask = NULL;
+    s->n_test_suppress_tokens = 0u;
+    if (!ids || n == 0u) return 0;
+    const uint32_t n_vocab = DS4_N_VOCAB;
+    uint32_t max_id = 0u;
+    for (size_t i = 0; i < n; i++) {
+        if (ids[i] > max_id) max_id = ids[i];
+    }
+    const size_t mask_n = n_vocab > 0u ? (size_t)n_vocab : (size_t)max_id + 1u;
+    s->test_suppress_mask = xcalloc(mask_n, 1u);
+    s->test_suppress_tokens = xmalloc(n * sizeof(s->test_suppress_tokens[0]));
+    size_t kept = 0u;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t id = ids[i];
+        if (id < mask_n && !s->test_suppress_mask[id]) {
+            s->test_suppress_mask[id] = 1u;
+            s->test_suppress_tokens[kept++] = id;
+        }
+    }
+    s->n_test_suppress_tokens = kept;
+    return 0;
 }
 
 int ds4_engine_vocab_size(ds4_engine *e) {
@@ -76739,6 +77096,11 @@ void ds4_engine_close(ds4_engine *e) {
     ds4_release_instance_lock();
     ds4_steer_bank_free(e->steer_bank);
     e->steer_bank = NULL;
+    free(e->suppress_tokens);
+    e->suppress_tokens = NULL;
+    free(e->suppress_mask);
+    e->suppress_mask = NULL;
+    e->n_suppress_tokens = 0u;
     free(e->directional_steering_dirs);
     free(e->directional_steering_file);
     free(e->model_path);
@@ -77383,10 +77745,8 @@ void ds4_session_begin_sampling(ds4_session *s, float presence_penalty) {
     s->presence_penalty = presence_penalty;
     if (presence_penalty == 0.0f) return;
     const size_t bytes = DS4_N_VOCAB * sizeof(float);
-    if (!s->presence_bias) {
-        s->presence_bias = xmalloc(bytes);
-        s->penalized_logits = xmalloc(bytes);
-    }
+    if (!s->presence_bias) s->presence_bias = xmalloc(bytes);
+    if (!s->penalized_logits) s->penalized_logits = xmalloc(bytes);
     memset(s->presence_bias, 0, bytes);
 }
 
@@ -77395,16 +77755,47 @@ void ds4_session_note_output(ds4_session *s, int token) {
         s->presence_bias[token] = s->presence_penalty;
 }
 
+static const uint32_t *session_suppress_ids(
+        const ds4_session *s,
+        size_t *n_out,
+        const uint8_t **mask_out) {
+    if (s && s->n_test_suppress_tokens > 0u && s->test_suppress_tokens) {
+        if (n_out) *n_out = s->n_test_suppress_tokens;
+        if (mask_out) *mask_out = s->test_suppress_mask;
+        return s->test_suppress_tokens;
+    }
+    if (s && s->engine && s->engine->n_suppress_tokens > 0u && s->engine->suppress_tokens) {
+        if (n_out) *n_out = s->engine->n_suppress_tokens;
+        if (mask_out) *mask_out = s->engine->suppress_mask;
+        return s->engine->suppress_tokens;
+    }
+    if (n_out) *n_out = 0u;
+    if (mask_out) *mask_out = NULL;
+    return NULL;
+}
+
 /* Logprobs, checkpoint logits and draft rollback snapshots stay unmodified.
  * A verifier row also conditions on earlier tokens in the uncommitted block. */
 static const float *session_sampling_logits(ds4_session *s, const float *raw,
                                             const int *pending, int n_pending) {
-    if (s->presence_penalty == 0.0f) return raw;
+    size_t n_sup = 0u;
+    const uint32_t *sup_ids = session_suppress_ids(s, &n_sup, NULL);
+    if (s->presence_penalty == 0.0f && n_sup == 0u) return raw;
+    if (!s->penalized_logits) {
+        s->penalized_logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
+    }
     float *out = s->penalized_logits;
-    for (uint32_t i = 0; i < DS4_N_VOCAB; i++) out[i] = raw[i] - s->presence_bias[i];
-    for (int i = 0; i < n_pending; i++) {
-        const int id = pending[i];
-        out[id] = raw[id] - s->presence_penalty;
+    if (s->presence_penalty != 0.0f) {
+        for (uint32_t i = 0; i < DS4_N_VOCAB; i++) out[i] = raw[i] - s->presence_bias[i];
+        for (int i = 0; i < n_pending; i++) {
+            const int id = pending[i];
+            out[id] = raw[id] - s->presence_penalty;
+        }
+    } else {
+        memcpy(out, raw, (size_t)DS4_N_VOCAB * sizeof(float));
+    }
+    if (n_sup > 0u) {
+        ds4_suppress_apply_logits(out, DS4_N_VOCAB, sup_ids, n_sup);
     }
     return out;
 }
@@ -77472,6 +77863,8 @@ void ds4_session_free(ds4_session *s) {
     free(s->logits);
     free(s->presence_bias);
     free(s->penalized_logits);
+    free(s->test_suppress_tokens);
+    free(s->test_suppress_mask);
     free(s->sample_probs);
 #ifndef DS4_NO_GPU
     free(s->glm_mtp_hc);
@@ -78275,7 +78668,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         const int rc = ds4_session_eval_internal(s, first_token, false, err, errlen);
         s->glm_spec_inside = 0;
         if (rc != 0) return -1;
-        const int parent = sample_argmax(s->logits, V);
+        const int parent = ds4_session_argmax(s);
         int draft = -1;
         s->glm_mtp_have2 = false;
         if (qwen4_graph_mtp_step(&s->qwen4_graph, m, w, 0, parent, pos, true, NULL, &draft)) {
@@ -78378,7 +78771,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         token_vec_push(&s->checkpoint, d);
         if (deep) token_vec_push(&s->checkpoint, d2);
         memcpy(s->logits, rows + (T - 1u) * V, (size_t)V * sizeof(float));
-        const int parent = sample_argmax(s->logits, V);
+        const int parent = ds4_session_argmax(s);
         bool have_next = false;
         int draft = -1;
         if (deep) {
@@ -78422,7 +78815,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         s->checkpoint.len = pos + 1;
         token_vec_push(&s->checkpoint, d);
         memcpy(s->logits, rows + V, (size_t)V * sizeof(float));
-        const int parent = sample_argmax(s->logits, V);
+        const int parent = ds4_session_argmax(s);
         const int next_tokens[2] = {d, parent};
         int draft = -1;
         if (qwen4_graph_mtp_steps(g, m, w, 0, next_tokens, 2u, pos, true, NULL, &draft)) {
@@ -78455,14 +78848,14 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
             return -1;
         }
         token_vec_push(&s->checkpoint, replacement);
-        qwen4_session_draft(s, 0, sample_argmax(s->logits, V), pos + 1u);
+        qwen4_session_draft(s, 0, ds4_session_argmax(s), pos + 1u);
         accepted[0] = first_token;
         accepted[1] = replacement;
         return 2;
     }
     memcpy(s->logits, rows, (size_t)V * sizeof(float));
     {
-        const int parent = sample_argmax(s->logits, V);
+        const int parent = ds4_session_argmax(s);
         int draft = -1;
         if (qwen4_graph_mtp_step(g, m, w, 0, parent, pos, true, NULL, &draft)) {
             s->glm_mtp_draft = draft;
@@ -80710,20 +81103,33 @@ int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt) {
     return i;
 }
 
-int ds4_session_argmax(ds4_session *s) {
+static int session_argmax_internal(ds4_session *s, int excluded_id, bool use_excluded) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
-    return sample_argmax(s->logits, DS4_N_VOCAB);
-}
-
-int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
-    if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    const uint32_t V = DS4_N_VOCAB;
+    size_t n_sup = 0u;
+    const uint8_t *mask = NULL;
+    (void)session_suppress_ids(s, &n_sup, &mask);
+    if (n_sup > 0u && mask) {
+        int best = -1;
+        float best_logit = DS4_SUPPRESS_LOGIT;
+        for (uint32_t i = 0; i < V; i++) {
+            if (use_excluded && (int)i == excluded_id) continue;
+            if (mask[i]) continue;
+            const float v = s->logits[i];
+            if (best < 0 || v > best_logit) {
+                best = (int)i;
+                best_logit = v;
+            }
+        }
+        if (best >= 0) return best;
+    }
+    if (!use_excluded) return sample_argmax(s->logits, V);
     if (getenv("DS4_CPU_DISABLE_UNROLLED_ARGMAX") == NULL) {
-        return argmax_f32_excluding_unrolled8(
-                s->logits, DS4_N_VOCAB, excluded_id);
+        return argmax_f32_excluding_unrolled8(s->logits, V, excluded_id);
     }
     int best = -1;
     float best_logit = DS4_NEG_INF;
-    for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
+    for (uint32_t i = 0; i < V; i++) {
         if ((int)i == excluded_id) continue;
         const float v = s->logits[i];
         if (best < 0 || v > best_logit) {
@@ -80732,6 +81138,14 @@ int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
         }
     }
     return best;
+}
+
+int ds4_session_argmax(ds4_session *s) {
+    return session_argmax_internal(s, -1, false);
+}
+
+int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
+    return session_argmax_internal(s, excluded_id, true);
 }
 
 int ds4_session_argmax_ignoring_eos(ds4_session *s,
@@ -84343,6 +84757,9 @@ static float qwen4_ema(float avg, float sample, uint32_t n_prior) {
 }
 
 static bool qwen4_batch_spec_next(const ds4_engine *e) {
+    if (e && (e->verify_rows == DS4_VERIFY_ROWS_ALL || e->verify_rows == DS4_VERIFY_ROWS_EXACT)) {
+        return true;
+    }
     const uint32_t cycle = e->qwen4_batch_cycles;
     const float p = e->qwen4_batch_p, cp = e->qwen4_batch_ms[0], cs = e->qwen4_batch_ms[1];
     if (cp <= 0.0f || cs <= 0.0f) return cycle % 32u < 8u;
@@ -84482,7 +84899,7 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
             s->checkpoint_valid = true;
             s->mtp_draft_valid = false;
             s->qwen4_rewound = false;
-            parents[i] = sample_argmax(s->logits, V);
+            parents[i] = ds4_session_argmax(s);
             n_accepted[i] = (int)committed[i];
             accepted[i][0] = mem[i].tokens[0];
             accepted[i][1] = committed[i] == 2u ? mem[i].tokens[1] : -1;
@@ -90336,6 +90753,8 @@ void ds4_session_free_test_checkpoint(ds4_session *s) {
     if (!s) return;
     token_vec_free(&s->checkpoint);
     free(s->checkpoint_images);
+    free(s->test_suppress_tokens);
+    free(s->test_suppress_mask);
     free(s);
 }
 

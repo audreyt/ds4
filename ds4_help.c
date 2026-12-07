@@ -214,6 +214,9 @@ static void print_sampling(FILE *fp, const help_colors *c, bool full, ds4_help_t
     opt(fp, c, "--top-p F", "Nucleus sampling probability.");
     opt(fp, c, "--min-p F", "Keep tokens scoring at least F times the top token.");
     opt(fp, c, "--seed N", "Sampling seed for reproducible non-greedy runs.");
+    opt(fp, c, "--suppress-tokens FILE", "JSON array (or object with target_token_ids) of output token IDs to suppress.");
+    opt(fp, c, "--opencc SPEC", "Streaming OpenCC conversion preset (e.g. s2tw), .json path, or none/off.");
+    opt(fp, c, "--verify-rows MODE", "Speculative verify-row scheduling: auto, all, exact, or off. Default: auto");
     para(fp, c, "Qwen4-35B uses top-k 20 and min-p 0. Thinking uses temperature 1 and top-p 0.95. Direct replies use temperature 0.7, top-p 0.8, and presence penalty 1.5.");
     para(fp, c, "GLM CLI and agent runs default to temperature 1.0, top-p 0.95, and min-p 0 unless those options are set explicitly.");
     opt(fp, c, "--think", "Use normal thinking mode (V4.1: effort 75).");
@@ -351,11 +354,15 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     title(fp, c, "HTTP API");
     opt(fp, c, "--host HOST", "Bind address. Default: 127.0.0.1");
     opt(fp, c, "--port N", "Bind port. Default: 8000");
+    opt(fp, c, "--default-seed N", "Default 64-bit integer seed for unseeded requests (or $DS4_DEFAULT_SEED).");
+    opt(fp, c, "--opencc SPEC", "Streaming OpenCC output conversion preset (e.g. s2tw), .json path, or off (or $DS4_OPENCC).");
+    opt(fp, c, "--suppress-tokens FILE", "JSON array (or target_token_ids object) of output token IDs to suppress.");
+    opt(fp, c, "--verify-rows MODE", "Speculative verify-row scheduling: auto, all, exact, or off. Default: auto");
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     opt(fp, c, "--batched-session N", "Keep N resident sessions and batch decode-ready requests.");
     opt(fp, c, "--mixed-prefill-quantum N", "Prefill chunk while generations are active. Default: 128; GLM-5.3 minimum: 1024");
-    para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");
+    para(fp, c, "Endpoints: GET /health, GET /ready, GET /v1/models, POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/chat/completions, POST /v1/responses, and POST /v1/completions.");
     para(fp, c, "Model endpoint aliases include deepseek-v4-flash and deepseek-v4-pro; both serve the loaded GGUF.");
     fputc('\n', fp);
 }

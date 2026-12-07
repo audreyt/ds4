@@ -3,6 +3,7 @@
 #include "ds4_gpu_args.h"
 #include "ds4_tp.h"
 #include "ds4_help.h"
+#include "ds4_opencc.h"
 #include "ds4_prompt_prefix.h"
 #include "linenoise.h"
 
@@ -93,6 +94,8 @@ typedef struct {
     cli_generation_options gen;
     char *prompt_owned;
     bool inspect;
+    const char *opencc_spec;
+    ds4_opencc *opencc;
     /* CLI flag wiring: raw argv values for --gpu-vram and --gpu-devices.
      * Resolved post-parse via parse_gpu_vram_arg(). */
     const char *gpu_vram_arg;
@@ -381,6 +384,7 @@ typedef struct {
     bool last_output_newline;
     char pending[16];
     size_t pending_len;
+    ds4_opencc_stream opencc;
 } token_printer;
 
 static bool bytes_has_prefix(const char *p, size_t n, const char *prefix) {
@@ -460,6 +464,20 @@ static void token_printer_process(token_printer *p, const char *text, size_t len
 }
 
 static void token_printer_finish(token_printer *p) {
+    if (p->opencc.cc) {
+        size_t flen = 0;
+        char *flushed = ds4_opencc_stream_flush(&p->opencc, &flen);
+        if (flushed && flen > 0) {
+            if (p->format_thinking) {
+                token_printer_process(p, flushed, flen, false);
+            } else {
+                fwrite(flushed, 1, flen, p->fp);
+                p->last_output_newline = flushed[flen - 1] == '\n';
+            }
+        }
+        free(flushed);
+        ds4_opencc_stream_free(&p->opencc);
+    }
     if (p->format_thinking) {
         token_printer_process(p, NULL, 0, true);
         token_printer_reset_color(p);
@@ -478,6 +496,20 @@ static void generation_done(void *ud) {
 }
 
 static void token_printer_write_text(token_printer *p, const char *text, size_t len) {
+    if (p->opencc.cc) {
+        size_t conv_len = 0;
+        char *conv = ds4_opencc_stream_feed(&p->opencc, text, len, &conv_len);
+        if (conv && conv_len > 0) {
+            if (p->format_thinking) {
+                token_printer_process(p, conv, conv_len, false);
+            } else {
+                fwrite(conv, 1, conv_len, p->fp);
+                p->last_output_newline = conv[conv_len - 1] == '\n';
+            }
+        }
+        free(conv);
+        return;
+    }
     if (p->format_thinking) {
         token_printer_process(p, text, len, false);
     } else if (len) {
@@ -557,6 +589,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
         .use_color = isatty(fileno(stdout)) != 0,
         .last_output_newline = true,
     };
+    ds4_opencc_stream_init(&printer.opencc, cfg->opencc);
     cli_prefill_progress progress = {
         .base_tokens = 0,
         .input_tokens = prompt->len,
@@ -575,6 +608,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
         ds4_session_set_progress(session, NULL, NULL);
         ds4_session_set_display_progress(session, NULL, NULL);
         fprintf(stderr, "ds4: prompt processing failed: %s\n", err);
+        ds4_opencc_stream_free(&printer.opencc);
         ds4_session_free(session);
         return 1;
     }
@@ -625,6 +659,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             cli_dist_busy_set(cfg, false);
             if (ntok < 0) {
                 fprintf(stderr, "ds4: decode failed: %s\n", err);
+                ds4_opencc_stream_free(&printer.opencc);
                 ds4_session_free(session);
                 return 1;
             }
@@ -645,6 +680,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             cli_dist_busy_set(cfg, false);
             if (eval_rc != 0) {
                 fprintf(stderr, "ds4: decode failed: %s\n", err);
+                ds4_opencc_stream_free(&printer.opencc);
                 ds4_session_free(session);
                 return 1;
             }
@@ -1586,6 +1622,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         .use_color = isatty(fileno(stdout)) != 0,
         .last_output_newline = true,
     };
+    ds4_opencc_stream_init(&printer.opencc, cfg->opencc);
 
     ds4_session_begin_sampling(chat->session, cfg->gen.sampling.presence_penalty);
     int max_tokens = cfg->gen.n_predict;
@@ -1634,6 +1671,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             cli_dist_busy_set(cfg, false);
             if (ntok < 0) {
                 fprintf(stderr, "ds4: decode failed: %s\n", err);
+                ds4_opencc_stream_free(&printer.opencc);
                 return 1;
             }
         } else {
@@ -1651,6 +1689,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             cli_dist_busy_set(cfg, false);
             if (eval_rc != 0) {
                 fprintf(stderr, "ds4: decode failed: %s\n", err);
+                ds4_opencc_stream_free(&printer.opencc);
                 ds4_session_invalidate(chat->session);
                 return 1;
             }
@@ -2132,6 +2171,16 @@ static cli_config parse_options(int argc, char **argv) {
                 exit(2);
             }
             c.engine.steer_specs[c.engine.n_steer_specs++] = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--verify-rows")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (ds4_parse_verify_rows_arg(v, &c.engine.verify_rows) != 0) {
+                fprintf(stderr, "ds4: --verify-rows must be auto, all, exact, or off\n");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--suppress-tokens")) {
+            c.engine.suppress_tokens_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--opencc")) {
+            c.opencc_spec = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "-t") || !strcmp(arg, "--threads")) {
             c.engine.n_threads = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--backend")) {
@@ -2312,6 +2361,17 @@ int main(int argc, char **argv) {
         free(cfg.prompt_owned);
         return rc;
     }
+    if (cfg.opencc_spec && !cfg.inspect && !cfg.gen.dump_tokens) {
+        char cc_err[512] = {0};
+        cfg.opencc = ds4_opencc_open(cfg.opencc_spec, cc_err, sizeof(cc_err));
+        if (!cfg.opencc && cc_err[0] != '\0') {
+            fprintf(stderr, "ds4: %s\n", cc_err);
+            ds4_dist_options_free(cfg.dist);
+            ds4_prompt_prefix_free(&cfg.gen.prefix);
+            free(cfg.prompt_owned);
+            return 1;
+        }
+    }
     cfg.engine.inspect_only = cfg.inspect;
     cfg.engine.first_token_test = cfg.gen.first_token_test;
     cfg.engine.metal_graph_test = cfg.gen.metal_graph_test;
@@ -2451,6 +2511,7 @@ int main(int argc, char **argv) {
     }
     if (tp_leader) ds4_tp_send_stop(tp_leader);
     ds4_engine_close(engine);
+    ds4_opencc_close(cfg.opencc);
     ds4_tp_free(tp_leader);
     ds4_dist_options_free(cfg.dist);
     ds4_prompt_prefix_free(&cfg.gen.prefix);
