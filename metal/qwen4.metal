@@ -562,6 +562,10 @@ struct ds4_metal_args_qwen4_conv_stream {
     uint32_t n_channels;
     uint32_t conv_kernel;   /* <= 4 */
     uint32_t apply_silu;
+    uint32_t read_only;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
 };
 
 /* Depthwise causal conv over the token axis.  x holds the raw inputs for
@@ -594,7 +598,9 @@ kernel void kernel_qwen4_conv_stream(
         win[K - 2] = raw;
         x[tok * C + c] = args.apply_silu ? qwen4_silu(acc) : acc;
     }
-    for (uint t = 0; t + 1 < K; t++) state[t * C + c] = win[t];
+    if (!args.read_only) {
+        for (uint t = 0; t + 1 < K; t++) state[t * C + c] = win[t];
+    }
 }
 
 struct ds4_metal_args_qwen4_conv_stream_rows {
@@ -795,7 +801,7 @@ struct ds4_metal_args_qwen4_gdn_scan {
     uint32_t head_dim;
     uint32_t snap_tok;     /* copy the state after this token into snap_state (UINT32_MAX: never) */
     uint32_t snap2_tok;    /* second snapshot point for 3-row MTP verifies (UINT32_MAX: never) */
-    uint32_t pad1;
+    uint32_t read_only;
     uint32_t pad2;
 };
 
@@ -857,7 +863,9 @@ kernel void kernel_qwen4_gdn_scan(
             for (uint i = 0; i < npt; i++) snap2row[i] = s[i];
         }
     }
-    for (uint i = 0; i < npt; i++) srow[i] = s[i];
+    if (!args.read_only) {
+        for (uint i = 0; i < npt; i++) srow[i] = s[i];
+    }
 }
 
 /* Scan for head_dim 128: one simdgroup per (v-head, 4 consecutive dv
@@ -1020,7 +1028,9 @@ kernel void kernel_qwen4_gdn_scan_r4(
             for (uint r = 0; r < 4; r++) *(device float4 *)(snap2row + r * D) = s[r];
         }
     }
-    for (uint r = 0; r < 4; r++) *(device float4 *)(srow + r * D) = s[r];
+    if (!args.read_only) {
+        for (uint r = 0; r < 4; r++) *(device float4 *)(srow + r * D) = s[r];
+    }
 }
 
 struct ds4_metal_args_qwen4_gdn_out {
@@ -1148,7 +1158,7 @@ struct ds4_metal_args_qwen4_ple_conv {
     uint32_t weight_type;
     uint32_t snap_tok;     /* copy the history after this token into snap_history */
     uint32_t snap2_tok;    /* second snapshot point for 3-row MTP verifies */
-    uint32_t pad2;
+    uint32_t read_only;
 };
 
 /* R += gated + silu(dilated depthwise conv of normed).  history holds the
@@ -1196,7 +1206,9 @@ kernel void kernel_qwen4_ple_conv(
             for (uint t = 0; t < H; t++) snap2_history[t * C + c] = hist[t];
         }
     }
-    for (uint t = 0; t < H; t++) history[t * C + c] = hist[t];
+    if (!args.read_only) {
+        for (uint t = 0; t < H; t++) history[t * C + c] = hist[t];
+    }
 }
 
 /* --- router ------------------------------------------------------------- */
@@ -5911,5 +5923,856 @@ kernel void kernel_qwen4_steer_stage_f32(
 
     for (uint c = 0, d = tid; d < D; c++, d += 256u) {
         y_row[d] = y_out[c];
+    }
+}
+
+/* --- DFlash2 block drafter & read-only verify history commit ----------- */
+
+static inline uint16_t dfl_f32_to_bf16(float f) {
+    uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static inline float dfl_bf16_to_f32(uint16_t u) {
+    return as_type<float>(uint(u) << 16);
+}
+
+struct ds4_metal_args_qwen4_hist_advance {
+    uint32_t n_commit;
+    uint32_t C;
+    uint32_t H;
+    uint32_t pad0;
+};
+
+kernel void kernel_qwen4_hist_advance(
+        constant ds4_metal_args_qwen4_hist_advance & args,
+        device float       *hist,
+        device const float *rows,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint c = tgpig.x * ntg.x + tid;
+    const uint C = args.C, H = args.H, nc = args.n_commit;
+    if (c >= C || H == 0u || H > 16u || nc == 0u) return;
+    float out_v[16];
+    if (nc >= H) {
+        const uint base = nc - H;
+        for (uint t = 0u; t < H; t++) out_v[t] = rows[(uint64_t)(base + t) * C + c];
+    } else {
+        const uint keep = H - nc;
+        for (uint t = 0u; t < keep; t++) out_v[t] = hist[(uint64_t)(t + nc) * C + c];
+        for (uint t = keep; t < H; t++) out_v[t] = rows[(uint64_t)(t - keep) * C + c];
+    }
+    for (uint t = 0u; t < H; t++) hist[(uint64_t)t * C + c] = out_v[t];
+}
+
+struct ds4_metal_args_dfl_capture {
+    uint32_t slot;
+    uint32_t src_row_off;
+    uint32_t dst_row_off;
+    uint32_t n_rows;
+    uint32_t hidden;
+    uint32_t hc;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+kernel void kernel_qwen4_dfl_capture_tap(
+        constant ds4_metal_args_dfl_capture & args,
+        device ushort      *tap_bf16,
+        device const float *src_f32,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint c = tgpig.x * ntg.x + tid;
+    const uint r = tgpig.y;
+    const uint H = args.hidden;
+    if (r >= args.n_rows || c >= H) return;
+    const float v = src_f32[(uint64_t)(args.src_row_off + r) * H + c];
+    tap_bf16[((uint64_t)(args.dst_row_off + r) * 5u + args.slot) * H + c] = dfl_f32_to_bf16(v);
+}
+
+kernel void kernel_qwen4_dfl_capture_tap4(
+        constant ds4_metal_args_dfl_capture & args,
+        device ushort      *tap_bf16,
+        device const float *src_hc_f32,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint c = tgpig.x * ntg.x + tid;
+    const uint r = tgpig.y;
+    const uint H = args.hidden, hc = args.hc;
+    if (r >= args.n_rows || c >= H || hc == 0u) return;
+    device const float *base = src_hc_f32 + (uint64_t)(args.src_row_off + r) * (hc * H) + c;
+    float mean = 0.0f;
+    if (hc == 4u) {
+        mean = 0.25f * ((base[0] + base[H]) + (base[2u * H] + base[3u * H]));
+    } else {
+        for (uint s = 0u; s < hc; s++) mean += base[(uint64_t)s * H];
+        mean /= (float)hc;
+    }
+    tap_bf16[((uint64_t)(args.dst_row_off + r) * 5u + args.slot) * H + c] = dfl_f32_to_bf16(mean);
+}
+
+struct ds4_metal_args_dfl_linear {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t x_is_bf16;
+};
+
+kernel void kernel_qwen4_dfl_linear_bf16(
+        constant ds4_metal_args_dfl_linear & args,
+        device float        *y_f32,
+        device const ushort *w_bf16,
+        device const char   *x_raw,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint row = tgpig.x * 4u + sgitg;
+    if (row >= args.N || args.M == 0u || args.M > 8u) return;
+    const uint M = args.M, K = args.K;
+    device const ushort *wr = w_bf16 + (uint64_t)row * K;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (args.x_is_bf16) {
+        device const ushort *xb = (device const ushort *)x_raw;
+        if ((K & 3u) == 0u) {
+            for (uint k = (uint)tiisg * 4u; k < K; k += 128u) {
+                const float w0 = dfl_bf16_to_f32(wr[k + 0u]);
+                const float w1 = dfl_bf16_to_f32(wr[k + 1u]);
+                const float w2 = dfl_bf16_to_f32(wr[k + 2u]);
+                const float w3 = dfl_bf16_to_f32(wr[k + 3u]);
+                for (uint m = 0u; m < M; m++) {
+                    device const ushort *xr = xb + (uint64_t)m * K + k;
+                    acc[m] = fma(w0, dfl_bf16_to_f32(xr[0]), acc[m]);
+                    acc[m] = fma(w1, dfl_bf16_to_f32(xr[1]), acc[m]);
+                    acc[m] = fma(w2, dfl_bf16_to_f32(xr[2]), acc[m]);
+                    acc[m] = fma(w3, dfl_bf16_to_f32(xr[3]), acc[m]);
+                }
+            }
+        } else {
+            for (uint k = tiisg; k < K; k += 32u) {
+                const float wv = dfl_bf16_to_f32(wr[k]);
+                for (uint m = 0u; m < M; m++) acc[m] = fma(wv, dfl_bf16_to_f32(xb[(uint64_t)m * K + k]), acc[m]);
+            }
+        }
+    } else {
+        device const float *xf = (device const float *)x_raw;
+        if ((K & 3u) == 0u) {
+            for (uint k = (uint)tiisg * 4u; k < K; k += 128u) {
+                const float w0 = dfl_bf16_to_f32(wr[k + 0u]);
+                const float w1 = dfl_bf16_to_f32(wr[k + 1u]);
+                const float w2 = dfl_bf16_to_f32(wr[k + 2u]);
+                const float w3 = dfl_bf16_to_f32(wr[k + 3u]);
+                for (uint m = 0u; m < M; m++) {
+                    device const float *xr = xf + (uint64_t)m * K + k;
+                    acc[m] = fma(w0, xr[0], acc[m]);
+                    acc[m] = fma(w1, xr[1], acc[m]);
+                    acc[m] = fma(w2, xr[2], acc[m]);
+                    acc[m] = fma(w3, xr[3], acc[m]);
+                }
+            }
+        } else {
+            for (uint k = tiisg; k < K; k += 32u) {
+                const float wv = dfl_bf16_to_f32(wr[k]);
+                for (uint m = 0u; m < M; m++) acc[m] = fma(wv, xf[(uint64_t)m * K + k], acc[m]);
+            }
+        }
+    }
+    for (uint m = 0u; m < M; m++) {
+        const float s = simd_sum(acc[m]);
+        if (tiisg == 0u) y_f32[(uint64_t)m * args.N + row] = s;
+    }
+}
+
+kernel void kernel_qwen4_dfl_gate_up_bf16(
+        constant ds4_metal_args_dfl_linear & args,
+        device float        *act_f32,
+        device const ushort *w_gate_bf16,
+        device const ushort *w_up_bf16,
+        device const float  *x_f32,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint row = tgpig.x * 4u + sgitg;
+    const uint M = args.M, I = args.N, K = args.K;
+    if (row >= I || M == 0u || M > 8u) return;
+    device const ushort *wg = w_gate_bf16 + (uint64_t)row * K;
+    device const ushort *wu = w_up_bf16 + (uint64_t)row * K;
+    float ag[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float au[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if ((K & 3u) == 0u) {
+        for (uint k = (uint)tiisg * 4u; k < K; k += 128u) {
+            const float g0 = dfl_bf16_to_f32(wg[k + 0u]), g1 = dfl_bf16_to_f32(wg[k + 1u]);
+            const float g2 = dfl_bf16_to_f32(wg[k + 2u]), g3 = dfl_bf16_to_f32(wg[k + 3u]);
+            const float u0 = dfl_bf16_to_f32(wu[k + 0u]), u1 = dfl_bf16_to_f32(wu[k + 1u]);
+            const float u2 = dfl_bf16_to_f32(wu[k + 2u]), u3 = dfl_bf16_to_f32(wu[k + 3u]);
+            for (uint m = 0u; m < M; m++) {
+                device const float *xr = x_f32 + (uint64_t)m * K + k;
+                const float xv0 = xr[0], xv1 = xr[1], xv2 = xr[2], xv3 = xr[3];
+                ag[m] = fma(g0, xv0, ag[m]); ag[m] = fma(g1, xv1, ag[m]);
+                ag[m] = fma(g2, xv2, ag[m]); ag[m] = fma(g3, xv3, ag[m]);
+                au[m] = fma(u0, xv0, au[m]); au[m] = fma(u1, xv1, au[m]);
+                au[m] = fma(u2, xv2, au[m]); au[m] = fma(u3, xv3, au[m]);
+            }
+        }
+    } else {
+        for (uint k = tiisg; k < K; k += 32u) {
+            const float gv = dfl_bf16_to_f32(wg[k]), uv = dfl_bf16_to_f32(wu[k]);
+            for (uint m = 0u; m < M; m++) {
+                const float xv = x_f32[(uint64_t)m * K + k];
+                ag[m] = fma(gv, xv, ag[m]);
+                au[m] = fma(uv, xv, au[m]);
+            }
+        }
+    }
+    for (uint m = 0u; m < M; m++) {
+        const float gs = simd_sum(ag[m]);
+        const float us = simd_sum(au[m]);
+        if (tiisg == 0u) act_f32[(uint64_t)m * I + row] = qwen4_silu(gs) * us;
+    }
+}
+
+struct ds4_metal_args_dfl_norm {
+    uint32_t M;
+    uint32_t H;
+    uint32_t group_size;
+    uint32_t is_final;
+    float    eps;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+
+kernel void kernel_qwen4_dfl_rmsnorm_bf16(
+        constant ds4_metal_args_dfl_norm & args,
+        device float        *y_f32,
+        device const float  *x_f32,
+        device const ushort *w_bf16,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint m = tgpig.x, H = args.H;
+    if (m >= args.M || H == 0u) return;
+    threadgroup float red[8];
+    const uint nsg = ntg.x / 32u;
+    device const float *xr = x_f32 + (uint64_t)m * H;
+    device float *yr = y_f32 + (uint64_t)m * H;
+    float sq = 0.0f;
+    for (uint c = tid; c < H; c += ntg.x) {
+        const float v = xr[c];
+        sq = fma(v, v, sq);
+    }
+    sq = simd_sum(sq);
+    if (tiisg == 0u) red[sgitg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint q = 0u; q < nsg; q++) tot += red[q];
+    const float r = rsqrt(tot / (float)H + args.eps);
+    for (uint c = tid; c < H; c += ntg.x) yr[c] = xr[c] * r * dfl_bf16_to_f32(w_bf16[c]);
+}
+
+kernel void kernel_qwen4_dfl_gconv_in(
+        constant ds4_metal_args_dfl_norm & args,
+        device float        *x_out,
+        device const float  *x_in,
+        device const float  *dyn,
+        device const ushort *base_bf16,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint c = tgpig.x * ntg.x + tid;
+    const uint m = tgpig.y;
+    const uint H = args.H, gs = args.group_size;
+    if (m >= args.M || c >= H || gs == 0u) return;
+    const uint grp = H / gs;
+    const uint dyn_dim = 4u * grp;
+    const uint g = c / gs;
+    device const float *dm = dyn + (uint64_t)m * dyn_dim;
+    float v = (dfl_bf16_to_f32(base_bf16[c]) + dm[g]) * x_in[(uint64_t)m * H + c];
+    if (m > 0u) {
+        v += (dfl_bf16_to_f32(base_bf16[H + c]) + dm[grp + g]) * x_in[(uint64_t)(m - 1u) * H + c];
+    }
+    x_out[(uint64_t)m * H + c] = v;
+}
+
+kernel void kernel_qwen4_dfl_gconv_res_norm(
+        constant ds4_metal_args_dfl_norm & args,
+        device float        *h_inout,
+        device float        *x_out,
+        device const float  *y_in,
+        device const float  *dyn,
+        device const ushort *base_bf16,
+        device const ushort *next_ln_bf16,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint m = tgpig.x, H = args.H, gs = args.group_size;
+    if (m >= args.M || H == 0u || gs == 0u) return;
+    threadgroup float red[8];
+    const uint nsg = ntg.x / 32u;
+    const uint grp = H / gs;
+    const uint dyn_dim = 4u * grp;
+    device const float *dm = dyn + (uint64_t)m * dyn_dim + 2u * grp;
+    device const ushort *b1 = base_bf16 + 2u * H;
+
+    float sq = 0.0f;
+    for (uint c = tid; c < H; c += ntg.x) {
+        const uint g = c / gs;
+        float v = (dfl_bf16_to_f32(b1[c]) + dm[g]) * y_in[(uint64_t)m * H + c];
+        if (m > 0u) {
+            v += (dfl_bf16_to_f32(b1[H + c]) + dm[grp + g]) * y_in[(uint64_t)(m - 1u) * H + c];
+        }
+        const float nh = h_inout[(uint64_t)m * H + c] + v;
+        h_inout[(uint64_t)m * H + c] = nh;
+        sq = fma(nh, nh, sq);
+    }
+    if (args.is_final != 0u && m == 0u) return;
+    sq = simd_sum(sq);
+    if (tiisg == 0u) red[sgitg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint q = 0u; q < nsg; q++) tot += red[q];
+    const float r = rsqrt(tot / (float)H + args.eps);
+    const uint out_m = args.is_final ? (m - 1u) : m;
+    for (uint c = tid; c < H; c += ntg.x) {
+        x_out[(uint64_t)out_m * H + c] = h_inout[(uint64_t)m * H + c] * r * dfl_bf16_to_f32(next_ln_bf16[c]);
+    }
+}
+
+struct ds4_metal_args_dfl_rope {
+    uint32_t mode;
+    uint32_t mc;
+    uint32_t n_q_head;
+    uint32_t n_kv_head;
+    uint32_t head_dim;
+    uint32_t win;
+    int32_t  pos0;
+    float    eps;
+};
+
+static inline float dfl_norm_rope_dim(
+        float x, device const ushort *w, device const float *rope_inv,
+        uint d, uint HD, int32_t pos, float eps,
+        threadgroup float *sh, threadgroup float *v_buf,
+        ushort tid, ushort3 ntg, ushort sgitg, ushort tiisg) {
+    float s = simd_sum(x * x);
+    if (tiisg == 0u) sh[sgitg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint nsg = ntg.x / 32u;
+    float tot = 0.0f;
+    for (uint q = 0u; q < nsg; q++) tot += sh[q];
+    const float rr = rsqrt(tot / (float)HD + eps);
+    v_buf[d] = rr * x * dfl_bf16_to_f32(w[d]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint half_hd = HD >> 1;
+    const uint i = d & (half_hd - 1u);
+    float cs = 0.0f;
+    const float sn = metal::precise::sincos((float)pos * rope_inv[i], cs);
+    return (d < half_hd) ? (v_buf[d] * cs - v_buf[d + half_hd] * sn)
+                         : (v_buf[d] * cs + v_buf[d - half_hd] * sn);
+}
+
+kernel void kernel_qwen4_dfl_qkv_norm_rope(
+        constant ds4_metal_args_dfl_rope & args,
+        device float        *q_f32,
+        device char         *k_out,
+        device char         *v_out,
+        device const float  *src_f32,
+        device const ushort *qn_bf16,
+        device const ushort *kn_bf16,
+        device const float  *rope_inv,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint m = tgpig.x, y = tgpig.y, d = tid;
+    const uint HD = args.head_dim, NH = args.n_q_head, NKV = args.n_kv_head;
+    if (m >= args.mc || d >= HD) return;
+    threadgroup float sh[8];
+    threadgroup float v_buf[256];
+    const int32_t pm = args.pos0 + (int32_t)m;
+    if (args.mode == 0u) {
+        const uint qkv_dim = (NH + 2u * NKV) * HD;
+        device const float *src = src_f32 + (uint64_t)m * qkv_dim;
+        device float *kf = (device float *)k_out;
+        device float *vf = (device float *)v_out;
+        if (y >= NH + NKV) {
+            const uint hv = y - (NH + NKV);
+            vf[((uint64_t)m * NKV + hv) * HD + d] = src[(NH + NKV + hv) * HD + d];
+        } else if (y < NH) {
+            const float x = src[y * HD + d];
+            q_f32[((uint64_t)m * NH + y) * HD + d] = dfl_norm_rope_dim(
+                x, qn_bf16, rope_inv, d, HD, pm, args.eps, sh, v_buf, tid, ntg, sgitg, tiisg);
+        } else {
+            const uint hk = y - NH;
+            const float x = src[(NH + hk) * HD + d];
+            kf[((uint64_t)m * NKV + hk) * HD + d] = dfl_norm_rope_dim(
+                x, kn_bf16, rope_inv, d, HD, pm, args.eps, sh, v_buf, tid, ntg, sgitg, tiisg);
+        }
+    } else {
+        const uint kv_dim = 2u * NKV * HD;
+        const uint hk = y % NKV;
+        const uint64_t slot = (uint64_t)((uint32_t)pm & (args.win - 1u));
+        const uint64_t dst_off = ((uint64_t)hk * args.win + slot) * HD + d;
+        device const float *src = src_f32 + (uint64_t)m * kv_dim;
+        device ushort *rk = (device ushort *)k_out;
+        device ushort *rv = (device ushort *)v_out;
+        if (y >= NKV) {
+            rv[dst_off] = dfl_f32_to_bf16(src[(NKV + hk) * HD + d]);
+        } else {
+            const float x = src[hk * HD + d];
+            rk[dst_off] = dfl_f32_to_bf16(dfl_norm_rope_dim(
+                x, kn_bf16, rope_inv, d, HD, pm, args.eps, sh, v_buf, tid, ntg, sgitg, tiisg));
+        }
+    }
+}
+
+struct ds4_metal_args_dfl_attn {
+    int32_t  pos0;
+    uint32_t is_causal;
+    uint32_t M;
+    uint32_t n_q_head;
+    uint32_t n_kv_head;
+    uint32_t head_dim;
+    uint32_t win;
+    uint32_t pad0;
+};
+
+#define DS4_DFL_DSPLITS 32u
+#define DS4_DFL_DPART 132u
+
+kernel void kernel_qwen4_dfl_attn_part(
+        constant ds4_metal_args_dfl_attn & args,
+        device float        *part,
+        device const float  *q_buf,
+        device const float  *kb_buf,
+        device const float  *vb_buf,
+        device const ushort *rk_bf16,
+        device const ushort *rv_bf16,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint g = tgpig.x;
+    const uint s = tgpig.y;
+    const uint m0 = tgpig.z * 4u;
+    const uint NH = args.n_q_head, NKV = args.n_kv_head, HD = args.head_dim, M = args.M, WIN = args.win;
+    const uint ratio = NH / NKV;
+    if (g >= NKV || m0 >= M || ratio > 8u) return;
+    const bool active_sg = (sgitg < ratio);
+    const uint hq = active_sg ? (g * ratio + sgitg) : (g * ratio);
+
+    const int32_t p = args.pos0;
+    const int32_t k0 = p > (int32_t)(WIN - 1u) ? (p - (int32_t)(WIN - 1u)) : 0;
+    const uint nctx = p > k0 ? (uint)(p - k0) : 0u;
+    const uint chunk = max(32u, (nctx + DS4_DFL_DSPLITS - 1u) / DS4_DFL_DSPLITS);
+    const uint j0 = s * chunk;
+    const uint cnt = (s < DS4_DFL_DSPLITS && nctx > j0) ? min(chunk, nctx - j0) : 0u;
+    if (s < DS4_DFL_DSPLITS && cnt == 0u) return;
+
+    const uint npt = HD / 32u;
+    const uint d0 = (uint)tiisg * npt;
+    const float scale = rsqrt((float)HD);
+    float qv[4][4];
+    for (uint r = 0u; r < 4u; r++) {
+        const uint m = m0 + r;
+        for (uint i = 0u; i < 4u; i++) {
+            qv[r][i] = (active_sg && m < M && i < npt) ? q_buf[((uint64_t)m * NH + hq) * HD + d0 + i] * scale : 0.0f;
+        }
+    }
+
+    float mx[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    float l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float o[4][4] = {{0}};
+
+    threadgroup ushort s_k[16][128];
+    threadgroup ushort s_v[16][128];
+
+    if (s == DS4_DFL_DSPLITS) {
+        if (active_sg) {
+            for (uint j = 0u; j < M; j++) {
+                device const float *kp = kb_buf + ((uint64_t)j * NKV + g) * HD + d0;
+                device const float *vp = vb_buf + ((uint64_t)j * NKV + g) * HD + d0;
+                float kf[4], vf[4];
+                for (uint i = 0u; i < 4u; i++) {
+                    kf[i] = i < npt ? kp[i] : 0.0f;
+                    vf[i] = i < npt ? vp[i] : 0.0f;
+                }
+                for (uint r = 0u; r < 4u; r++) {
+                    const uint m = m0 + r;
+                    if (m >= M || (args.is_causal && j > m)) continue;
+                    float dot = 0.0f;
+                    for (uint i = 0u; i < 4u; i++) dot = fma(qv[r][i], kf[i], dot);
+                    const float sc = simd_sum(dot);
+                    const float mn = max(mx[r], sc);
+                    const float cf = (mx[r] == -INFINITY) ? 0.0f : exp(mx[r] - mn);
+                    const float e = exp(sc - mn);
+                    l[r] = fma(l[r], cf, e);
+                    for (uint i = 0u; i < 4u; i++) o[r][i] = fma(o[r][i], cf, e * vf[i]);
+                    mx[r] = mn;
+                }
+            }
+        }
+    } else {
+        for (uint t0 = 0u; t0 < cnt; t0 += 16u) {
+            const uint tcnt = min(16u, cnt - t0);
+            for (uint idx = tid; idx < tcnt * HD; idx += 256u) {
+                const uint row = idx / HD;
+                const uint d = idx - row * HD;
+                const uint slot = (uint)(k0 + (int32_t)(j0 + t0 + row)) & (WIN - 1u);
+                const uint64_t off = ((uint64_t)g * WIN + slot) * HD + d;
+                s_k[row][d] = rk_bf16[off];
+                s_v[row][d] = rv_bf16[off];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active_sg) {
+                for (uint j = 0u; j < tcnt; j++) {
+                    const int32_t kpos = k0 + (int32_t)(j0 + t0 + j);
+                    float kf[4], vf[4];
+                    for (uint i = 0u; i < 4u; i++) {
+                        kf[i] = i < npt ? dfl_bf16_to_f32(s_k[j][d0 + i]) : 0.0f;
+                        vf[i] = i < npt ? dfl_bf16_to_f32(s_v[j][d0 + i]) : 0.0f;
+                    }
+                    for (uint r = 0u; r < 4u; r++) {
+                        const uint m = m0 + r;
+                        if (m >= M || kpos < p + (int32_t)m - (int32_t)(WIN - 1u)) continue;
+                        float dot = 0.0f;
+                        for (uint i = 0u; i < 4u; i++) dot = fma(qv[r][i], kf[i], dot);
+                        const float sc = simd_sum(dot);
+                        const float mn = max(mx[r], sc);
+                        const float cf = (mx[r] == -INFINITY) ? 0.0f : exp(mx[r] - mn);
+                        const float e = exp(sc - mn);
+                        l[r] = fma(l[r], cf, e);
+                        for (uint i = 0u; i < 4u; i++) o[r][i] = fma(o[r][i], cf, e * vf[i]);
+                        mx[r] = mn;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!active_sg) return;
+    for (uint r = 0u; r < 4u; r++) {
+        const uint m = m0 + r;
+        if (m >= M) continue;
+        device float *pp = part + (((uint64_t)s * NH + hq) * M + m) * DS4_DFL_DPART;
+        if (tiisg == 0u) {
+            pp[0] = mx[r];
+            pp[1] = l[r];
+        }
+        if (mx[r] > -INFINITY) {
+            for (uint i = 0u; i < npt; i++) pp[4u + d0 + i] = o[r][i];
+        }
+    }
+}
+
+kernel void kernel_qwen4_dfl_attn_comb(
+        constant ds4_metal_args_dfl_attn & args,
+        device float       *out_f32,
+        device const float *part,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint hq = tgpig.x, m = tgpig.y;
+    const uint NH = args.n_q_head, M = args.M, HD = args.head_dim, WIN = args.win;
+    if (hq >= NH || m >= M) return;
+    const int32_t p = args.pos0;
+    const int32_t k0 = p > (int32_t)(WIN - 1u) ? (p - (int32_t)(WIN - 1u)) : 0;
+    const uint nctx = p > k0 ? (uint)(p - k0) : 0u;
+    const uint chunk = max(32u, (nctx + DS4_DFL_DSPLITS - 1u) / DS4_DFL_DSPLITS);
+    const uint n_act = nctx > 0u ? ((nctx + chunk - 1u) / chunk) : 0u;
+    const uint hm_off = (hq * M + m) * DS4_DFL_DPART;
+    const uint s_stride = NH * M * DS4_DFL_DPART;
+
+    float mx = part[(uint64_t)DS4_DFL_DSPLITS * s_stride + hm_off];
+    for (uint s = 0u; s < n_act; s++) mx = max(mx, part[(uint64_t)s * s_stride + hm_off]);
+
+    for (uint d = tid; d < HD; d += ntg.x) {
+        float L = 0.0f, O = 0.0f;
+        for (uint s = 0u; s < n_act; s++) {
+            device const float *pp = part + (uint64_t)s * s_stride + hm_off;
+            const float ms = pp[0];
+            if (ms == -INFINITY) continue;
+            const float cf = exp(ms - mx);
+            L = fma(pp[1], cf, L);
+            O = fma(pp[4u + d], cf, O);
+        }
+        {
+            device const float *pp = part + (uint64_t)DS4_DFL_DSPLITS * s_stride + hm_off;
+            const float ms = pp[0];
+            if (ms != -INFINITY) {
+                const float cf = exp(ms - mx);
+                L = fma(pp[1], cf, L);
+                O = fma(pp[4u + d], cf, O);
+            }
+        }
+        out_f32[((uint64_t)m * NH + hq) * HD + d] = (L > 0.0f) ? (O / L) : 0.0f;
+    }
+}
+
+struct ds4_metal_args_dfl_top16 {
+    uint32_t n_draft;
+    uint32_t V;
+    uint32_t n_groups;
+    uint32_t suppress_words;
+    float    output_multiplier;
+    uint32_t top_k;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+kernel void kernel_qwen4_dfl_logits_top16_part(
+        constant ds4_metal_args_dfl_top16 & args,
+        device float         *part_vals,
+        device int           *part_ids,
+        device const float   *logits,
+        device const uint    *suppress_bits,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint g = tgpig.x, j = tgpig.y;
+    const uint V = args.V, ng = args.n_groups, tk = args.top_k;
+    if (g >= ng || j >= args.n_draft || tk == 0u || tk > 32u) return;
+    const uint rpc = (V + ng - 1u) / ng;
+    const uint v0 = g * rpc;
+    const uint v1 = min(V, v0 + rpc);
+    const uint cnt = (v1 > v0) ? (v1 - v0) : 0u;
+    device const float *row = logits + (uint64_t)j * V;
+    const float mul = args.output_multiplier;
+
+    threadgroup float sh_v[8];
+    threadgroup int sh_i[8];
+    threadgroup int sh_win;
+    threadgroup float best_v[32];
+    threadgroup int best_i[32];
+    threadgroup uint filled;
+    if (tid == 0u) filled = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint base = 0u; base < cnt; base += 256u) {
+        const uint vid = v0 + base + tid;
+        float lv = -INFINITY;
+        int li = 0x7fffffff;
+        if (base + tid < cnt) {
+            const uint word = vid >> 5;
+            const bool sup = args.suppress_words > 0u && word < args.suppress_words &&
+                ((suppress_bits[word] >> (vid & 31u)) & 1u) != 0u;
+            if (!sup) {
+                const float sc = row[vid] * mul;
+                if (isfinite(sc)) {
+                    lv = sc;
+                    li = (int)vid;
+                }
+            }
+        }
+        const uint want = min(tk, cnt - base);
+        for (uint t = 0u; t < want; t++) {
+            float bv = lv;
+            int bi = li;
+            for (uint o = 16u; o > 0u; o >>= 1u) {
+                const float ov = simd_shuffle_xor(bv, o);
+                const int oi = simd_shuffle_xor(bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (tiisg == 0u) { sh_v[sgitg] = bv; sh_i[sgitg] = bi; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float mv = sh_v[0];
+                int mi = sh_i[0];
+                for (uint w = 1u; w < 8u; w++) {
+                    if (sh_v[w] > mv || (sh_v[w] == mv && sh_i[w] < mi)) { mv = sh_v[w]; mi = sh_i[w]; }
+                }
+                sh_win = mi;
+                if (mv > -INFINITY && mi != 0x7fffffff) {
+                    if (filled < tk) {
+                        uint pos = filled;
+                        while (pos > 0u && (mv > best_v[pos - 1u] || (mv == best_v[pos - 1u] && mi < best_i[pos - 1u]))) pos--;
+                        for (uint s = filled; s > pos; s--) { best_v[s] = best_v[s - 1u]; best_i[s] = best_i[s - 1u]; }
+                        best_v[pos] = mv; best_i[pos] = mi;
+                        filled++;
+                    } else if (mv > best_v[tk - 1u] || (mv == best_v[tk - 1u] && mi < best_i[tk - 1u])) {
+                        uint pos = tk - 1u;
+                        while (pos > 0u && (mv > best_v[pos - 1u] || (mv == best_v[pos - 1u] && mi < best_i[pos - 1u]))) pos--;
+                        for (uint s = tk - 1u; s > pos; s--) { best_v[s] = best_v[s - 1u]; best_i[s] = best_i[s - 1u]; }
+                        best_v[pos] = mv; best_i[pos] = mi;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (li == sh_win && sh_win != 0x7fffffff) {
+                lv = -INFINITY;
+                li = 0x7fffffff;
+            }
+        }
+    }
+
+    if (tid == 0u) {
+        const uint64_t off = ((uint64_t)j * ng + g) * tk;
+        for (uint t = 0u; t < tk; t++) {
+            part_vals[off + t] = (t < filled) ? best_v[t] : -INFINITY;
+            part_ids[off + t] = (t < filled) ? best_i[t] : 0x7fffffff;
+        }
+    }
+}
+
+kernel void kernel_qwen4_dfl_logits_top16_merge(
+        constant ds4_metal_args_dfl_top16 & args,
+        device float       *top_vals,
+        device int         *top_ids,
+        device const float *part_vals,
+        device const int   *part_ids,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint j = tgpig.x, ng = args.n_groups, tk = args.top_k;
+    if (j >= args.n_draft || ng > 1024u || tk == 0u || tk > 32u) return;
+    threadgroup float s_wv[8];
+    threadgroup int s_wi[8];
+    threadgroup int s_win;
+
+    device const float *pv = part_vals + (uint64_t)j * ng * tk;
+    device const int *pi = part_ids + (uint64_t)j * ng * tk;
+    uint p[4] = {0u, 0u, 0u, 0u};
+    float cv[4];
+    int ci[4];
+    for (uint k = 0u; k < 4u; k++) {
+        const uint g = (uint)tid + k * 256u;
+        if (g < ng) {
+            cv[k] = pv[(uint64_t)g * tk];
+            ci[k] = pi[(uint64_t)g * tk];
+        } else {
+            cv[k] = -INFINITY;
+            ci[k] = 0x7fffffff;
+        }
+    }
+
+    for (uint t = 0u; t < tk; t++) {
+        float bv = cv[0];
+        int bi = ci[0];
+        for (uint k = 1u; k < 4u; k++) {
+            if (cv[k] > bv || (cv[k] == bv && ci[k] < bi)) { bv = cv[k]; bi = ci[k]; }
+        }
+        for (uint o = 16u; o > 0u; o >>= 1u) {
+            const float ov = simd_shuffle_xor(bv, o);
+            const int oi = simd_shuffle_xor(bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (tiisg == 0u) { s_wv[sgitg] = bv; s_wi[sgitg] = bi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float mv = s_wv[0];
+            int mi = s_wi[0];
+            for (uint w = 1u; w < 8u; w++) {
+                if (s_wv[w] > mv || (s_wv[w] == mv && s_wi[w] < mi)) { mv = s_wv[w]; mi = s_wi[w]; }
+            }
+            top_vals[(uint64_t)j * tk + t] = mv;
+            top_ids[(uint64_t)j * tk + t] = mi;
+            s_win = mi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int win = s_win;
+        for (uint k = 0u; k < 4u; k++) {
+            if (ci[k] == win && win != 0x7fffffff) {
+                p[k]++;
+                const uint g = (uint)tid + k * 256u;
+                if (g < ng && p[k] < tk) {
+                    cv[k] = pv[(uint64_t)g * tk + p[k]];
+                    ci[k] = pi[(uint64_t)g * tk + p[k]];
+                } else {
+                    cv[k] = -INFINITY;
+                    ci[k] = 0x7fffffff;
+                }
+            }
+        }
+    }
+}
+
+struct ds4_metal_args_dfl_sel {
+    int32_t  prev_tok;
+    uint32_t n_draft;
+    uint32_t V;
+    uint32_t rank;
+    uint32_t top_k;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+
+kernel void kernel_qwen4_dfl_sel_walk(
+        constant ds4_metal_args_dfl_sel & args,
+        device int          *out_toks,
+        device const float  *hp,
+        device const float  *top_vals,
+        device const int    *top_ids,
+        device const ushort *pred_cb_bf16,
+        device const ushort *succ_cb_bf16,
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint rk = args.rank, tk = args.top_k, nd = args.n_draft;
+    if (rk == 0u || rk > 512u || tk == 0u || tk > 32u || nd == 0u) return;
+    threadgroup float s_a[512];
+    threadgroup float s_sc[32];
+    threadgroup int s_cand[32];
+    threadgroup int s_pred;
+    if (tid == 0u) s_pred = (args.prev_tok >= 0 && (uint)args.prev_tok < args.V) ? args.prev_tok : -1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = 0u; j < nd; j++) {
+        const int pred = s_pred;
+        if (tid < rk) {
+            if (pred >= 0 && (uint)pred < args.V) {
+                s_a[tid] = dfl_bf16_to_f32(pred_cb_bf16[(uint64_t)pred * rk + tid]) *
+                           hp[(uint64_t)j * rk + tid];
+            } else {
+                s_a[tid] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint c = sgitg; c < tk; c += 16u) {
+            const int cand = top_ids[(uint64_t)j * tk + c];
+            const float tval = top_vals[(uint64_t)j * tk + c];
+            const bool ok = cand >= 0 && (uint)cand < args.V && isfinite(tval);
+            float sm = 0.0f;
+            if (ok) {
+                device const ushort *sr = succ_cb_bf16 + (uint64_t)cand * rk;
+                for (uint r = tiisg; r < rk; r += 32u) {
+                    sm = fma(s_a[r], dfl_bf16_to_f32(sr[r]), sm);
+                }
+            }
+            sm = simd_sum(sm);
+            if (tiisg == 0u) {
+                s_sc[c] = ok ? (tval + sm) : -INFINITY;
+                s_cand[c] = ok ? cand : -1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            int best = -1;
+            float bv = -INFINITY;
+            for (uint c = 0u; c < tk; c++) {
+                if (s_cand[c] >= 0) {
+                    const float v = s_sc[c];
+                    if (best < 0 || v > bv) { bv = v; best = (int)c; }
+                }
+            }
+            const int chosen = (best >= 0) ? s_cand[best] : 0;
+            s_pred = chosen;
+            out_toks[j] = chosen;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

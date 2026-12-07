@@ -2179,6 +2179,8 @@ static cli_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--suppress-tokens")) {
             c.engine.suppress_tokens_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--dflash2")) {
+            c.engine.dflash2_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--opencc")) {
             c.opencc_spec = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "-t") || !strcmp(arg, "--threads")) {

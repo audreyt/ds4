@@ -14,6 +14,7 @@
 #include "ds4.h"
 #include "ds4_gpu.h"
 #include "ds4_steer.h"
+#include "ds4_dflash2.h"
 
 bool ds4_log_is_tty(FILE *fp) {
     (void)fp;
@@ -4750,6 +4751,777 @@ static void test_steer_stage(void) {
     }
 }
 
+/* ---- DFlash2 & verify_ro tests ---- */
+
+static uint16_t dfl_test_f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static float dfl_test_bf16_to_f32(uint16_t u) {
+    uint32_t b = (uint32_t)u << 16;
+    float f;
+    memcpy(&f, &b, 4);
+    return f;
+}
+
+static uint16_t *dfl_rand_bf16(uint64_t n, float scale) {
+    uint16_t *v = malloc((size_t)(n ? n : 1u) * sizeof(uint16_t));
+    require_ok(v != NULL, "dfl_rand_bf16 alloc");
+    for (uint64_t i = 0; i < n; i++) v[i] = dfl_test_f32_to_bf16(scale * frand());
+    return v;
+}
+
+static ds4_gpu_tensor *dfl_upload_bytes(const void *data, uint64_t bytes) {
+    ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(bytes);
+    require_ok(t != NULL, "dfl bytes alloc");
+    if (data) {
+        require_ok(ds4_gpu_tensor_write(t, 0, data, bytes), "dfl bytes write");
+    } else {
+        uint8_t *z = calloc(1, (size_t)bytes);
+        require_ok(z != NULL && ds4_gpu_tensor_write(t, 0, z, bytes), "dfl bytes zero");
+        free(z);
+    }
+    return t;
+}
+
+static void test_dfl_hist_advance(void) {
+    const uint32_t Hs[2] = { 3u, 9u };
+    const uint32_t C = 128u;
+    for (int hi = 0; hi < 2; hi++) {
+        const uint32_t H = Hs[hi];
+        const uint32_t ncs[3] = { 1u, H, H + 3u };
+        for (int ci = 0; ci < 3; ci++) {
+            const uint32_t nc = ncs[ci];
+            float *init = rand_vec((uint64_t)H * C, 2.0f);
+            float *rows = rand_vec((uint64_t)nc * C, 2.0f);
+            double *ref = malloc((uint64_t)H * C * sizeof(double));
+            for (uint32_t c = 0; c < C; c++) {
+                if (nc >= H) {
+                    const uint32_t base = nc - H;
+                    for (uint32_t t = 0; t < H; t++) ref[(uint64_t)t * C + c] = rows[(uint64_t)(base + t) * C + c];
+                } else {
+                    const uint32_t keep = H - nc;
+                    for (uint32_t t = 0; t < keep; t++) ref[(uint64_t)t * C + c] = init[(uint64_t)(t + nc) * C + c];
+                    for (uint32_t t = keep; t < H; t++) ref[(uint64_t)t * C + c] = rows[(uint64_t)(t - keep) * C + c];
+                }
+            }
+            ds4_gpu_tensor *gh = upload(init, (uint64_t)H * C);
+            ds4_gpu_tensor *gr = upload(rows, (uint64_t)nc * C);
+            require_ok(ds4_gpu_qwen4_hist_advance_tensor(gh, gr, nc, C, H), "hist_advance");
+            char nm[64];
+            snprintf(nm, sizeof(nm), "dfl hist_advance H=%u nc=%u", H, nc);
+            check_tensor(nm, gh, ref, (uint64_t)H * C, 1e-7);
+            ds4_gpu_tensor_free(gr);
+            ds4_gpu_tensor_free(gh);
+            free(ref); free(rows); free(init);
+        }
+    }
+}
+
+static void test_dfl_verify_ro_and_commit(arena_t *a) {
+    /* 1. conv_stream RO verify + hist_advance commit (n_acc = 3 of T = 5) */
+    {
+        const uint32_t C = 128u, K = 4u, H = K - 1u, T = 5u, n_acc = 3u;
+        double *cw_s;
+        const uint64_t cw_off = arena_f32(a, (uint64_t)C * K, &cw_s, -0.5f, 0.5f);
+        free(cw_s);
+        float *init_h = rand_vec((uint64_t)H * C, 1.0f);
+        float *raw_x = rand_vec((uint64_t)T * C, 1.0f);
+        ds4_gpu_tensor *gh_ro = upload(init_h, (uint64_t)H * C);
+        ds4_gpu_tensor *gx_ro = upload(raw_x, (uint64_t)T * C);
+        ds4_gpu_tensor *gx_raw = upload(raw_x, (uint64_t)T * C);
+        ds4_gpu_tensor *gh_ref = upload(init_h, (uint64_t)H * C);
+        ds4_gpu_tensor *gx_ref = upload(raw_x, (uint64_t)n_acc * C);
+
+        ds4_gpu_qwen4_set_verify_ro(true);
+        require_ok(ds4_gpu_qwen4_conv_stream_tensor(gx_ro, gh_ro, a->base, a->size, cw_off, T, C, K, true), "conv RO");
+        ds4_gpu_qwen4_set_verify_ro(false);
+
+        float *got_h = download(gh_ro, (uint64_t)H * C);
+        require_ok(memcmp(got_h, init_h, (uint64_t)H * C * sizeof(float)) == 0, "conv RO preserved hist");
+        free(got_h);
+
+        require_ok(ds4_gpu_qwen4_conv_stream_tensor(gx_ref, gh_ref, a->base, a->size, cw_off, n_acc, C, K, true), "conv ref");
+        require_ok(ds4_gpu_qwen4_hist_advance_tensor(gh_ro, gx_raw, n_acc, C, H), "conv commit hist");
+
+        float *r1 = download(gx_ro, (uint64_t)n_acc * C);
+        float *r2 = download(gx_ref, (uint64_t)n_acc * C);
+        float *h1 = download(gh_ro, (uint64_t)H * C);
+        float *h2 = download(gh_ref, (uint64_t)H * C);
+        double *r2d = malloc((uint64_t)n_acc * C * sizeof(double));
+        double *h2d = malloc((uint64_t)H * C * sizeof(double));
+        for (uint64_t i = 0; i < (uint64_t)n_acc * C; i++) r2d[i] = r2[i];
+        for (uint64_t i = 0; i < (uint64_t)H * C; i++) h2d[i] = h2[i];
+        check_close("verify_ro conv output", r1, r2d, (uint64_t)n_acc * C, 1e-6);
+        check_close("verify_ro conv hist commit", h1, h2d, (uint64_t)H * C, 1e-7);
+        free(h2d); free(r2d); free(h2); free(h1); free(r2); free(r1);
+        ds4_gpu_tensor_free(gx_ref); ds4_gpu_tensor_free(gh_ref);
+        ds4_gpu_tensor_free(gx_raw); ds4_gpu_tensor_free(gx_ro); ds4_gpu_tensor_free(gh_ro);
+        free(raw_x); free(init_h);
+    }
+
+    /* 2. gdn_scan RO verify + partial replay commit (n_acc = 3 of T = 5) */
+    {
+        const uint32_t Hk = 2u, Hv = 6u, D = 64u, T = 5u, n_acc = 3u;
+        const uint32_t conv_dim = (2u * Hk + Hv) * D;
+        float *init_s = rand_vec((uint64_t)Hv * D * D, 0.2f);
+        float *qkv = rand_vec((uint64_t)T * conv_dim, 0.25f);
+        float *ga = rand_vec((uint64_t)T * Hv, 0.5f);
+        for (uint32_t i = 0; i < T * Hv; i++) ga[i] = 0.5f + 0.4f * fabsf(ga[i]);
+        float *gb = rand_vec((uint64_t)T * Hv, 0.5f);
+        ds4_gpu_tensor *gs_ro = upload(init_s, (uint64_t)Hv * D * D);
+        ds4_gpu_tensor *go_ro = upload(NULL, (uint64_t)T * Hv * D);
+        ds4_gpu_tensor *gqkv = upload(qkv, (uint64_t)T * conv_dim);
+        ds4_gpu_tensor *gga = upload(ga, (uint64_t)T * Hv);
+        ds4_gpu_tensor *ggb = upload(gb, (uint64_t)T * Hv);
+        ds4_gpu_tensor *gs_ref = upload(init_s, (uint64_t)Hv * D * D);
+        ds4_gpu_tensor *go_ref = upload(NULL, (uint64_t)n_acc * Hv * D);
+
+        ds4_gpu_qwen4_set_verify_ro(true);
+        require_ok(ds4_gpu_qwen4_gdn_scan_tensor(go_ro, gs_ro, gqkv, gga, ggb, T, Hk, Hv, D, NULL, 0u, NULL, 0u), "gdn RO");
+        ds4_gpu_qwen4_set_verify_ro(false);
+
+        float *got_s = download(gs_ro, (uint64_t)Hv * D * D);
+        require_ok(memcmp(got_s, init_s, (uint64_t)Hv * D * D * sizeof(float)) == 0, "gdn RO preserved state");
+        free(got_s);
+
+        ds4_gpu_tensor *vq = ds4_gpu_tensor_view(gqkv, 0, (uint64_t)n_acc * conv_dim * sizeof(float));
+        ds4_gpu_tensor *va = ds4_gpu_tensor_view(gga, 0, (uint64_t)n_acc * Hv * sizeof(float));
+        ds4_gpu_tensor *vb = ds4_gpu_tensor_view(ggb, 0, (uint64_t)n_acc * Hv * sizeof(float));
+        require_ok(vq && va && vb, "gdn ref views");
+        require_ok(ds4_gpu_qwen4_gdn_scan_tensor(go_ref, gs_ref, vq, va, vb, n_acc, Hk, Hv, D, NULL, 0u, NULL, 0u), "gdn ref");
+        require_ok(ds4_gpu_qwen4_gdn_scan_tensor(go_ro, gs_ro, vq, va, vb, n_acc, Hk, Hv, D, NULL, 0u, NULL, 0u), "gdn commit");
+        float *s1 = download(gs_ro, (uint64_t)Hv * D * D);
+        float *s2 = download(gs_ref, (uint64_t)Hv * D * D);
+        double *s2d = malloc((uint64_t)Hv * D * D * sizeof(double));
+        for (uint64_t i = 0; i < (uint64_t)Hv * D * D; i++) s2d[i] = s2[i];
+        check_close("verify_ro gdn state commit", s1, s2d, (uint64_t)Hv * D * D, 1e-6);
+        free(s2d); free(s2); free(s1);
+        ds4_gpu_tensor_free(vb); ds4_gpu_tensor_free(va); ds4_gpu_tensor_free(vq);
+        ds4_gpu_tensor_free(go_ref); ds4_gpu_tensor_free(gs_ref);
+        ds4_gpu_tensor_free(ggb); ds4_gpu_tensor_free(gga); ds4_gpu_tensor_free(gqkv);
+        ds4_gpu_tensor_free(go_ro); ds4_gpu_tensor_free(gs_ro);
+        free(gb); free(ga); free(qkv); free(init_s);
+    }
+
+    /* 3. ple_conv RO verify + hist_advance commit (n_acc = 3 of T = 5) */
+    {
+        const uint32_t C = 128u, K = 4u, dil = 3u, H = (K - 1u) * dil, T = 5u, n_acc = 3u;
+        double *pw_s;
+        const uint64_t pw_off = arena_f32(a, (uint64_t)C * K, &pw_s, -0.5f, 0.5f);
+        free(pw_s);
+        float *init_h = rand_vec((uint64_t)H * C, 1.0f);
+        float *init_R = rand_vec((uint64_t)T * C, 1.0f);
+        float *gated = rand_vec((uint64_t)T * C, 1.0f);
+        float *normed = rand_vec((uint64_t)T * C, 1.0f);
+
+        ds4_gpu_tensor *gh_ro = upload(init_h, (uint64_t)H * C);
+        ds4_gpu_tensor *gR_ro = upload(init_R, (uint64_t)T * C);
+        ds4_gpu_tensor *gg = upload(gated, (uint64_t)T * C);
+        ds4_gpu_tensor *gn = upload(normed, (uint64_t)T * C);
+        ds4_gpu_tensor *gh_ref = upload(init_h, (uint64_t)H * C);
+        ds4_gpu_tensor *gR_ref = upload(init_R, (uint64_t)n_acc * C);
+        ds4_gpu_tensor *vg = ds4_gpu_tensor_view(gg, 0, (uint64_t)n_acc * C * sizeof(float));
+        ds4_gpu_tensor *vn = ds4_gpu_tensor_view(gn, 0, (uint64_t)n_acc * C * sizeof(float));
+
+        ds4_gpu_qwen4_set_verify_ro(true);
+        require_ok(ds4_gpu_qwen4_ple_conv_tensor(gR_ro, gg, gn, gh_ro, a->base, a->size, pw_off, 0u, T, C, K, dil, NULL, 0u, NULL, 0u), "ple RO");
+        ds4_gpu_qwen4_set_verify_ro(false);
+
+        float *got_h = download(gh_ro, (uint64_t)H * C);
+        require_ok(memcmp(got_h, init_h, (uint64_t)H * C * sizeof(float)) == 0, "ple RO preserved hist");
+        free(got_h);
+
+        require_ok(ds4_gpu_qwen4_ple_conv_tensor(gR_ref, vg, vn, gh_ref, a->base, a->size, pw_off, 0u, n_acc, C, K, dil, NULL, 0u, NULL, 0u), "ple ref");
+        require_ok(ds4_gpu_qwen4_hist_advance_tensor(gh_ro, gn, n_acc, C, H), "ple commit hist");
+
+        float *r1 = download(gR_ro, (uint64_t)n_acc * C);
+        float *r2 = download(gR_ref, (uint64_t)n_acc * C);
+        float *h1 = download(gh_ro, (uint64_t)H * C);
+        float *h2 = download(gh_ref, (uint64_t)H * C);
+        double *r2d = malloc((uint64_t)n_acc * C * sizeof(double));
+        double *h2d = malloc((uint64_t)H * C * sizeof(double));
+        for (uint64_t i = 0; i < (uint64_t)n_acc * C; i++) r2d[i] = r2[i];
+        for (uint64_t i = 0; i < (uint64_t)H * C; i++) h2d[i] = h2[i];
+        check_close("verify_ro ple output", r1, r2d, (uint64_t)n_acc * C, 1e-6);
+        check_close("verify_ro ple hist commit", h1, h2d, (uint64_t)H * C, 1e-7);
+        free(h2d); free(r2d); free(h2); free(h1); free(r2); free(r1);
+        ds4_gpu_tensor_free(vn); ds4_gpu_tensor_free(vg);
+        ds4_gpu_tensor_free(gR_ref); ds4_gpu_tensor_free(gh_ref);
+        ds4_gpu_tensor_free(gn); ds4_gpu_tensor_free(gg);
+        ds4_gpu_tensor_free(gR_ro); ds4_gpu_tensor_free(gh_ro);
+        free(normed); free(gated); free(init_R); free(init_h);
+    }
+}
+
+static void test_dflash2_verify_ro_multicycle(arena_t *a) {
+    const uint32_t acc[4] = { 1u, 3u, 1u, 5u };
+    const uint32_t T_ver = 8u, n_cyc = 4u, total = 10u;
+
+    /* 1. PLE conv 4-cycle verify_ro (T_ver=8 with dirty tail) + hist_advance commit */
+    {
+        const uint32_t C = 128u, K = 4u, dil = 3u, H = (K - 1u) * dil;
+        double *pw_s;
+        const uint64_t pw_off = arena_f32(a, (uint64_t)C * K, &pw_s, -0.5f, 0.5f);
+        free(pw_s);
+        float *init_h = rand_vec((uint64_t)H * C, 1.0f);
+        float *seq_R = rand_vec((uint64_t)total * C, 1.0f);
+        float *seq_g = rand_vec((uint64_t)total * C, 1.0f);
+        float *seq_n = rand_vec((uint64_t)total * C, 1.0f);
+
+        ds4_gpu_tensor *gh_ref = upload(init_h, (uint64_t)H * C);
+        ds4_gpu_tensor *gR_ref = upload(seq_R, (uint64_t)total * C);
+        ds4_gpu_tensor *gg_ref = upload(seq_g, (uint64_t)total * C);
+        ds4_gpu_tensor *gn_ref = upload(seq_n, (uint64_t)total * C);
+        require_ok(ds4_gpu_qwen4_ple_conv_tensor(gR_ref, gg_ref, gn_ref, gh_ref, a->base, a->size, pw_off,
+                                                 0u, total, C, K, dil, NULL, 0u, NULL, 0u), "mc ple ref");
+        float *ref_R = download(gR_ref, (uint64_t)total * C);
+
+        ds4_gpu_tensor *gh_ro = upload(init_h, (uint64_t)H * C);
+        ds4_gpu_tensor *gR_cyc = upload(NULL, (uint64_t)T_ver * C);
+        ds4_gpu_tensor *gg_cyc = upload(NULL, (uint64_t)T_ver * C);
+        ds4_gpu_tensor *gn_cyc = upload(NULL, (uint64_t)T_ver * C);
+        float *cR = malloc((uint64_t)T_ver * C * sizeof(float));
+        float *cg = malloc((uint64_t)T_ver * C * sizeof(float));
+        float *cn = malloc((uint64_t)T_ver * C * sizeof(float));
+        require_ok(cR && cg && cn, "mc ple host alloc");
+
+        uint32_t off = 0u;
+        for (uint32_t ci = 0u; ci < n_cyc; ci++) {
+            const uint32_t na = acc[ci];
+            memcpy(cR, seq_R + (uint64_t)off * C, (uint64_t)na * C * sizeof(float));
+            memcpy(cg, seq_g + (uint64_t)off * C, (uint64_t)na * C * sizeof(float));
+            memcpy(cn, seq_n + (uint64_t)off * C, (uint64_t)na * C * sizeof(float));
+            for (uint64_t i = (uint64_t)na * C; i < (uint64_t)T_ver * C; i++) {
+                cR[i] = 3.0f * frand();
+                cg[i] = 3.0f * frand();
+                cn[i] = 3.0f * frand();
+            }
+            require_ok(ds4_gpu_tensor_write(gR_cyc, 0, cR, (uint64_t)T_ver * C * sizeof(float)), "mc ple wR");
+            require_ok(ds4_gpu_tensor_write(gg_cyc, 0, cg, (uint64_t)T_ver * C * sizeof(float)), "mc ple wg");
+            require_ok(ds4_gpu_tensor_write(gn_cyc, 0, cn, (uint64_t)T_ver * C * sizeof(float)), "mc ple wn");
+
+            ds4_gpu_qwen4_set_verify_ro(true);
+            require_ok(ds4_gpu_qwen4_ple_conv_tensor(gR_cyc, gg_cyc, gn_cyc, gh_ro, a->base, a->size, pw_off,
+                                                     0u, T_ver, C, K, dil, NULL, 0u, NULL, 0u), "mc ple RO");
+            ds4_gpu_qwen4_set_verify_ro(false);
+
+            float *got_R = download(gR_cyc, (uint64_t)na * C);
+            double *ref_sub = malloc((uint64_t)na * C * sizeof(double));
+            require_ok(ref_sub != NULL, "mc ple ref_sub");
+            for (uint64_t i = 0; i < (uint64_t)na * C; i++) ref_sub[i] = ref_R[(uint64_t)off * C + i];
+            char nm[64];
+            snprintf(nm, sizeof(nm), "dfl mc ple cyc%u (na=%u)", ci, na);
+            check_close(nm, got_R, ref_sub, (uint64_t)na * C, 1e-6);
+            free(ref_sub); free(got_R);
+
+            require_ok(ds4_gpu_qwen4_hist_advance_tensor(gh_ro, gn_cyc, na, C, H), "mc ple commit");
+            off += na;
+        }
+        float *h1 = download(gh_ro, (uint64_t)H * C);
+        float *h2 = download(gh_ref, (uint64_t)H * C);
+        double *h2d = malloc((uint64_t)H * C * sizeof(double));
+        require_ok(h2d != NULL, "mc ple h2d");
+        for (uint64_t i = 0; i < (uint64_t)H * C; i++) h2d[i] = h2[i];
+        check_close("dfl mc ple final hist", h1, h2d, (uint64_t)H * C, 1e-6);
+        free(h2d); free(h2); free(h1);
+        free(cn); free(cg); free(cR);
+        ds4_gpu_tensor_free(gn_cyc); ds4_gpu_tensor_free(gg_cyc);
+        ds4_gpu_tensor_free(gR_cyc); ds4_gpu_tensor_free(gh_ro);
+        free(ref_R);
+        ds4_gpu_tensor_free(gn_ref); ds4_gpu_tensor_free(gg_ref);
+        ds4_gpu_tensor_free(gR_ref); ds4_gpu_tensor_free(gh_ref);
+        free(seq_n); free(seq_g); free(seq_R); free(init_h);
+    }
+
+    /* 2. conv_stream + gdn_scan (D=128) 4-cycle verify_ro + partial commit */
+    {
+        const uint32_t Hk = 2u, Hv = 4u, D = 128u, K_conv = 4u, H_conv = K_conv - 1u;
+        const uint32_t conv_dim = (2u * Hk + Hv) * D;
+        double *cw_s;
+        const uint64_t cw_off = arena_f32(a, (uint64_t)conv_dim * K_conv, &cw_s, -0.5f, 0.5f);
+        free(cw_s);
+        float *init_h = rand_vec((uint64_t)H_conv * conv_dim, 0.5f);
+        float *init_s = rand_vec((uint64_t)Hv * D * D, 0.15f);
+        float *seq_qkv = rand_vec((uint64_t)total * conv_dim, 0.25f);
+        float *seq_ga = rand_vec((uint64_t)total * Hv, 0.4f);
+        for (uint32_t i = 0; i < total * Hv; i++) seq_ga[i] = 0.5f + 0.4f * fabsf(seq_ga[i]);
+        float *seq_gb = rand_vec((uint64_t)total * Hv, 0.4f);
+
+        ds4_gpu_tensor *gh_ref = upload(init_h, (uint64_t)H_conv * conv_dim);
+        ds4_gpu_tensor *gs_ref = upload(init_s, (uint64_t)Hv * D * D);
+        ds4_gpu_tensor *gqkv_ref = upload(seq_qkv, (uint64_t)total * conv_dim);
+        ds4_gpu_tensor *gga_ref = upload(seq_ga, (uint64_t)total * Hv);
+        ds4_gpu_tensor *ggb_ref = upload(seq_gb, (uint64_t)total * Hv);
+        ds4_gpu_tensor *go_ref = upload(NULL, (uint64_t)total * Hv * D);
+        require_ok(ds4_gpu_qwen4_conv_stream_tensor(gqkv_ref, gh_ref, a->base, a->size, cw_off,
+                                                    total, conv_dim, K_conv, true), "mc conv ref");
+        require_ok(ds4_gpu_qwen4_gdn_scan_tensor(go_ref, gs_ref, gqkv_ref, gga_ref, ggb_ref,
+                                                 total, Hk, Hv, D, NULL, 0u, NULL, 0u), "mc gdn ref");
+
+        ds4_gpu_tensor *gh_ro = upload(init_h, (uint64_t)H_conv * conv_dim);
+        ds4_gpu_tensor *gs_ro = upload(init_s, (uint64_t)Hv * D * D);
+        ds4_gpu_tensor *gqkv_raw = upload(NULL, (uint64_t)T_ver * conv_dim);
+        ds4_gpu_tensor *gqkv_cyc = upload(NULL, (uint64_t)T_ver * conv_dim);
+        ds4_gpu_tensor *gga_cyc = upload(NULL, (uint64_t)T_ver * Hv);
+        ds4_gpu_tensor *ggb_cyc = upload(NULL, (uint64_t)T_ver * Hv);
+        ds4_gpu_tensor *go_cyc = upload(NULL, (uint64_t)T_ver * Hv * D);
+        float *cq = malloc((uint64_t)T_ver * conv_dim * sizeof(float));
+        float *ca = malloc((uint64_t)T_ver * Hv * sizeof(float));
+        float *cb = malloc((uint64_t)T_ver * Hv * sizeof(float));
+        require_ok(cq && ca && cb, "mc gdn host alloc");
+
+        uint32_t off = 0u;
+        for (uint32_t ci = 0u; ci < n_cyc; ci++) {
+            const uint32_t na = acc[ci];
+            memcpy(cq, seq_qkv + (uint64_t)off * conv_dim, (uint64_t)na * conv_dim * sizeof(float));
+            memcpy(ca, seq_ga + (uint64_t)off * Hv, (uint64_t)na * Hv * sizeof(float));
+            memcpy(cb, seq_gb + (uint64_t)off * Hv, (uint64_t)na * Hv * sizeof(float));
+            for (uint64_t i = (uint64_t)na * conv_dim; i < (uint64_t)T_ver * conv_dim; i++) cq[i] = 2.0f * frand();
+            for (uint64_t i = (uint64_t)na * Hv; i < (uint64_t)T_ver * Hv; i++) {
+                ca[i] = 0.5f + 0.4f * fabsf(frand());
+                cb[i] = 2.0f * frand();
+            }
+            require_ok(ds4_gpu_tensor_write(gqkv_raw, 0, cq, (uint64_t)T_ver * conv_dim * sizeof(float)), "mc wqraw");
+            require_ok(ds4_gpu_tensor_write(gqkv_cyc, 0, cq, (uint64_t)T_ver * conv_dim * sizeof(float)), "mc wq");
+            require_ok(ds4_gpu_tensor_write(gga_cyc, 0, ca, (uint64_t)T_ver * Hv * sizeof(float)), "mc wa");
+            require_ok(ds4_gpu_tensor_write(ggb_cyc, 0, cb, (uint64_t)T_ver * Hv * sizeof(float)), "mc wb");
+
+            ds4_gpu_qwen4_set_verify_ro(true);
+            require_ok(ds4_gpu_qwen4_conv_stream_tensor(gqkv_cyc, gh_ro, a->base, a->size, cw_off,
+                                                        T_ver, conv_dim, K_conv, true), "mc conv RO");
+            require_ok(ds4_gpu_qwen4_gdn_scan_tensor(go_cyc, gs_ro, gqkv_cyc, gga_cyc, ggb_cyc,
+                                                     T_ver, Hk, Hv, D, NULL, 0u, NULL, 0u), "mc gdn RO");
+            ds4_gpu_qwen4_set_verify_ro(false);
+
+            require_ok(ds4_gpu_qwen4_hist_advance_tensor(gh_ro, gqkv_raw, na, conv_dim, H_conv), "mc conv commit");
+            ds4_gpu_tensor *vq = ds4_gpu_tensor_view(gqkv_cyc, 0, (uint64_t)na * conv_dim * sizeof(float));
+            ds4_gpu_tensor *va = ds4_gpu_tensor_view(gga_cyc, 0, (uint64_t)na * Hv * sizeof(float));
+            ds4_gpu_tensor *vb = ds4_gpu_tensor_view(ggb_cyc, 0, (uint64_t)na * Hv * sizeof(float));
+            require_ok(vq && va && vb, "mc gdn commit views");
+            require_ok(ds4_gpu_qwen4_gdn_scan_tensor(go_cyc, gs_ro, vq, va, vb,
+                                                     na, Hk, Hv, D, NULL, 0u, NULL, 0u), "mc gdn commit");
+            ds4_gpu_tensor_free(vb); ds4_gpu_tensor_free(va); ds4_gpu_tensor_free(vq);
+            off += na;
+        }
+
+        float *h1 = download(gh_ro, (uint64_t)H_conv * conv_dim);
+        float *h2 = download(gh_ref, (uint64_t)H_conv * conv_dim);
+        double *h2d = malloc((uint64_t)H_conv * conv_dim * sizeof(double));
+        require_ok(h2d != NULL, "mc conv h2d");
+        for (uint64_t i = 0; i < (uint64_t)H_conv * conv_dim; i++) h2d[i] = h2[i];
+        check_close("dfl mc lin hist commit", h1, h2d, (uint64_t)H_conv * conv_dim, 1e-6);
+        free(h2d); free(h2); free(h1);
+
+        float *s1 = download(gs_ro, (uint64_t)Hv * D * D);
+        float *s2 = download(gs_ref, (uint64_t)Hv * D * D);
+        double *s2d = malloc((uint64_t)Hv * D * D * sizeof(double));
+        require_ok(s2d != NULL, "mc gdn s2d");
+        for (uint64_t i = 0; i < (uint64_t)Hv * D * D; i++) s2d[i] = s2[i];
+        check_close("dfl mc lin state commit", s1, s2d, (uint64_t)Hv * D * D, 1e-5);
+        free(s2d); free(s2); free(s1);
+
+        free(cb); free(ca); free(cq);
+        ds4_gpu_tensor_free(go_cyc); ds4_gpu_tensor_free(ggb_cyc);
+        ds4_gpu_tensor_free(gga_cyc); ds4_gpu_tensor_free(gqkv_cyc); ds4_gpu_tensor_free(gqkv_raw);
+        ds4_gpu_tensor_free(gs_ro); ds4_gpu_tensor_free(gh_ro);
+        ds4_gpu_tensor_free(go_ref); ds4_gpu_tensor_free(ggb_ref);
+        ds4_gpu_tensor_free(gga_ref); ds4_gpu_tensor_free(gqkv_ref);
+        ds4_gpu_tensor_free(gs_ref); ds4_gpu_tensor_free(gh_ref);
+        free(seq_gb); free(seq_ga); free(seq_qkv); free(init_s); free(init_h);
+    }
+}
+
+static ds4_dflash2_model *dfl_make_synth_model(void) {
+    ds4_dflash2_model *m = calloc(1u, sizeof(*m));
+    require_ok(m != NULL, "synth dfl alloc");
+    m->cfg.hidden_size = 256u;
+    m->cfg.num_layers = DS4_DFLASH2_LAYERS;
+    m->cfg.intermediate_size = 512u;
+    m->cfg.num_heads = 4u;
+    m->cfg.num_kv_heads = 2u;
+    m->cfg.head_dim = 64u;
+    m->cfg.vocab_size = 1024u;
+    m->cfg.sliding_window = 64u;
+    m->cfg.block_size = 8u;
+    m->cfg.n_draft = 7u;
+    m->cfg.target_layer_ids[0] = 19;
+    m->cfg.target_layer_ids[1] = 23;
+    m->cfg.target_layer_ids[2] = 27;
+    m->cfg.target_layer_ids[3] = 31;
+    m->cfg.target_layer_ids[4] = 35;
+    m->cfg.mask_token_id = 3;
+    m->cfg.conv_kernel_size = 2u;
+    m->cfg.conv_group_size = 16u;
+    m->cfg.conv_groups = m->cfg.hidden_size / m->cfg.conv_group_size;
+    m->cfg.conv_dyn = 4u * m->cfg.conv_groups;
+    m->cfg.selector_rank = 64u;
+    m->cfg.selector_top_k = 16u;
+    m->cfg.is_causal = true;
+    m->cfg.rms_norm_eps = 1e-6f;
+    m->cfg.rope_theta = 10000000.0f;
+    m->cfg.output_multiplier = 0.9f;
+
+    const uint64_t H = m->cfg.hidden_size, I = m->cfg.intermediate_size, V = m->cfg.vocab_size;
+    const uint64_t Qdim = (uint64_t)m->cfg.num_heads * m->cfg.head_dim;
+    const uint64_t KVdim = (uint64_t)m->cfg.num_kv_heads * m->cfg.head_dim;
+    const uint64_t HD = m->cfg.head_dim, DYN = m->cfg.conv_dyn, RK = m->cfg.selector_rank;
+
+    m->fc = dfl_rand_bf16(H * 5u * H, 0.04f);
+    m->hidden_norm = dfl_rand_bf16(H, 1.2f);
+    m->final_norm = dfl_rand_bf16(H, 1.2f);
+    m->sel_hp = dfl_rand_bf16(RK * H, 0.1f);
+    m->sel_pred = dfl_rand_bf16(V * RK, 0.1f);
+    m->sel_succ = dfl_rand_bf16(V * RK, 0.1f);
+    for (uint32_t l = 0; l < m->cfg.num_layers; l++) {
+        ds4_dflash2_layer_host *lw = &m->layers[l];
+        lw->ln1 = dfl_rand_bf16(H, 1.2f);
+        lw->ln2 = dfl_rand_bf16(H, 1.2f);
+        lw->q_norm = dfl_rand_bf16(HD, 1.2f);
+        lw->k_norm = dfl_rand_bf16(HD, 1.2f);
+        lw->abase = dfl_rand_bf16(4u * H, 0.3f);
+        lw->mbase = dfl_rand_bf16(4u * H, 0.3f);
+        lw->akp = dfl_rand_bf16(DYN * H, 0.08f);
+        lw->mkp = dfl_rand_bf16(DYN * H, 0.08f);
+        lw->qkv = dfl_rand_bf16((Qdim + 2u * KVdim) * H, 0.06f);
+        lw->o = dfl_rand_bf16(H * Qdim, 0.06f);
+        lw->gate = dfl_rand_bf16(I * H, 0.05f);
+        lw->up = dfl_rand_bf16(I * H, 0.05f);
+        lw->down = dfl_rand_bf16(H * I, 0.05f);
+    }
+    m->rope_inv = malloc((size_t)(HD / 2u) * sizeof(float));
+    for (uint32_t i = 0; i < HD / 2u; i++) {
+        m->rope_inv[i] = (float)pow((double)m->cfg.rope_theta, -(double)(2u * i) / (double)HD);
+    }
+    return m;
+}
+
+static void test_dfl_model_parity(const ds4_dflash2_model *m, const char *label) {
+    const uint32_t H = m->cfg.hidden_size, I = m->cfg.intermediate_size, V = m->cfg.vocab_size;
+    const uint32_t NH = m->cfg.num_heads, NKV = m->cfg.num_kv_heads, HD = m->cfg.head_dim;
+    const uint32_t WIN = m->cfg.sliding_window, B = m->cfg.block_size, ND = m->cfg.n_draft;
+    const uint32_t GS = m->cfg.conv_group_size, DYN = m->cfg.conv_dyn;
+    const uint32_t RK = m->cfg.selector_rank, TK = m->cfg.selector_top_k;
+    const uint32_t Qdim = NH * HD, KVdim = NKV * HD, QKVdim = Qdim + 2u * KVdim;
+    const float eps = m->cfg.rms_norm_eps;
+    const uint32_t n_commit = 12u;
+
+    /* Upload model weights */
+    ds4_gpu_tensor *g_fc = dfl_upload_bytes(m->fc, (uint64_t)H * 5u * H * 2u);
+    ds4_gpu_tensor *g_hnorm = dfl_upload_bytes(m->hidden_norm, (uint64_t)H * 2u);
+    ds4_gpu_tensor *g_fnorm = dfl_upload_bytes(m->final_norm, (uint64_t)H * 2u);
+    ds4_gpu_tensor *g_shp = dfl_upload_bytes(m->sel_hp, (uint64_t)RK * H * 2u);
+    ds4_gpu_tensor *g_spred = dfl_upload_bytes(m->sel_pred, (uint64_t)V * RK * 2u);
+    ds4_gpu_tensor *g_ssucc = dfl_upload_bytes(m->sel_succ, (uint64_t)V * RK * 2u);
+    ds4_gpu_tensor *g_rope = upload(m->rope_inv, HD / 2u);
+
+    ds4_gpu_tensor *g_ln1[DS4_DFLASH2_LAYERS], *g_ln2[DS4_DFLASH2_LAYERS], *g_qn[DS4_DFLASH2_LAYERS], *g_kn[DS4_DFLASH2_LAYERS];
+    ds4_gpu_tensor *g_ab[DS4_DFLASH2_LAYERS], *g_mb[DS4_DFLASH2_LAYERS], *g_akp[DS4_DFLASH2_LAYERS], *g_mkp[DS4_DFLASH2_LAYERS];
+    ds4_gpu_tensor *g_qkv_w[DS4_DFLASH2_LAYERS], *g_o[DS4_DFLASH2_LAYERS], *g_gt[DS4_DFLASH2_LAYERS], *g_up[DS4_DFLASH2_LAYERS], *g_dn[DS4_DFLASH2_LAYERS];
+    ds4_gpu_tensor *g_rk[DS4_DFLASH2_LAYERS], *g_rv[DS4_DFLASH2_LAYERS];
+    const uint64_t ring_bytes = (uint64_t)NKV * WIN * HD * 2u;
+    for (uint32_t l = 0; l < m->cfg.num_layers; l++) {
+        const ds4_dflash2_layer_host *lw = &m->layers[l];
+        g_ln1[l] = dfl_upload_bytes(lw->ln1, (uint64_t)H * 2u);
+        g_ln2[l] = dfl_upload_bytes(lw->ln2, (uint64_t)H * 2u);
+        g_qn[l] = dfl_upload_bytes(lw->q_norm, (uint64_t)HD * 2u);
+        g_kn[l] = dfl_upload_bytes(lw->k_norm, (uint64_t)HD * 2u);
+        g_ab[l] = dfl_upload_bytes(lw->abase, 4ull * H * 2u);
+        g_mb[l] = dfl_upload_bytes(lw->mbase, 4ull * H * 2u);
+        g_akp[l] = dfl_upload_bytes(lw->akp, (uint64_t)DYN * H * 2u);
+        g_mkp[l] = dfl_upload_bytes(lw->mkp, (uint64_t)DYN * H * 2u);
+        g_qkv_w[l] = dfl_upload_bytes(lw->qkv, (uint64_t)(Qdim + 2u * KVdim) * H * 2u);
+        g_o[l] = dfl_upload_bytes(lw->o, (uint64_t)H * Qdim * 2u);
+        g_gt[l] = dfl_upload_bytes(lw->gate, (uint64_t)I * H * 2u);
+        g_up[l] = dfl_upload_bytes(lw->up, (uint64_t)I * H * 2u);
+        g_dn[l] = dfl_upload_bytes(lw->down, (uint64_t)H * I * 2u);
+        g_rk[l] = dfl_upload_bytes(NULL, ring_bytes);
+        g_rv[l] = dfl_upload_bytes(NULL, ring_bytes);
+    }
+
+    ds4_gpu_tensor *g_tap = dfl_upload_bytes(NULL, (uint64_t)n_commit * 5u * H * 2u);
+    ds4_gpu_tensor *g_yfc = upload(NULL, (uint64_t)B * H);
+    ds4_gpu_tensor *g_ctx = upload(NULL, (uint64_t)B * H);
+    ds4_gpu_tensor *g_kvtmp = upload(NULL, (uint64_t)B * 2u * KVdim);
+    ds4_gpu_tensor *g_h = upload(NULL, (uint64_t)B * H);
+    ds4_gpu_tensor *g_x1 = upload(NULL, (uint64_t)B * H);
+    ds4_gpu_tensor *g_xin = upload(NULL, (uint64_t)B * H);
+    ds4_gpu_tensor *g_dyn = upload(NULL, (uint64_t)B * DYN);
+    ds4_gpu_tensor *g_qkv = upload(NULL, (uint64_t)B * QKVdim);
+    ds4_gpu_tensor *g_q = upload(NULL, (uint64_t)B * Qdim);
+    ds4_gpu_tensor *g_kb = upload(NULL, (uint64_t)B * KVdim);
+    ds4_gpu_tensor *g_vb = upload(NULL, (uint64_t)B * KVdim);
+    ds4_gpu_tensor *g_att = upload(NULL, (uint64_t)B * Qdim);
+    ds4_gpu_tensor *g_apart = upload(NULL, 33ull * NH * B * 132ull);
+    ds4_gpu_tensor *g_proj = upload(NULL, (uint64_t)B * H);
+    ds4_gpu_tensor *g_act = upload(NULL, (uint64_t)B * I);
+    ds4_gpu_tensor *g_hf = upload(NULL, (uint64_t)ND * H);
+
+    /* Capture tap test: simulate layer 0 from F32 mixed (4 rows) and verify capture_tap + tap4,
+     * then upload n_commit synthetic tap rows and test commit_kv chunked (8 + 4) */
+    uint16_t *tap_host = dfl_rand_bf16((uint64_t)n_commit * 5u * H, 0.5f);
+    require_ok(ds4_gpu_tensor_write(g_tap, 0, tap_host, (uint64_t)n_commit * 5u * H * 2u), "write tap");
+
+    ds4_dflash2_cpu_state *cst = ds4_dflash2_cpu_state_alloc(&m->cfg);
+    require_ok(cst != NULL, "cpu state alloc");
+    ds4_dflash2_cpu_commit_kv(m, cst, tap_host, n_commit, 0);
+
+    for (uint32_t off = 0u; off < n_commit; off += B) {
+        const uint32_t mc = (n_commit - off > B) ? B : (n_commit - off);
+        require_ok(ds4_gpu_dflash2_linear_bf16_tensor(g_yfc, g_fc, g_tap, 1u, mc, H, 5u * H, 0u, (uint64_t)off * 5u * H * 2u), "dfl fc");
+        require_ok(ds4_gpu_dflash2_rmsnorm_bf16_tensor(g_ctx, g_yfc, g_hnorm, mc, H, eps), "dfl hnorm");
+        for (uint32_t l = 0; l < m->cfg.num_layers; l++) {
+            require_ok(ds4_gpu_dflash2_linear_bf16_tensor(g_kvtmp, g_qkv_w[l], g_ctx, 0u, mc, 2u * KVdim, H, (uint64_t)Qdim * H * 2u, 0u), "dfl ctx kv");
+            require_ok(ds4_gpu_dflash2_qkv_norm_rope_tensor(NULL, g_rk[l], g_rv[l], g_kvtmp, NULL, g_kn[l], g_rope,
+                                                            1u, mc, (int32_t)off, NH, NKV, HD, WIN, eps), "dfl ctx rope");
+        }
+    }
+    /* Compare layer 0 rk ring values */
+    {
+        uint16_t *grk = malloc(ring_bytes);
+        require_ok(ds4_gpu_tensor_read(g_rk[0], 0, grk, ring_bytes), "read rk0");
+        const uint64_t nel = ring_bytes / 2u;
+        float *grk_f = malloc(nel * sizeof(float));
+        double *crk_d = malloc(nel * sizeof(double));
+        for (uint64_t i = 0; i < nel; i++) {
+            grk_f[i] = dfl_test_bf16_to_f32(grk[i]);
+            crk_d[i] = dfl_test_bf16_to_f32(cst->rk[0][i]);
+        }
+        char nm[80];
+        snprintf(nm, sizeof(nm), "dfl %s commit_kv rk[0]", label);
+        check_close(nm, grk_f, crk_d, nel, 2e-2);
+        free(crk_d); free(grk_f); free(grk);
+    }
+
+    /* Draft block GPU vs CPU */
+    float *h_embed = rand_vec((uint64_t)B * H, 0.5f);
+    float *hf_cpu = malloc((uint64_t)ND * H * sizeof(float));
+    ds4_dflash2_cpu_draft_block(m, cst, h_embed, (int32_t)n_commit, hf_cpu);
+
+    require_ok(ds4_gpu_tensor_write(g_h, 0, h_embed, (uint64_t)B * H * sizeof(float)), "write h_embed");
+    require_ok(ds4_gpu_dflash2_rmsnorm_bf16_tensor(g_x1, g_h, g_ln1[0], B, H, eps), "dfl ln1_0");
+    for (uint32_t l = 0; l < m->cfg.num_layers; l++) {
+        const ds4_gpu_tensor *next_ln = (l + 1u == m->cfg.num_layers) ? g_fnorm : g_ln1[l + 1u];
+        require_ok(ds4_gpu_dflash2_linear_bf16_tensor(g_dyn, g_akp[l], g_x1, 0u, B, DYN, H, 0u, 0u), "akp");
+        require_ok(ds4_gpu_dflash2_gconv_in_tensor(g_xin, g_x1, g_dyn, g_ab[l], B, H, GS), "gconv_in a");
+        require_ok(ds4_gpu_dflash2_linear_bf16_tensor(g_qkv, g_qkv_w[l], g_xin, 0u, B, QKVdim, H, 0u, 0u), "qkv");
+        require_ok(ds4_gpu_dflash2_qkv_norm_rope_tensor(g_q, g_kb, g_vb, g_qkv, g_qn[l], g_kn[l], g_rope,
+                                                        0u, B, (int32_t)n_commit, NH, NKV, HD, WIN, eps), "rope0");
+        require_ok(ds4_gpu_dflash2_attn_tensor(g_att, g_apart, g_q, g_kb, g_vb, g_rk[l], g_rv[l],
+                                               (int32_t)n_commit, m->cfg.is_causal ? 1u : 0u, B, NH, NKV, HD, WIN), "attn");
+        require_ok(ds4_gpu_dflash2_linear_bf16_tensor(g_proj, g_o[l], g_att, 0u, B, H, Qdim, 0u, 0u), "o");
+        require_ok(ds4_gpu_dflash2_gconv_res_norm_tensor(g_h, g_x1, g_proj, g_dyn, g_ab[l], g_ln2[l], B, H, GS, eps, 0u), "gr a");
+        require_ok(ds4_gpu_dflash2_linear_bf16_tensor(g_dyn, g_mkp[l], g_x1, 0u, B, DYN, H, 0u, 0u), "mkp");
+        require_ok(ds4_gpu_dflash2_gconv_in_tensor(g_xin, g_x1, g_dyn, g_mb[l], B, H, GS), "gconv_in m");
+        require_ok(ds4_gpu_dflash2_gate_up_swiglu_bf16_tensor(g_act, g_gt[l], g_up[l], g_xin, B, I, H), "swiglu");
+        require_ok(ds4_gpu_dflash2_linear_bf16_tensor(g_proj, g_dn[l], g_act, 0u, B, H, I, 0u, 0u), "down");
+        require_ok(ds4_gpu_dflash2_gconv_res_norm_tensor(g_h, (l + 1u == m->cfg.num_layers) ? g_hf : g_x1,
+                                                         g_proj, g_dyn, g_mb[l], next_ln, B, H, GS, eps,
+                                                         (l + 1u == m->cfg.num_layers) ? 1u : 0u), "gr m");
+    }
+    {
+        double *hf_ref_d = malloc((uint64_t)ND * H * sizeof(double));
+        for (uint64_t i = 0; i < (uint64_t)ND * H; i++) hf_ref_d[i] = hf_cpu[i];
+        char nm[80];
+        snprintf(nm, sizeof(nm), "dfl %s draft_block hf", label);
+        check_tensor(nm, g_hf, hf_ref_d, (uint64_t)ND * H, 5e-3);
+        free(hf_ref_d);
+    }
+
+    /* Candidate selection GPU vs CPU (without and with suppress_bits) */
+    float *logits = rand_vec((uint64_t)ND * V, 6.0f);
+    for (uint32_t j = 0; j < ND; j++) {
+        logits[(uint64_t)j * V + ((j * 73u + 17u) % V)] = 25.0f;
+        logits[(uint64_t)j * V + ((j * 73u + 19u) % V)] = 21.0f;
+    }
+    const uint32_t sup_words = (V + 31u) / 32u;
+    uint32_t *sup_bits = calloc(sup_words, sizeof(uint32_t));
+    for (uint32_t j = 0; j < ND; j++) {
+        const uint32_t tid = (j * 73u + 17u) % V;
+        sup_bits[tid >> 5] |= (1u << (tid & 31u));
+    }
+
+    ds4_gpu_tensor *g_logits = upload(logits, (uint64_t)ND * V);
+    ds4_gpu_tensor *g_sup = dfl_upload_bytes(sup_bits, (uint64_t)sup_words * sizeof(uint32_t));
+    ds4_gpu_tensor *g_pv = upload(NULL, ND * 1020ull * TK);
+    ds4_gpu_tensor *g_pi = dfl_upload_bytes(NULL, ND * 1020ull * TK * sizeof(int32_t));
+    ds4_gpu_tensor *g_tv = upload(NULL, (uint64_t)ND * TK);
+    ds4_gpu_tensor *g_ti = dfl_upload_bytes(NULL, (uint64_t)ND * TK * sizeof(int32_t));
+    ds4_gpu_tensor *g_hp = upload(NULL, (uint64_t)ND * RK);
+    ds4_gpu_tensor *g_out_toks = dfl_upload_bytes(NULL, (uint64_t)ND * sizeof(int32_t));
+
+    int32_t cpu_toks[DS4_DFLASH2_NUM_DRAFT], gpu_toks[DS4_DFLASH2_NUM_DRAFT];
+    for (int use_sup = 0; use_sup < 2; use_sup++) {
+        ds4_dflash2_cpu_select(m, hf_cpu, logits, use_sup ? sup_bits : NULL, use_sup ? sup_words : 0u,
+                               V, 11, cpu_toks);
+        require_ok(ds4_gpu_dflash2_logits_top16_tensor(g_tv, g_ti, g_pv, g_pi, g_logits,
+                                                       use_sup ? g_sup : NULL, use_sup ? sup_words : 0u,
+                                                       ND, V, m->cfg.output_multiplier), "top16");
+        require_ok(ds4_gpu_dflash2_linear_bf16_tensor(g_hp, g_shp, g_hf, 0u, ND, RK, H, 0u, 0u), "sel_hp");
+        require_ok(ds4_gpu_dflash2_sel_walk_tensor(g_out_toks, g_hp, g_tv, g_ti, g_spred, g_ssucc,
+                                                   11, ND, V, RK, TK), "sel_walk");
+        require_ok(ds4_gpu_tensor_read(g_out_toks, 0, gpu_toks, sizeof(gpu_toks)), "read out_toks");
+        for (uint32_t j = 0; j < ND; j++) {
+            if (gpu_toks[j] != cpu_toks[j]) {
+                fprintf(stderr, "dfl %s select(sup=%d) mismatch at %u: got %d ref %d\n",
+                        label, use_sup, j, gpu_toks[j], cpu_toks[j]);
+                exit(1);
+            }
+        }
+        printf("  dfl %-16s select(sup=%d) ok  7/7 exact token match\n", label, use_sup);
+    }
+
+    ds4_gpu_tensor_free(g_out_toks); ds4_gpu_tensor_free(g_hp);
+    ds4_gpu_tensor_free(g_ti); ds4_gpu_tensor_free(g_tv);
+    ds4_gpu_tensor_free(g_pi); ds4_gpu_tensor_free(g_pv);
+    ds4_gpu_tensor_free(g_sup); ds4_gpu_tensor_free(g_logits);
+    free(sup_bits); free(logits); free(hf_cpu); free(h_embed);
+    ds4_dflash2_cpu_state_free(cst);
+    free(tap_host);
+    ds4_gpu_tensor_free(g_hf); ds4_gpu_tensor_free(g_act); ds4_gpu_tensor_free(g_proj);
+    ds4_gpu_tensor_free(g_apart); ds4_gpu_tensor_free(g_att); ds4_gpu_tensor_free(g_vb);
+    ds4_gpu_tensor_free(g_kb); ds4_gpu_tensor_free(g_q); ds4_gpu_tensor_free(g_qkv);
+    ds4_gpu_tensor_free(g_dyn); ds4_gpu_tensor_free(g_xin); ds4_gpu_tensor_free(g_x1);
+    ds4_gpu_tensor_free(g_h); ds4_gpu_tensor_free(g_kvtmp); ds4_gpu_tensor_free(g_ctx);
+    ds4_gpu_tensor_free(g_yfc); ds4_gpu_tensor_free(g_tap);
+    for (uint32_t l = 0; l < m->cfg.num_layers; l++) {
+        ds4_gpu_tensor_free(g_rv[l]); ds4_gpu_tensor_free(g_rk[l]);
+        ds4_gpu_tensor_free(g_dn[l]); ds4_gpu_tensor_free(g_up[l]); ds4_gpu_tensor_free(g_gt[l]);
+        ds4_gpu_tensor_free(g_o[l]); ds4_gpu_tensor_free(g_qkv_w[l]);
+        ds4_gpu_tensor_free(g_mkp[l]); ds4_gpu_tensor_free(g_akp[l]);
+        ds4_gpu_tensor_free(g_mb[l]); ds4_gpu_tensor_free(g_ab[l]);
+        ds4_gpu_tensor_free(g_kn[l]); ds4_gpu_tensor_free(g_qn[l]);
+        ds4_gpu_tensor_free(g_ln2[l]); ds4_gpu_tensor_free(g_ln1[l]);
+    }
+    ds4_gpu_tensor_free(g_rope); ds4_gpu_tensor_free(g_ssucc); ds4_gpu_tensor_free(g_spred);
+    ds4_gpu_tensor_free(g_shp); ds4_gpu_tensor_free(g_fnorm); ds4_gpu_tensor_free(g_hnorm);
+    ds4_gpu_tensor_free(g_fc);
+}
+
+static void test_dflash2_suite(arena_t *a) {
+    printf("dflash2\n");
+    test_dfl_hist_advance();
+    test_dfl_verify_ro_and_commit(a);
+    test_dflash2_verify_ro_multicycle(a);
+
+    /* Primitive capture_tap + capture_tap4 + attn sliding window wrap at pos0=92 */
+    {
+        const uint32_t n_rows = 3u, src_off = 2u, H = 256u, hc = 4u;
+        float *src1 = rand_vec((uint64_t)(src_off + n_rows) * H, 1.5f);
+        float *src4 = rand_vec((uint64_t)(src_off + n_rows) * hc * H, 1.5f);
+        ds4_gpu_tensor *gtap = dfl_upload_bytes(NULL, (uint64_t)n_rows * 5u * H * 2u);
+        ds4_gpu_tensor *gs1 = upload(src1, (uint64_t)(src_off + n_rows) * H);
+        ds4_gpu_tensor *gs4 = upload(src4, (uint64_t)(src_off + n_rows) * hc * H);
+        require_ok(ds4_gpu_dflash2_capture_tap_tensor(gtap, gs1, 1u, src_off, 0u, n_rows, H), "capture_tap");
+        require_ok(ds4_gpu_dflash2_capture_tap4_tensor(gtap, gs4, 3u, src_off, 0u, n_rows, H, hc), "capture_tap4");
+        uint16_t *got = malloc((uint64_t)n_rows * 5u * H * 2u);
+        require_ok(ds4_gpu_tensor_read(gtap, 0, got, (uint64_t)n_rows * 5u * H * 2u), "read tap");
+        for (uint32_t r = 0; r < n_rows; r++) {
+            for (uint32_t c = 0; c < H; c++) {
+                const uint16_t w1 = dfl_test_f32_to_bf16(src1[(uint64_t)(src_off + r) * H + c]);
+                require_ok(got[((uint64_t)r * 5u + 1u) * H + c] == w1, "capture_tap bit-exact");
+                const float *b4 = src4 + (uint64_t)(src_off + r) * (hc * H) + c;
+                const float mean = 0.25f * ((b4[0] + b4[H]) + (b4[2u * H] + b4[3u * H]));
+                const uint16_t w4 = dfl_test_f32_to_bf16(mean);
+                require_ok(got[((uint64_t)r * 5u + 3u) * H + c] == w4, "capture_tap4 bit-exact");
+            }
+        }
+        printf("  %-44s ok  bit-exact\n", "dfl capture_tap + capture_tap4");
+        free(got);
+        ds4_gpu_tensor_free(gs4); ds4_gpu_tensor_free(gs1); ds4_gpu_tensor_free(gtap);
+        free(src4); free(src1);
+    }
+
+    ds4_dflash2_model *synth = dfl_make_synth_model();
+    test_dfl_model_parity(synth, "synth");
+
+    /* Sliding window ring wrap attention test (pos0 = 92 > WIN = 64) */
+    {
+        const uint32_t M = 8u, NH = 4u, NKV = 2u, HD = 64u, WIN = 64u;
+        const int32_t pos0 = 92;
+        float *q = rand_vec((uint64_t)M * NH * HD, 0.5f);
+        float *kb = rand_vec((uint64_t)M * NKV * HD, 0.5f);
+        float *vb = rand_vec((uint64_t)M * NKV * HD, 0.5f);
+        uint16_t *rk = dfl_rand_bf16((uint64_t)NKV * WIN * HD, 0.5f);
+        uint16_t *rv = dfl_rand_bf16((uint64_t)NKV * WIN * HD, 0.5f);
+        double *ref = calloc((uint64_t)M * NH * HD, sizeof(double));
+        const double scale = 1.0 / sqrt((double)HD);
+        const uint32_t ratio = NH / NKV;
+        const int32_t ctx_k0 = pos0 - (int32_t)(WIN - 1u);
+        for (uint32_t m = 0; m < M; m++) {
+            int32_t min_k = pos0 + (int32_t)m - (int32_t)(WIN - 1u);
+            if (min_k < ctx_k0) min_k = ctx_k0;
+            const uint32_t n_ctx = (uint32_t)(pos0 - min_k);
+            const uint32_t n_blk = m + 1u;
+            double *sc = malloc((size_t)(n_ctx + n_blk) * sizeof(double));
+            for (uint32_t hq = 0; hq < NH; hq++) {
+                const uint32_t hk = hq / ratio;
+                const float *qv = q + ((uint64_t)m * NH + hq) * HD;
+                double mx = -1.0e30;
+                for (uint32_t i = 0; i < n_ctx; i++) {
+                    const uint32_t sl = (uint32_t)(min_k + (int32_t)i) & (WIN - 1u);
+                    const uint16_t *kr = rk + ((uint64_t)hk * WIN + sl) * HD;
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < HD; d++) dot += (double)qv[d] * dfl_test_bf16_to_f32(kr[d]);
+                    sc[i] = dot * scale;
+                    if (sc[i] > mx) mx = sc[i];
+                }
+                for (uint32_t j = 0; j < n_blk; j++) {
+                    const float *kr = kb + ((uint64_t)j * NKV + hk) * HD;
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < HD; d++) dot += (double)qv[d] * (double)kr[d];
+                    sc[n_ctx + j] = dot * scale;
+                    if (sc[n_ctx + j] > mx) mx = sc[n_ctx + j];
+                }
+                double sm = 0.0;
+                for (uint32_t i = 0; i < n_ctx + n_blk; i++) { sc[i] = exp(sc[i] - mx); sm += sc[i]; }
+                for (uint32_t d = 0; d < HD; d++) {
+                    double o = 0.0;
+                    for (uint32_t i = 0; i < n_ctx; i++) {
+                        const uint32_t sl = (uint32_t)(min_k + (int32_t)i) & (WIN - 1u);
+                        o += (sc[i] / sm) * dfl_test_bf16_to_f32(rv[((uint64_t)hk * WIN + sl) * HD + d]);
+                    }
+                    for (uint32_t j = 0; j < n_blk; j++) o += (sc[n_ctx + j] / sm) * vb[((uint64_t)j * NKV + hk) * HD + d];
+                    ref[((uint64_t)m * NH + hq) * HD + d] = o;
+                }
+            }
+            free(sc);
+        }
+        ds4_gpu_tensor *g_out = upload(NULL, (uint64_t)M * NH * HD);
+        ds4_gpu_tensor *g_part = upload(NULL, 33ull * NH * M * 132ull);
+        ds4_gpu_tensor *g_q = upload(q, (uint64_t)M * NH * HD);
+        ds4_gpu_tensor *g_kb = upload(kb, (uint64_t)M * NKV * HD);
+        ds4_gpu_tensor *g_vb = upload(vb, (uint64_t)M * NKV * HD);
+        ds4_gpu_tensor *g_rk = dfl_upload_bytes(rk, (uint64_t)NKV * WIN * HD * 2u);
+        ds4_gpu_tensor *g_rv = dfl_upload_bytes(rv, (uint64_t)NKV * WIN * HD * 2u);
+        require_ok(ds4_gpu_dflash2_attn_tensor(g_out, g_part, g_q, g_kb, g_vb, g_rk, g_rv,
+                                               pos0, 1u, M, NH, NKV, HD, WIN), "attn wrap");
+        check_tensor("dfl attn sliding-window wrap", g_out, ref, (uint64_t)M * NH * HD, 1e-4);
+        ds4_gpu_tensor_free(g_rv); ds4_gpu_tensor_free(g_rk); ds4_gpu_tensor_free(g_vb);
+        ds4_gpu_tensor_free(g_kb); ds4_gpu_tensor_free(g_q); ds4_gpu_tensor_free(g_part);
+        ds4_gpu_tensor_free(g_out);
+        free(ref); free(rv); free(rk); free(vb); free(kb); free(q);
+    }
+
+    ds4_dflash2_free(synth);
+
+    const char *fix = getenv("DS4_DFLASH2_FIXTURE_DIR");
+    if (fix && fix[0]) {
+        char ferr[512] = {0};
+        ds4_dflash2_model *real = ds4_dflash2_load(fix, ferr, sizeof(ferr));
+        if (!real) {
+            fprintf(stderr, "failed to load DS4_DFLASH2_FIXTURE_DIR '%s': %s\n", fix, ferr);
+            exit(1);
+        }
+        test_dfl_model_parity(real, "fixture");
+        ds4_dflash2_free(real);
+    }
+}
+
 int main(void) {
     /* A focused path avoids the full suite's large arena and dispatch bench.
      * ONLY accepts 1 (all), iq2, q2 or hc; BENCH=1 adds paired resident timings. */
@@ -4778,6 +5550,7 @@ int main(void) {
     require_ok(ds4_gpu_set_model_map(arena.base, arena.size), "model map registration");
     if (getenv("DS4_TEST_QWEN4_RAW16_ONLY")) { test_raw16_prefetch(&arena); return 0; }
     if (getenv("DS4_TEST_QWEN4_STEER_ONLY")) { test_steer_stage(); ds4_gpu_cleanup(); munmap(arena.base, arena.size); return 0; }
+    if (getenv("DS4_TEST_QWEN4_DFLASH2_ONLY")) { test_dflash2_suite(&arena); ds4_gpu_cleanup(); munmap(arena.base, arena.size); printf("all qwen4 dflash2 tests passed\n"); return 0; }
 
 #ifdef __APPLE__
     if (run_q8_rows) {
@@ -4887,6 +5660,7 @@ int main(void) {
 #endif
     printf("hyper-connections\n");
     test_steer_stage();
+    test_dflash2_suite(&arena);
     test_decode_fusions(&arena);
 #ifdef __APPLE__
     test_qwen4_q8_decode_rows(&arena);

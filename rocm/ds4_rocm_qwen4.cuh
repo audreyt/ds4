@@ -2463,3 +2463,71 @@ extern "C" int ds4_gpu_qwen4_steer_stage_tensor(
         sub_off, cast_off);
     return launched();
 }
+
+extern "C" void ds4_gpu_qwen4_set_verify_ro(bool on) { (void)on; }
+extern "C" int ds4_gpu_qwen4_hist_advance_tensor(
+        ds4_gpu_tensor *hist, const ds4_gpu_tensor *rows, uint32_t n_commit, uint32_t C, uint32_t H) {
+    (void)hist; (void)rows; (void)n_commit; (void)C; (void)H; return 0;
+}
+extern "C" int ds4_gpu_dflash2_capture_tap_tensor(
+        ds4_gpu_tensor *tap_bf16, const ds4_gpu_tensor *src_f32, uint32_t slot,
+        uint32_t src_row_off, uint32_t dst_row_off, uint32_t n_rows, uint32_t hidden) {
+    (void)tap_bf16; (void)src_f32; (void)slot; (void)src_row_off; (void)dst_row_off; (void)n_rows; (void)hidden; return 0;
+}
+extern "C" int ds4_gpu_dflash2_capture_tap4_tensor(
+        ds4_gpu_tensor *tap_bf16, const ds4_gpu_tensor *src_hc_f32, uint32_t slot,
+        uint32_t src_row_off, uint32_t dst_row_off, uint32_t n_rows, uint32_t hidden, uint32_t hc) {
+    (void)tap_bf16; (void)src_hc_f32; (void)slot; (void)src_row_off; (void)dst_row_off; (void)n_rows; (void)hidden; (void)hc; return 0;
+}
+extern "C" int ds4_gpu_dflash2_linear_bf16_tensor(
+        ds4_gpu_tensor *y_f32, const ds4_gpu_tensor *w_bf16, const ds4_gpu_tensor *x,
+        uint32_t x_is_bf16, uint32_t M, uint32_t N, uint32_t K, uint64_t w_byte_off, uint64_t x_byte_off) {
+    (void)y_f32; (void)w_bf16; (void)x; (void)x_is_bf16; (void)M; (void)N; (void)K; (void)w_byte_off; (void)x_byte_off; return 0;
+}
+extern "C" int ds4_gpu_dflash2_gate_up_swiglu_bf16_tensor(
+        ds4_gpu_tensor *act_f32, const ds4_gpu_tensor *w_gate_bf16, const ds4_gpu_tensor *w_up_bf16,
+        const ds4_gpu_tensor *x_f32, uint32_t M, uint32_t I, uint32_t K) {
+    (void)act_f32; (void)w_gate_bf16; (void)w_up_bf16; (void)x_f32; (void)M; (void)I; (void)K; return 0;
+}
+extern "C" int ds4_gpu_dflash2_rmsnorm_bf16_tensor(
+        ds4_gpu_tensor *y_f32, const ds4_gpu_tensor *x_f32, const ds4_gpu_tensor *w_bf16,
+        uint32_t M, uint32_t H, float eps) {
+    (void)y_f32; (void)x_f32; (void)w_bf16; (void)M; (void)H; (void)eps; return 0;
+}
+extern "C" int ds4_gpu_dflash2_gconv_in_tensor(
+        ds4_gpu_tensor *x_out_f32, const ds4_gpu_tensor *x_in_f32, const ds4_gpu_tensor *dyn_f32,
+        const ds4_gpu_tensor *base_bf16, uint32_t M, uint32_t H, uint32_t group_size) {
+    (void)x_out_f32; (void)x_in_f32; (void)dyn_f32; (void)base_bf16; (void)M; (void)H; (void)group_size; return 0;
+}
+extern "C" int ds4_gpu_dflash2_gconv_res_norm_tensor(
+        ds4_gpu_tensor *h_inout_f32, ds4_gpu_tensor *x_out_f32, const ds4_gpu_tensor *y_f32,
+        const ds4_gpu_tensor *dyn_f32, const ds4_gpu_tensor *base_bf16, const ds4_gpu_tensor *next_ln_bf16,
+        uint32_t M, uint32_t H, uint32_t group_size, float eps, uint32_t is_final) {
+    (void)h_inout_f32; (void)x_out_f32; (void)y_f32; (void)dyn_f32; (void)base_bf16; (void)next_ln_bf16; (void)M; (void)H; (void)group_size; (void)eps; (void)is_final; return 0;
+}
+extern "C" int ds4_gpu_dflash2_qkv_norm_rope_tensor(
+        ds4_gpu_tensor *q_f32, ds4_gpu_tensor *k_out, ds4_gpu_tensor *v_out, const ds4_gpu_tensor *src_f32,
+        const ds4_gpu_tensor *qn_bf16, const ds4_gpu_tensor *kn_bf16, const ds4_gpu_tensor *rope_inv_f32,
+        uint32_t mode, uint32_t mc, int32_t pos0, uint32_t n_q_head, uint32_t n_kv_head,
+        uint32_t head_dim, uint32_t win, float eps) {
+    (void)q_f32; (void)k_out; (void)v_out; (void)src_f32; (void)qn_bf16; (void)kn_bf16; (void)rope_inv_f32; (void)mode; (void)mc; (void)pos0; (void)n_q_head; (void)n_kv_head; (void)head_dim; (void)win; (void)eps; return 0;
+}
+extern "C" int ds4_gpu_dflash2_attn_tensor(
+        ds4_gpu_tensor *out_f32, ds4_gpu_tensor *part_f32, const ds4_gpu_tensor *q_f32,
+        const ds4_gpu_tensor *kb_f32, const ds4_gpu_tensor *vb_f32, const ds4_gpu_tensor *rk_bf16,
+        const ds4_gpu_tensor *rv_bf16, int32_t pos0, uint32_t is_causal, uint32_t M,
+        uint32_t n_q_head, uint32_t n_kv_head, uint32_t head_dim, uint32_t win) {
+    (void)out_f32; (void)part_f32; (void)q_f32; (void)kb_f32; (void)vb_f32; (void)rk_bf16; (void)rv_bf16; (void)pos0; (void)is_causal; (void)M; (void)n_q_head; (void)n_kv_head; (void)head_dim; (void)win; return 0;
+}
+extern "C" int ds4_gpu_dflash2_logits_top16_tensor(
+        ds4_gpu_tensor *top_vals_f32, ds4_gpu_tensor *top_ids_i32, ds4_gpu_tensor *part_vals_f32,
+        ds4_gpu_tensor *part_ids_i32, const ds4_gpu_tensor *logits_f32, const ds4_gpu_tensor *suppress_bits_u32,
+        uint32_t suppress_words, uint32_t n_draft, uint32_t V, float output_multiplier) {
+    (void)top_vals_f32; (void)top_ids_i32; (void)part_vals_f32; (void)part_ids_i32; (void)logits_f32; (void)suppress_bits_u32; (void)suppress_words; (void)n_draft; (void)V; (void)output_multiplier; return 0;
+}
+extern "C" int ds4_gpu_dflash2_sel_walk_tensor(
+        ds4_gpu_tensor *out_toks_i32, const ds4_gpu_tensor *hp_f32, const ds4_gpu_tensor *top_vals_f32,
+        const ds4_gpu_tensor *top_ids_i32, const ds4_gpu_tensor *pred_cb_bf16, const ds4_gpu_tensor *succ_cb_bf16,
+        int32_t prev_tok, uint32_t n_draft, uint32_t V, uint32_t rank, uint32_t top_k) {
+    (void)out_toks_i32; (void)hp_f32; (void)top_vals_f32; (void)top_ids_i32; (void)pred_cb_bf16; (void)succ_cb_bf16; (void)prev_tok; (void)n_draft; (void)V; (void)rank; (void)top_k; return 0;
+}

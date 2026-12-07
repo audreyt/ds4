@@ -1661,7 +1661,7 @@ __global__ void conv_boundary(float *halo, const float *x, const float *history,
 
 template<bool tiled>
 __global__ void conv(float *x, float *history, const float *w, unsigned T,
-                     unsigned C, unsigned K, bool activate,
+                     unsigned C, unsigned K, bool activate, bool write_state,
                      float *snap, unsigned snap_t, float *snap2, unsigned snap2_t,
                      const float *halo) {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1690,26 +1690,27 @@ __global__ void conv(float *x, float *history, const float *w, unsigned T,
         if (!tiled && snap && t == snap_t) for (unsigned i = 0; i < K - 1; i++) snap[(uint64_t)i * C + c] = win[i];
         if (!tiled && snap2 && t == snap2_t) for (unsigned i = 0; i < K - 1; i++) snap2[(uint64_t)i * C + c] = win[i];
     }
-    if (end != T) return;
+    if (end != T || !write_state) return;
     for (unsigned i = 0; i < K - 1; i++) history[(uint64_t)i * C + c] = win[i];
 }
 
 static int launch_conv(float *x, float *history, const float *w, unsigned T, unsigned C,
-        unsigned K, bool activate, float *snap, unsigned st, float *snap2, unsigned st2) {
+        unsigned K, bool activate, float *snap, unsigned st, float *snap2, unsigned st2,
+        bool write_state = true) {
     const cudaStream_t stream = cuda_decode_stream();
     const unsigned tiles = (T - 1) / conv_tile + 1;
-    if (tiles > 1 && tiles <= 65535 && K == 4 && !snap && !snap2) {
+    if (tiles > 1 && tiles <= 65535 && K == 4 && !snap && !snap2 && write_state) {
         const uint64_t bytes = (uint64_t)tiles * 3 * C * sizeof(float);
         float *halo = (float *)cuda_tmp_alloc(bytes, "Qwen convolution boundaries");
         if (halo) {
             const dim3 grid((C+127)/128, tiles);
             conv_boundary<<<grid,128,0,stream>>>(halo,x,history,C);
             if (!launched()) return 0;
-            conv<true><<<grid,128,0,stream>>>(x,history,w,T,C,K,activate,NULL,0,NULL,0,halo);
+            conv<true><<<grid,128,0,stream>>>(x,history,w,T,C,K,activate,true,NULL,0,NULL,0,halo);
             return launched();
         }
     }
-    conv<false><<<(C+255)/256,256,0,stream>>>(x,history,w,T,C,K,activate,snap,st,snap2,st2,NULL);
+    conv<false><<<(C+255)/256,256,0,stream>>>(x,history,w,T,C,K,activate,write_state,snap,st,snap2,st2,NULL);
     return launched();
 }
 
@@ -1735,7 +1736,7 @@ __global__ void gdn_prep(float *qkv, float *a, float *b, const float *A, const f
 template<unsigned ROWS, unsigned D>
 __global__ void gdn_scan(float *out, float *state, const float *qkv,
                          const float *a, const float *b, unsigned T, unsigned Hk,
-                         unsigned Hv, float *snap, unsigned st,
+                         unsigned Hv, bool write_state, float *snap, unsigned st,
                          float *snap2, unsigned st2) {
     const unsigned dv = (blockIdx.x * 4 + threadIdx.x / 32)*ROWS, h = blockIdx.y;
     if (dv >= D) return;
@@ -1778,10 +1779,12 @@ __global__ void gdn_scan(float *out, float *state, const float *qkv,
             if (snap2 && t == st2) for (unsigned i = 0; i < npt; i++) snap2[idx+(uint64_t)r*D+i] = s[r][i];
         }
     }
-    #pragma unroll
-    for (unsigned r = 0; r < ROWS; r++)
+    if (write_state) {
         #pragma unroll
-        for (unsigned i = 0; i < npt; i++) state[idx+(uint64_t)r*D+i] = s[r][i];
+        for (unsigned r = 0; r < ROWS; r++)
+            #pragma unroll
+            for (unsigned i = 0; i < npt; i++) state[idx+(uint64_t)r*D+i] = s[r][i];
+    }
 }
 
 __global__ void gdn_out(float *o, const float *z, const float *w, unsigned H, unsigned D, float eps) {
@@ -1821,7 +1824,8 @@ __global__ void ngram_gate(float *gated, float *normed, const float *R, const fl
 
 __global__ void ngram_conv(float *R, const float *gated, const float *normed, float *history,
                            const char *w, unsigned type, unsigned T, unsigned C, unsigned K,
-                           unsigned dilation, float *snap, unsigned st, float *snap2, unsigned st2) {
+                           unsigned dilation, bool write_state, float *snap, unsigned st,
+                           float *snap2, unsigned st2) {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const unsigned H = (K - 1) * dilation;
@@ -1839,10 +1843,18 @@ __global__ void ngram_conv(float *R, const float *gated, const float *normed, fl
         if (snap && t == st) for (unsigned i = 0; i < H; i++) snap[(uint64_t)i * C + c] = hist[i];
         if (snap2 && t == st2) for (unsigned i = 0; i < H; i++) snap2[(uint64_t)i * C + c] = hist[i];
     }
-    for (unsigned i = 0; i < H; i++) history[(uint64_t)i * C + c] = hist[i];
+    if (write_state) {
+        for (unsigned i = 0; i < H; i++) history[(uint64_t)i * C + c] = hist[i];
+    }
 }
 
+static bool g_qwen4_verify_ro = false;
+
 } // namespace qwen4_cuda
+
+extern "C" void ds4_gpu_qwen4_set_verify_ro(bool on) {
+    qwen4_cuda::g_qwen4_verify_ro = on;
+}
 
 extern "C" int ds4_gpu_qwen4_conv_stream_tensor(ds4_gpu_tensor *x, ds4_gpu_tensor *history,
         const void *map, uint64_t size, uint64_t offset, uint32_t T, uint32_t C, uint32_t K, bool activate) {
@@ -1851,7 +1863,7 @@ extern "C" int ds4_gpu_qwen4_conv_stream_tensor(ds4_gpu_tensor *x, ds4_gpu_tenso
     const char *w = weight(map, size, offset, (uint64_t)C * K * 4);
     if (!w) return 0;
     return launch_conv((float *)x->ptr, (float *)history->ptr,
-        (const float *)w, T, C, K, activate, NULL, UINT_MAX, NULL, UINT_MAX);
+        (const float *)w, T, C, K, activate, NULL, UINT_MAX, NULL, UINT_MAX, !g_qwen4_verify_ro);
 }
 
 extern "C" int ds4_gpu_qwen4_gdn_prep_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tensor *a, ds4_gpu_tensor *b,
@@ -1882,7 +1894,7 @@ extern "C" int ds4_gpu_qwen4_gdn_scan_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
         (snap && !tensor(snap, bytes)) || (snap2 && !tensor(snap2, bytes))) return 0;
 #define QWEN_GDN(ROWS, DIM) gdn_scan<ROWS,DIM><<<dim3((DIM+4*ROWS-1)/(4*ROWS),Hv),128,0,cuda_decode_stream()>>>((float *)out->ptr, \
         (float *)state->ptr,(const float *)qkv->ptr,(const float *)a->ptr,(const float *)b->ptr, \
-        T,Hk,Hv,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2)
+        T,Hk,Hv,!g_qwen4_verify_ro,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2)
 #define QWEN_GDN_DIM(DIM) case DIM: if (T > 8) { QWEN_GDN(4,DIM); } else { QWEN_GDN(1,DIM); } break
     /* Two rows per warp leave more independent warps to hide the latency
      * of the recurrent update. Each row still uses the same reduction. */
@@ -1936,7 +1948,7 @@ extern "C" int ds4_gpu_qwen4_ple_conv_tensor(ds4_gpu_tensor *R, const ds4_gpu_te
     if (!w) return 0;
     ngram_conv<<<(C + 255) / 256, 256, 0, cuda_decode_stream()>>>((float *)R->ptr,
         (const float *)gated->ptr, (const float *)normed->ptr, (float *)history->ptr, w, type, T, C, K,
-        dilation, snap ? (float *)snap->ptr : NULL, st, snap2 ? (float *)snap2->ptr : NULL, st2);
+        dilation, !g_qwen4_verify_ro, snap ? (float *)snap->ptr : NULL, st, snap2 ? (float *)snap2->ptr : NULL, st2);
     return launched();
 }
 

@@ -16336,6 +16336,8 @@ static server_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--suppress-tokens")) {
             c.engine.suppress_tokens_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--dflash2")) {
+            c.engine.dflash2_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--opencc")) {
             c.opencc_spec = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--warm-weights")) {
@@ -16544,7 +16546,8 @@ int main(int argc, char **argv) {
     s.slot_count = slot_count;
     s.batched_mode = cfg.batched_sessions > 0;
     s.qwen4_batch_mtp = cfg.engine.backend == DS4_BACKEND_METAL &&
-                       ds4_engine_is_qwen4(engine) && ds4_engine_mtp_draft_tokens(engine) > 1;
+                       ds4_engine_is_qwen4(engine) && ds4_engine_mtp_draft_tokens(engine) > 1 &&
+                       !ds4_engine_has_dflash2(engine);
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;
@@ -23679,15 +23682,16 @@ static void test_pr2_parity_features(void) {
     TEST_ASSERT(!pr.has_seed);
     request_free(&pr);
 
-    /* 4. parse_options for --default-seed, --verify-rows, --suppress-tokens, --opencc. */
+    /* 4. parse_options for --default-seed, --verify-rows, --suppress-tokens, --dflash2, --opencc. */
     char *parity_argv[] = {
         "ds4-server", "--default-seed", "42", "--verify-rows", "exact",
-        "--suppress-tokens", "/tmp/sup.json", "--opencc", "s2tw"
+        "--suppress-tokens", "/tmp/sup.json", "--dflash2", "/tmp/dfl2", "--opencc", "s2tw"
     };
-    server_config pcfg = parse_options(9, parity_argv);
+    server_config pcfg = parse_options(11, parity_argv);
     TEST_ASSERT(pcfg.has_default_seed && pcfg.default_seed_signed == 42 && pcfg.default_seed == 42u);
     TEST_ASSERT(pcfg.engine.verify_rows == DS4_VERIFY_ROWS_EXACT);
     TEST_ASSERT(pcfg.engine.suppress_tokens_path && strcmp(pcfg.engine.suppress_tokens_path, "/tmp/sup.json") == 0);
+    TEST_ASSERT(pcfg.engine.dflash2_path && strcmp(pcfg.engine.dflash2_path, "/tmp/dfl2") == 0);
     TEST_ASSERT(pcfg.opencc_spec && strcmp(pcfg.opencc_spec, "s2tw") == 0);
 
     /* 5. HTTP /health, /ready (503 -> 200 -> 503), and /v1/messages/count_tokens. */
