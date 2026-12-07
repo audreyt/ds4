@@ -2013,6 +2013,14 @@ extern "C" int ds4_gpu_qwen4_q8_pair_tensor(ds4_gpu_tensor *o0, ds4_gpu_tensor *
            ds4_gpu_qwen4_matmul_q8_0_tensor(o1, map, size, w1, K, M1, x, T);
 }
 
+extern "C" int ds4_gpu_qwen4_q4_0_pair_tensor(ds4_gpu_tensor *o0, ds4_gpu_tensor *o1,
+        const void *map, uint64_t size, uint64_t w0, uint64_t w1, uint64_t K,
+        uint64_t M0, uint64_t M1, const ds4_gpu_tensor *x, uint64_t T) {
+    if (K > UINT_MAX || M0 > UINT_MAX || M1 > UINT_MAX || T > UINT_MAX) return 0;
+    return ds4_gpu_qwen4_dense_mm_tensor(o0, x, map, size, w0, 2, (uint32_t)T, (uint32_t)K, (uint32_t)M0) &&
+           ds4_gpu_qwen4_dense_mm_tensor(o1, x, map, size, w1, 2, (uint32_t)T, (uint32_t)K, (uint32_t)M1);
+}
+
 extern "C" int ds4_gpu_qwen4_router_topk_tensor(ds4_gpu_tensor *sel, ds4_gpu_tensor *weights,
         const ds4_gpu_tensor *logits, const ds4_gpu_tensor *x, const void *map, uint64_t size,
         uint64_t off, uint32_t type, uint32_t K, ds4_gpu_tensor *sg, uint32_t T, uint32_t NE, uint32_t NS) {
@@ -2176,6 +2184,42 @@ extern "C" int ds4_gpu_qwen4_argmax_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *
     return launched();
 }
 
+extern "C" int ds4_gpu_qwen4_argmax_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *scratch,
+        const ds4_gpu_tensor *logits, uint32_t n_rows, uint32_t N) {
+    using namespace qwen4_rocm;
+    if (!n_rows) return 1;
+    const uint64_t blocks = ((uint64_t)N + 4095u) / 4096u;
+    if (!N || !tensor(out, (uint64_t)n_rows * 4u) ||
+        !tensor(logits, (uint64_t)n_rows * N * 4u) ||
+        !tensor(scratch, (uint64_t)n_rows * blocks * sizeof(max_pair))) return 0;
+    for (uint32_t r = 0u; r < n_rows; r++) {
+        max_pair *sc = (max_pair *)scratch->ptr + (uint64_t)r * blocks;
+        int *oi = (int *)out->ptr + r;
+        const float *lg = (const float *)logits->ptr + (uint64_t)r * N;
+        argmax<false><<<blocks, 256, 0, 0>>>(oi, sc, lg, N);
+        argmax<true><<<1, 256, 0, 0>>>(oi, sc, NULL, (unsigned)blocks);
+    }
+    return launched();
+}
+
+extern "C" int ds4_gpu_qwen4_moe_mid_grouped_tensor(
+        ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const void *map, uint64_t size, uint64_t go, uint64_t uo,
+        uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K, uint32_t M) {
+    (void)lists; (void)counts; (void)list_cap;
+    return ds4_gpu_qwen4_moe_mid_tensor(mid, x, selected, map, size, go, uo, type, NE, T, NS, K, M, 0u, 0u, UINT32_MAX);
+}
+
+extern "C" int ds4_gpu_qwen4_moe_down_grouped_tensor(
+        ds4_gpu_tensor *part, const ds4_gpu_tensor *mid, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const void *map, uint64_t size, uint64_t off,
+        uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K, uint32_t M) {
+    (void)lists; (void)counts; (void)list_cap;
+    return ds4_gpu_qwen4_moe_down_tensor(part, mid, selected, map, size, off, type, NE, T, NS, K, M, 0u, UINT32_MAX);
+}
+
 extern "C" int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *pos_embed,
         uint32_t N, uint32_t grid_w, const void *map, uint64_t size, const ds4_qwen4_vision_weights *w) {
     using namespace qwen4_rocm;
@@ -2275,4 +2319,268 @@ extern "C" int ds4_gpu_qwen4_attn_decode_tensor(ds4_gpu_tensor *out, const ds4_g
     if (splits > 1) attn_merge<<<dim3(H, T), D, 0, 0>>>((float *)out->ptr,
         (const float *)partial->ptr, (const float *)gate->ptr, H, D, splits);
     return launched();
+}
+
+namespace qwen4_rocm {
+
+__device__ __forceinline__ float steer_block_sum(float v, float *sh_red) {
+    const unsigned lane = threadIdx.x % warpSize;
+    const unsigned wid = threadIdx.x / warpSize;
+    const unsigned n_warps = blockDim.x / warpSize;
+    for (unsigned off = warpSize >> 1; off > 0u; off >>= 1u) {
+        v += __shfl_xor(v, off);
+    }
+    if (lane == 0u) sh_red[wid] = v;
+    __syncthreads();
+    float tot = 0.0f;
+    for (unsigned w = 0u; w < n_warps; w++) tot += sh_red[w];
+    __syncthreads();
+    return tot;
+}
+
+__global__ void steer_stage(
+        float *y,
+        const float *sub_in,
+        const float *sub_out,
+        const float *sub_scale,
+        const float *cast_gate,
+        const float *cast_add,
+        const float4 *cast_params,
+        uint32_t *stats,
+        uint32_t T,
+        uint32_t D,
+        uint32_t preserve_norm,
+        uint32_t n_sub,
+        uint32_t n_cast,
+        uint32_t sub_off,
+        uint32_t cast_off) {
+    const uint32_t tok = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (tok >= T || D == 0u || D > 4096u) return;
+
+    __shared__ float sh_red[16];
+    float *y_row = y + (uint64_t)tok * D;
+
+    float y_orig[16];
+    float y_out[16];
+    for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+        const float v = y_row[d];
+        y_orig[c] = v;
+        y_out[c] = v;
+    }
+
+    float norm_before = 0.0f;
+    if (preserve_norm != 0u || n_cast > 0u) {
+        float ss = 0.0f;
+        for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+            const float v = y_orig[c];
+            ss = fmaf(v, v, ss);
+        }
+        norm_before = sqrtf(steer_block_sum(ss, sh_red));
+    }
+
+    bool any_edit = false;
+    for (uint32_t k = 0u; k < n_sub; k++) {
+        const uint32_t s_idx = sub_off + k;
+        const float sc = sub_scale[s_idx];
+        if (sc == 0.0f) continue;
+        const float *iv = sub_in + (uint64_t)s_idx * D;
+        const float *ov = sub_out + (uint64_t)s_idx * D;
+        float dot_part = 0.0f;
+        for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+            dot_part = fmaf(iv[d], y_orig[c], dot_part);
+        }
+        const float ck = steer_block_sum(dot_part, sh_red);
+        const float wk = sc * ck;
+        if (wk != 0.0f) {
+            any_edit = true;
+            for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+                y_out[c] = fmaf(-wk, ov[d], y_out[c]);
+            }
+        }
+    }
+
+    for (uint32_t m = 0u; m < n_cast; m++) {
+        const uint32_t m_idx = cast_off + m;
+        const float4 prm = cast_params[m_idx];
+        const float tau = prm.x;
+        const float cap = prm.y;
+        const float al  = prm.z;
+        if (al == 0.0f || cap <= 0.0f) continue;
+        const float *gv = cast_gate + (uint64_t)m_idx * D;
+        const float *av = cast_add + (uint64_t)m_idx * D;
+        float gdot = 0.0f;
+        for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+            gdot = fmaf(gv[d], y_orig[c], gdot);
+        }
+        const float gsum = steer_block_sum(gdot, sh_red);
+        const float cos_val = (norm_before > 1e-8f) ? (gsum / norm_before) : 0.0f;
+        if (stats && tid == 0u) {
+            const unsigned old_lo = atomicAdd(stats + 2, 1u);
+            if (old_lo == 0xffffffffu) atomicAdd(stats + 3, 1u);
+        }
+        const float excess = cos_val - tau;
+        if (excess > 0.0f) {
+            const float clamped = fminf(excess, cap);
+            const float coeff = al * clamped;
+            if (coeff != 0.0f) {
+                any_edit = true;
+                if (stats && tid == 0u) {
+                    const unsigned old_lo = atomicAdd(stats + 0, 1u);
+                    if (old_lo == 0xffffffffu) atomicAdd(stats + 1, 1u);
+                }
+                for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+                    y_out[c] = fmaf(coeff, av[d], y_out[c]);
+                }
+            }
+        }
+    }
+
+    if (!any_edit) return;
+
+    if (preserve_norm != 0u) {
+        float ss_after = 0.0f;
+        for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+            const float v = y_out[c];
+            ss_after = fmaf(v, v, ss_after);
+        }
+        const float norm_after = sqrtf(steer_block_sum(ss_after, sh_red));
+        if (norm_after > 1e-8f) {
+            const float ratio = norm_before / norm_after;
+            for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+                y_out[c] *= ratio;
+            }
+        }
+    }
+
+    for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+        y_row[d] = y_out[c];
+    }
+}
+
+} // namespace qwen4_rocm
+
+extern "C" int ds4_gpu_qwen4_steer_stage_tensor(
+        ds4_gpu_tensor *y,
+        const ds4_gpu_tensor *sub_in,
+        const ds4_gpu_tensor *sub_out,
+        const ds4_gpu_tensor *sub_scale,
+        const ds4_gpu_tensor *cast_gate,
+        const ds4_gpu_tensor *cast_add,
+        const ds4_gpu_tensor *cast_params,
+        ds4_gpu_tensor *stats,
+        uint32_t n_tokens,
+        uint32_t n_embd,
+        uint32_t preserve_norm,
+        uint32_t n_sub,
+        uint32_t n_cast,
+        uint32_t sub_off,
+        uint32_t cast_off) {
+    using namespace qwen4_rocm;
+    if (!y || !n_tokens || !n_embd || n_embd > 4096u ||
+        !tensor(y, (uint64_t)n_tokens * n_embd * sizeof(float))) return 0;
+    if (n_sub > 0u) {
+        const uint64_t end_sub = (uint64_t)sub_off + n_sub;
+        if (!tensor(sub_in, end_sub * n_embd * sizeof(float)) ||
+            !tensor(sub_out, end_sub * n_embd * sizeof(float)) ||
+            !tensor(sub_scale, end_sub * sizeof(float))) return 0;
+    }
+    if (n_cast > 0u) {
+        const uint64_t end_cast = (uint64_t)cast_off + n_cast;
+        if (!tensor(cast_gate, end_cast * n_embd * sizeof(float)) ||
+            !tensor(cast_add, end_cast * n_embd * sizeof(float)) ||
+            !tensor(cast_params, end_cast * 4ull * sizeof(float))) return 0;
+    }
+    if (stats && !tensor(stats, 4ull * sizeof(uint32_t))) return 0;
+    if (n_sub == 0u && n_cast == 0u) return 1;
+    steer_stage<<<n_tokens, 256, 0, 0>>>(
+        (float *)y->ptr,
+        n_sub ? (const float *)sub_in->ptr : NULL,
+        n_sub ? (const float *)sub_out->ptr : NULL,
+        n_sub ? (const float *)sub_scale->ptr : NULL,
+        n_cast ? (const float *)cast_gate->ptr : NULL,
+        n_cast ? (const float *)cast_add->ptr : NULL,
+        n_cast ? (const float4 *)cast_params->ptr : NULL,
+        stats ? (uint32_t *)stats->ptr : NULL,
+        n_tokens, n_embd,
+        preserve_norm, n_sub, n_cast,
+        sub_off, cast_off);
+    return launched();
+}
+
+extern "C" void ds4_gpu_qwen4_set_verify_ro(bool on) { (void)on; }
+extern "C" int ds4_gpu_qwen4_copy_f32_tensor(
+        ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint64_t n_floats) {
+    using namespace qwen4_rocm;
+    if (!n_floats) return 1;
+    const uint64_t bytes = n_floats * sizeof(float);
+    if (!tensor(dst, bytes) || !tensor(src, bytes)) return 0;
+    return cuda_ok(cudaMemcpyAsync(dst->ptr, src->ptr, bytes, cudaMemcpyDeviceToDevice, 0),
+                   "Qwen copy_f32") ? 1 : 0;
+}
+extern "C" int ds4_gpu_qwen4_hist_advance_tensor(
+        ds4_gpu_tensor *hist, const ds4_gpu_tensor *rows, uint32_t n_commit, uint32_t C, uint32_t H) {
+    (void)hist; (void)rows; (void)n_commit; (void)C; (void)H; return 0;
+}
+extern "C" int ds4_gpu_dflash2_capture_tap_tensor(
+        ds4_gpu_tensor *tap_bf16, const ds4_gpu_tensor *src_f32, uint32_t slot,
+        uint32_t src_row_off, uint32_t dst_row_off, uint32_t n_rows, uint32_t hidden) {
+    (void)tap_bf16; (void)src_f32; (void)slot; (void)src_row_off; (void)dst_row_off; (void)n_rows; (void)hidden; return 0;
+}
+extern "C" int ds4_gpu_dflash2_capture_tap4_tensor(
+        ds4_gpu_tensor *tap_bf16, const ds4_gpu_tensor *src_hc_f32, uint32_t slot,
+        uint32_t src_row_off, uint32_t dst_row_off, uint32_t n_rows, uint32_t hidden, uint32_t hc) {
+    (void)tap_bf16; (void)src_hc_f32; (void)slot; (void)src_row_off; (void)dst_row_off; (void)n_rows; (void)hidden; (void)hc; return 0;
+}
+extern "C" int ds4_gpu_dflash2_linear_bf16_tensor(
+        ds4_gpu_tensor *y_f32, const ds4_gpu_tensor *w_bf16, const ds4_gpu_tensor *x,
+        uint32_t x_is_bf16, uint32_t M, uint32_t N, uint32_t K, uint64_t w_byte_off, uint64_t x_byte_off) {
+    (void)y_f32; (void)w_bf16; (void)x; (void)x_is_bf16; (void)M; (void)N; (void)K; (void)w_byte_off; (void)x_byte_off; return 0;
+}
+extern "C" int ds4_gpu_dflash2_gate_up_swiglu_bf16_tensor(
+        ds4_gpu_tensor *act_f32, const ds4_gpu_tensor *w_gate_bf16, const ds4_gpu_tensor *w_up_bf16,
+        const ds4_gpu_tensor *x_f32, uint32_t M, uint32_t I, uint32_t K) {
+    (void)act_f32; (void)w_gate_bf16; (void)w_up_bf16; (void)x_f32; (void)M; (void)I; (void)K; return 0;
+}
+extern "C" int ds4_gpu_dflash2_rmsnorm_bf16_tensor(
+        ds4_gpu_tensor *y_f32, const ds4_gpu_tensor *x_f32, const ds4_gpu_tensor *w_bf16,
+        uint32_t M, uint32_t H, float eps) {
+    (void)y_f32; (void)x_f32; (void)w_bf16; (void)M; (void)H; (void)eps; return 0;
+}
+extern "C" int ds4_gpu_dflash2_gconv_in_tensor(
+        ds4_gpu_tensor *x_out_f32, const ds4_gpu_tensor *x_in_f32, const ds4_gpu_tensor *dyn_f32,
+        const ds4_gpu_tensor *base_bf16, uint32_t M, uint32_t H, uint32_t group_size) {
+    (void)x_out_f32; (void)x_in_f32; (void)dyn_f32; (void)base_bf16; (void)M; (void)H; (void)group_size; return 0;
+}
+extern "C" int ds4_gpu_dflash2_gconv_res_norm_tensor(
+        ds4_gpu_tensor *h_inout_f32, ds4_gpu_tensor *x_out_f32, const ds4_gpu_tensor *y_f32,
+        const ds4_gpu_tensor *dyn_f32, const ds4_gpu_tensor *base_bf16, const ds4_gpu_tensor *next_ln_bf16,
+        uint32_t M, uint32_t H, uint32_t group_size, float eps, uint32_t is_final) {
+    (void)h_inout_f32; (void)x_out_f32; (void)y_f32; (void)dyn_f32; (void)base_bf16; (void)next_ln_bf16; (void)M; (void)H; (void)group_size; (void)eps; (void)is_final; return 0;
+}
+extern "C" int ds4_gpu_dflash2_qkv_norm_rope_tensor(
+        ds4_gpu_tensor *q_f32, ds4_gpu_tensor *k_out, ds4_gpu_tensor *v_out, const ds4_gpu_tensor *src_f32,
+        const ds4_gpu_tensor *qn_bf16, const ds4_gpu_tensor *kn_bf16, const ds4_gpu_tensor *rope_inv_f32,
+        uint32_t mode, uint32_t mc, int32_t pos0, uint32_t n_q_head, uint32_t n_kv_head,
+        uint32_t head_dim, uint32_t win, float eps) {
+    (void)q_f32; (void)k_out; (void)v_out; (void)src_f32; (void)qn_bf16; (void)kn_bf16; (void)rope_inv_f32; (void)mode; (void)mc; (void)pos0; (void)n_q_head; (void)n_kv_head; (void)head_dim; (void)win; (void)eps; return 0;
+}
+extern "C" int ds4_gpu_dflash2_attn_tensor(
+        ds4_gpu_tensor *out_f32, ds4_gpu_tensor *part_f32, const ds4_gpu_tensor *q_f32,
+        const ds4_gpu_tensor *kb_f32, const ds4_gpu_tensor *vb_f32, const ds4_gpu_tensor *rk_bf16,
+        const ds4_gpu_tensor *rv_bf16, int32_t pos0, uint32_t is_causal, uint32_t M,
+        uint32_t n_q_head, uint32_t n_kv_head, uint32_t head_dim, uint32_t win) {
+    (void)out_f32; (void)part_f32; (void)q_f32; (void)kb_f32; (void)vb_f32; (void)rk_bf16; (void)rv_bf16; (void)pos0; (void)is_causal; (void)M; (void)n_q_head; (void)n_kv_head; (void)head_dim; (void)win; return 0;
+}
+extern "C" int ds4_gpu_dflash2_logits_top16_tensor(
+        ds4_gpu_tensor *top_vals_f32, ds4_gpu_tensor *top_ids_i32, ds4_gpu_tensor *part_vals_f32,
+        ds4_gpu_tensor *part_ids_i32, const ds4_gpu_tensor *logits_f32, const ds4_gpu_tensor *suppress_bits_u32,
+        uint32_t suppress_words, uint32_t n_draft, uint32_t V, float output_multiplier, uint32_t top_k) {
+    (void)top_vals_f32; (void)top_ids_i32; (void)part_vals_f32; (void)part_ids_i32; (void)logits_f32; (void)suppress_bits_u32; (void)suppress_words; (void)n_draft; (void)V; (void)output_multiplier; (void)top_k; return 0;
+}
+extern "C" int ds4_gpu_dflash2_sel_walk_tensor(
+        ds4_gpu_tensor *out_toks_i32, const ds4_gpu_tensor *hp_f32, const ds4_gpu_tensor *top_vals_f32,
+        const ds4_gpu_tensor *top_ids_i32, const ds4_gpu_tensor *pred_cb_bf16, const ds4_gpu_tensor *succ_cb_bf16,
+        int32_t prev_tok, uint32_t n_draft, uint32_t V, uint32_t rank, uint32_t top_k) {
+    (void)out_toks_i32; (void)hp_f32; (void)top_vals_f32; (void)top_ids_i32; (void)pred_cb_bf16; (void)succ_cb_bf16; (void)prev_tok; (void)n_draft; (void)V; (void)rank; (void)top_k; return 0;
 }

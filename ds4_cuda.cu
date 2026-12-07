@@ -286,6 +286,43 @@ ds4_gpu_ctx g_gpu[DS4_MAX_GPUS];
 int         g_n_gpus = 0;
 int         g_gpu_peer_ok[DS4_MAX_GPUS][DS4_MAX_GPUS];
 static bool g_device_is_spark = false;
+typedef struct {
+    cudaEvent_t ev[4];
+    void       *stage[4];
+    int         device_id;
+    uint32_t    cur;
+    uint8_t     armed[4];
+    uint8_t     inited;
+} cuda_write_stage_pool;
+static cuda_write_stage_pool g_write_stage[DS4_MAX_GPUS];
+
+static void cuda_write_stage_release_one(int logical_idx) {
+    if (logical_idx < 0 || logical_idx >= DS4_MAX_GPUS) return;
+    cuda_write_stage_pool *pool = &g_write_stage[logical_idx];
+    if (!pool->inited) return;
+    int prev = -1;
+    cudaError_t derr = cudaGetDevice(&prev);
+    (void)cudaSetDevice(pool->device_id);
+    for (int s = 0; s < 4; s++) {
+        if (pool->ev[s]) {
+            if (pool->armed[s]) {
+                (void)cudaEventSynchronize(pool->ev[s]);
+            }
+            (void)cudaEventDestroy(pool->ev[s]);
+            pool->ev[s] = NULL;
+        }
+        if (pool->stage[s]) {
+            (void)cudaFreeHost(pool->stage[s]);
+            pool->stage[s] = NULL;
+        }
+        pool->armed[s] = 0u;
+    }
+    pool->cur = 0u;
+    pool->inited = 0u;
+    pool->device_id = -1;
+    if (derr == cudaSuccess && prev >= 0) (void)cudaSetDevice(prev);
+}
+
 static struct {
     cudaMemPool_t pool;
     uint64_t previous;
@@ -1000,7 +1037,7 @@ static inline cublasHandle_t cuda_cublas_for_tier(int logical_tier) {
  * DS4_CUDA_DECODE_GRAPHS=0 (or off/no/false) disables everything. */
 #define CUDA_DECODE_GRAPH_LAYERS   64u
 #define CUDA_DECODE_GRAPH_ISLANDS   3u
-#define CUDA_DECODE_GRAPH_VARIANTS  4u
+#define CUDA_DECODE_GRAPH_VARIANTS  8u
 
 /* Mirrors the public `struct ds4_decode_graph_key` decl in ds4_gpu.h
  * byte-for-byte (ds4_cuda.cu does not include that header; it carries
@@ -3007,6 +3044,9 @@ extern "C" void ds4_gpu_cleanup(void) {
     }
     cuda_stream_selected_cache_release();
     cuda_stream_selected_stage_release();
+    for (int i = 0; i < DS4_MAX_GPUS; i++) {
+        cuda_write_stage_release_one(i);
+    }
     g_n_gpus = 0;
     g_device_is_spark = false;
     g_cublas_ready = 0;
@@ -3309,12 +3349,70 @@ extern "C" int ds4_gpu_tensor_fill_f32(ds4_gpu_tensor *tensor, float value, uint
 
 extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
     if (!tensor || !data || offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
+    if (bytes == 0u) return 1;
     int d = ds4_tensor_device_idx(tensor);
     int ok = 0;
     WITH_DEVICE(g_gpu[d].device_id) {
-        ok = cuda_ok(cudaMemcpy((char *)tensor->ptr + offset, data, (size_t)bytes,
-                                cudaMemcpyHostToDevice),
-                     "tensor write");
+        static const uint64_t STAGE_LIMIT = 1048576ull;
+        bool used_pinned = false;
+        if (!g_decode_graph_capturing && bytes <= STAGE_LIMIT && d >= 0 && d < DS4_MAX_GPUS) {
+            cuda_write_stage_pool *pool = &g_write_stage[d];
+            if (pool->inited && pool->device_id != g_gpu[d].device_id) {
+                cuda_write_stage_release_one(d);
+            }
+            const uint32_t slot = pool->cur & 3u;
+            if (!pool->stage[slot]) {
+                if (cudaMallocHost(&pool->stage[slot], STAGE_LIMIT) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&pool->ev[slot], cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    if (pool->stage[slot]) {
+                        (void)cudaFreeHost(pool->stage[slot]);
+                        pool->stage[slot] = NULL;
+                    }
+                    if (pool->ev[slot]) {
+                        (void)cudaEventDestroy(pool->ev[slot]);
+                        pool->ev[slot] = NULL;
+                    }
+                    pool->armed[slot] = 0u;
+                } else {
+                    pool->device_id = g_gpu[d].device_id;
+                    pool->inited = 1u;
+                }
+            }
+            if (pool->stage[slot] && pool->ev[slot]) {
+                bool slot_ready = true;
+                if (pool->armed[slot]) {
+                    slot_ready = cuda_ok(cudaEventSynchronize(pool->ev[slot]),
+                                         "tensor write stage sync") != 0;
+                    pool->armed[slot] = 0u;
+                }
+                if (slot_ready) {
+                    memcpy(pool->stage[slot], data, (size_t)bytes);
+                    cudaStream_t stream = cuda_decode_stream();
+                    ok = cuda_ok(cudaMemcpyAsync((char *)tensor->ptr + offset, pool->stage[slot],
+                                                 (size_t)bytes, cudaMemcpyHostToDevice, stream),
+                                 "tensor write async");
+                    if (ok) {
+                        ok = cuda_ok(cudaEventRecord(pool->ev[slot], stream),
+                                     "tensor write stage event");
+                        if (ok) {
+                            pool->armed[slot] = 1u;
+                        } else {
+                            (void)cudaStreamSynchronize(stream);
+                        }
+                    }
+                } else {
+                    ok = 0;
+                }
+                pool->cur = (slot + 1u) & 3u;
+                used_pinned = true;
+            }
+        }
+        if (!used_pinned) {
+            ok = cuda_ok(cudaMemcpy((char *)tensor->ptr + offset, data, (size_t)bytes,
+                                    cudaMemcpyHostToDevice),
+                         "tensor write");
+        }
     }
     return ok;
 }
@@ -36086,6 +36184,7 @@ extern "C" int ds4_gpu_tp_big_gate_wait(uint64_t seq) {
 #include "ds4_deepseek4_vision_gpu.cuh"
 #include "ds4_deepseek41_cuda.cuh"
 #include "ds4_qwen4_cuda.cuh"
+#include "ds4_dflash2_cuda.cuh"
 
 /* Side region: work encoded between ds4_gpu_side_begin() and
  * ds4_gpu_side_end() is ordered after everything already queued on the main
