@@ -60430,8 +60430,8 @@ static ds4_dflash2_gpu_state *ds4_dflash2_gpu_state_alloc(const ds4_dflash2_mode
         st->apart = qwen4_graph_alloc_f32(33ull * NH * B * 132ull);
         st->proj = qwen4_graph_alloc_f32(B * H);
         st->act = qwen4_graph_alloc_f32(B * I);
-        st->hf = qwen4_graph_alloc_f32(ND * H);
-        st->hp = qwen4_graph_alloc_f32(ND * RK);
+        st->hf = qwen4_graph_alloc_f32(B * H);
+        st->hp = qwen4_graph_alloc_f32(B * RK);
         st->part_vals = qwen4_graph_alloc_f32(ND * ng * TK);
         st->part_ids = ds4_gpu_tensor_alloc(ND * ng * TK * sizeof(int32_t));
         st->top_vals = qwen4_graph_alloc_f32(ND * TK);
@@ -61102,10 +61102,31 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
                                            w->type, n_tok, (uint32_t)in_dim, (uint32_t)out_dim);
 #else
 
-    /* Small F16 batches use float operands. Two/three-row verification and
-     * large prefills retain their existing kernels. The legacy switch is an
-     * arithmetic/performance control, not a user tuning option. */
+    /* Decode batches of 4..32 rows on fp32 simdgroup matrices: the per-token
+     * kernel reads the matrix once per few rows and streams x multiple times;
+     * batch_mm reads weights once per 8/16 tokens and x once per 32 rows.
+     * DS4_QWEN4_NO_BATCH_MM=1 keeps the per-token / dense_mm path for A/B. */
     const bool legacy = getenv("DS4_QWEN4_DENSE_MM_LEGACY") != NULL;
+    if (!legacy && (w->type == DS4_TENSOR_Q8_0 || w->type == DS4_TENSOR_Q4_0 || w->type == DS4_TENSOR_BF16) &&
+        n_tok >= 4u && n_tok <= 32u && (in_dim % 32) == 0 && (out_dim % 32) == 0 &&
+        getenv("DS4_QWEN4_NO_BATCH_MM") == NULL) {
+        const uint32_t req_rows = n_tok <= 8u ? 8u : n_tok <= 16u ? 16u : 32u;
+        if (ds4_gpu_tensor_bytes(x) >= (uint64_t)req_rows * in_dim * sizeof(float) &&
+            ds4_gpu_tensor_bytes(out) >= (uint64_t)req_rows * out_dim * sizeof(float)) {
+            const uint32_t first = n_tok <= 8u ? 8u : 16u;
+            rc = ds4_gpu_qwen4_batch_mm_tensor(out, x, m->map, m->size, w->abs_offset, w->type,
+                                               first, (uint32_t)in_dim, (uint32_t)out_dim);
+            if (rc && n_tok > 16u) {
+                ds4_gpu_tensor *x2 = ds4_gpu_tensor_view(x, 16u * in_dim * sizeof(float), 16u * in_dim * sizeof(float));
+                ds4_gpu_tensor *o2 = ds4_gpu_tensor_view(out, 16u * out_dim * sizeof(float), 16u * out_dim * sizeof(float));
+                rc = x2 && o2 && ds4_gpu_qwen4_batch_mm_tensor(o2, x2, m->map, m->size, w->abs_offset, w->type,
+                                                               16u, (uint32_t)in_dim, (uint32_t)out_dim);
+                ds4_gpu_tensor_free(o2);
+                ds4_gpu_tensor_free(x2);
+            }
+            if (rc) return true;
+        }
+    }
     const bool f16_batch = !legacy && n_tok > 3u && w->type == DS4_TENSOR_F16 &&
         n_tok <= 64u && (out_dim <= 512u || n_tok > 8u);
     const bool bf16_batch = !legacy && n_tok >= 4u && w->type == DS4_TENSOR_BF16;
@@ -61113,30 +61134,6 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
         (in_dim % 32) == 0) {
         rc = ds4_gpu_qwen4_dense_mm_tensor(out, x, m->map, m->size, w->abs_offset, w->type, n_tok,
                                            (uint32_t)in_dim, (uint32_t)out_dim);
-        if (rc) return true;
-    }
-    /* Q8 decode batches of 8 or 16 rows on fp32 simdgroup matrices: the
-     * per-token kernel reads the matrix once per four rows and streams x
-     * once per four weight rows; this reads the weights once and x once per
-     * 32 rows.  DS4_QWEN4_NO_BATCH_MM=1 keeps the per-token kernel for A/B. */
-    if (!legacy && w->type == DS4_TENSOR_Q8_0 && n_tok >= 5u && n_tok <= 32u &&
-        (in_dim % 32) == 0 && (out_dim % 32) == 0 && getenv("DS4_QWEN4_NO_BATCH_MM") == NULL &&
-        ds4_gpu_tensor_bytes(x) >= 32u * in_dim * sizeof(float) &&
-        ds4_gpu_tensor_bytes(out) >= 32u * out_dim * sizeof(float)) {
-        /* Other widths round up to the tile: rows past n_tok are scratch
-         * rows both buffers hold, computed and ignored.  Past sixteen rows
-         * the second half is a second product on views of both. */
-        const uint32_t first = n_tok <= 8u ? 8u : 16u;
-        rc = ds4_gpu_qwen4_batch_mm_q8_tensor(out, x, m->map, m->size, w->abs_offset, first,
-                                              (uint32_t)in_dim, (uint32_t)out_dim);
-        if (rc && n_tok > 16u) {
-            ds4_gpu_tensor *x2 = ds4_gpu_tensor_view(x, 16u * in_dim * sizeof(float), 16u * in_dim * sizeof(float));
-            ds4_gpu_tensor *o2 = ds4_gpu_tensor_view(out, 16u * out_dim * sizeof(float), 16u * out_dim * sizeof(float));
-            rc = x2 && o2 && ds4_gpu_qwen4_batch_mm_q8_tensor(o2, x2, m->map, m->size, w->abs_offset, 16u,
-                                                              (uint32_t)in_dim, (uint32_t)out_dim);
-            ds4_gpu_tensor_free(o2);
-            ds4_gpu_tensor_free(x2);
-        }
         if (rc) return true;
     }
     switch (w->type) {
@@ -61263,9 +61260,9 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                            inject ? inject->abs_offset : 0, inject ? inject->type : DS4_TENSOR_F32,
                                            T, DS4_N_EMBD, DS4_N_HC, inject ? DS4_N_HC : 0u, DS4_RMS_EPS) &&
               qwen4_gemv(g->lo, m, down, g->xn, T);
-    const bool hc_bf16_mm = T >= 4u && up->type == DS4_TENSOR_BF16 &&
+    const bool hc_batch_mm = T >= 4u && (up->type == DS4_TENSOR_BF16 || up->type == DS4_TENSOR_Q8_0) &&
         getenv("DS4_QWEN4_DENSE_MM_LEGACY") == NULL;
-    if ((T > 8u && up->type != DS4_TENSOR_Q8_0) || hc_bf16_mm) {
+    if ((T > 8u && up->type != DS4_TENSOR_Q8_0) || hc_batch_mm) {
         /* prefill: the up projection as a GEMM over the activated low-rank rows */
         return ok && ds4_gpu_qwen4_hc_lo_act_tensor(g->hc_lo_act, g->lo, T, DS4_N_HC, DS4_N_HC_LOWRANK) &&
                qwen4_gemv(g->hc_u, m, up, g->hc_lo_act, T) &&
@@ -61317,8 +61314,8 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
         return false;
     }
     if (g->dfl_verify_ro && g->dfl_ver_raw_qkv[il]) {
-        if (!ds4_gpu_tensor_copy(g->dfl_ver_raw_qkv[il], 0, g->qkv, 0,
-                                 (uint64_t)T * conv_dim * sizeof(float))) {
+        if (!ds4_gpu_qwen4_copy_f32_tensor(g->dfl_ver_raw_qkv[il], g->qkv,
+                                           (uint64_t)T * conv_dim)) {
             return false;
         }
     }
@@ -61340,12 +61337,9 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
                                            DS4_N_LIN_HEAD_DIM);
     }
     if (ok && g->dfl_verify_ro && g->dfl_ver_qkv[il] && g->dfl_ver_ga[il] && g->dfl_ver_gb[il]) {
-        ok = ds4_gpu_tensor_copy(g->dfl_ver_qkv[il], 0, g->qkv, 0,
-                                 (uint64_t)T * conv_dim * sizeof(float)) != 0 &&
-             ds4_gpu_tensor_copy(g->dfl_ver_ga[il], 0, g->ga, 0,
-                                 (uint64_t)T * DS4_N_LIN_V_HEAD * sizeof(float)) != 0 &&
-             ds4_gpu_tensor_copy(g->dfl_ver_gb[il], 0, g->gb, 0,
-                                 (uint64_t)T * DS4_N_LIN_V_HEAD * sizeof(float)) != 0;
+        ok = ds4_gpu_qwen4_copy_f32_tensor(g->dfl_ver_qkv[il], g->qkv, (uint64_t)T * conv_dim) != 0 &&
+             ds4_gpu_qwen4_copy_f32_tensor(g->dfl_ver_ga[il], g->ga, (uint64_t)T * DS4_N_LIN_V_HEAD) != 0 &&
+             ds4_gpu_qwen4_copy_f32_tensor(g->dfl_ver_gb[il], g->gb, (uint64_t)T * DS4_N_LIN_V_HEAD) != 0;
     }
     if (ok) {
         ok = ds4_gpu_qwen4_gdn_scan_tensor(g->lin_o, g->layer_lin_state[il], g->qkv, g->ga, g->gb, T,
@@ -61627,15 +61621,10 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
         qwen4_expert_type_has_mm(l->ffn_down_exps->type) &&
         qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
         qwen4_graph_dense_ok(l->ffn_down_shexp);
-#ifdef DS4_HAS_QWEN4_METAL
     /* The shared expert uses the same matrix shape regardless of where routed weights live. */
-    const bool shared_dense = (T > 8u || (T >= 4u && l->ffn_gate_shexp->type == DS4_TENSOR_BF16 &&
-        getenv("DS4_QWEN4_DENSE_MM_LEGACY") == NULL)) &&
+    const bool shared_dense = (T > 8u || (T >= 4u && getenv("DS4_QWEN4_DENSE_MM_LEGACY") == NULL)) &&
         qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
         qwen4_graph_dense_ok(l->ffn_down_shexp);
-#else
-    const bool shared_dense = false;
-#endif
 #ifdef DS4_HAS_QWEN4_METAL
     if (g->ssd_streaming) {
         uint64_t gate_bytes = 0, down_bytes = 0;
@@ -61734,7 +61723,8 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
      * DS4_QWEN4_MOE_NO_GROUP=1 keeps the per-row kernels for A/B. */
 #ifdef DS4_HAS_QWEN4_METAL
     const bool grouped = shared_dense && l->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
-        l->ffn_up_exps->type == DS4_TENSOR_Q4_K && l->ffn_down_exps->type == DS4_TENSOR_MXFP4 &&
+        l->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
+        (l->ffn_down_exps->type == DS4_TENSOR_MXFP4 || l->ffn_down_exps->type == DS4_TENSOR_Q4_K) &&
         getenv("DS4_QWEN4_MOE_NO_GROUP") == NULL;
     if (ok && grouped) {
         ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
@@ -62064,8 +62054,8 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
                                                l->ple_norm_query->abs_offset, l->ple_norm_conv->abs_offset,
                                                T, DS4_N_EMBD, DS4_N_HC, DS4_RMS_EPS);
             if (ok && g->dfl_verify_ro && g->dfl_ver_ple_normed) {
-                ok = ds4_gpu_tensor_copy(g->dfl_ver_ple_normed, 0, g->ple_normed, 0,
-                                         (uint64_t)T * hc_dim * sizeof(float)) != 0;
+                ok = ds4_gpu_qwen4_copy_f32_tensor(g->dfl_ver_ple_normed, g->ple_normed,
+                                                   (uint64_t)T * hc_dim) != 0;
             }
             ok = ok &&
                  ds4_gpu_qwen4_ple_conv_tensor(g->R, g->ple_gated, g->ple_normed, g->ple_hist, m->map, m->size,
@@ -62076,11 +62066,11 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         QWEN4_PROF(0);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
         /* A recurrent layer reads no position argument. The PLE input has
-         * already been staged, and BF16 HC injection keeps R and inj in place. */
+         * already been staged, and non-F16 HC injection keeps R and inj in place. */
         ds4_decode_graph_key replay_key;
         int replay_state = -1;
         if (ok && capture_recurrent && ds4_qwen4_layer_is_linear(il) &&
-            l->hc_ffn_inject->type == DS4_TENSOR_BF16) {
+            l->hc_ffn_inject->type != DS4_TENSOR_F16) {
             replay_key = (ds4_decode_graph_key){ .il = il, .island = 0, .variant = DS4_VARIANT_QWEN4_35B,
                 .cur_hc = g, .after_attn_hc = g->R, .after_ffn_hc = g->inj, .attn_norm = g->layer_lin_state[il] };
             replay_state = ds4_gpu_decode_graph_begin(&replay_key);

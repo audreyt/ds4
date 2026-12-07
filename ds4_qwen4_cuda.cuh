@@ -1159,6 +1159,65 @@ __global__ void matvec_q8(float *out, const char *w, const float *x,
     }
 }
 
+__global__ void matvec_q8_pair(float *o0, float *o1, const char *w0, const char *w1,
+        const float *x, unsigned K, unsigned M0, unsigned M1, uint64_t stride) {
+    const unsigned gw = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const unsigned lane = threadIdx.x & 31u;
+    if (gw >= M0 + M1) return;
+    const bool second = gw >= M0;
+    const unsigned row = second ? (gw - M0) : gw;
+    const char *wr = (second ? w1 : w0) + (uint64_t)row * stride;
+    float *out = second ? o1 : o0;
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (unsigned i = lane * 4u; i < K; i += 128u) {
+        const char *b = wr + (i / 32u) * 34u;
+        const float scale = __half2float(*(const __half *)b);
+        const uint16_t *q = (const uint16_t *)(b + 2u + (i & 31u));
+        const unsigned q01 = q[0], q23 = q[1];
+        const float4 v = *(const float4 *)(x + i);
+        float part = (float)(int8_t)q01 * v.x;
+        part += (float)(int8_t)(q01 >> 8) * v.y;
+        part += (float)(int8_t)q23 * v.z;
+        part += (float)(int8_t)(q23 >> 8) * v.w;
+        acc += part * scale;
+    }
+    const float v = sum(acc);
+    if (!lane) out[row] = v;
+}
+
+template<unsigned ROWS>
+__global__ void matvec_q4_0(float *out, const char *w, const float *x,
+        unsigned T, unsigned K, unsigned M, uint64_t stride) {
+    const unsigned row = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const unsigned lane = threadIdx.x & 31u;
+    if (row >= M) return;
+    const char *wr = w + (uint64_t)row * stride;
+    const unsigned ix = lane >> 3, it = lane & 7u, nb = K >> 5;
+    float acc[ROWS] = {};
+    for (unsigned ib = ix; ib < nb; ib += 4u) {
+        const uint8_t *b = (const uint8_t *)wr + (uint64_t)ib * 18u;
+        const float scale = __half2float(*(const __half *)b);
+        const unsigned q01 = *(const uint16_t *)(b + 2u + it * 2u);
+        const float q0 = (float)(int)(q01 & 0xFu) - 8.0f;
+        const float q1 = (float)(int)((q01 >> 8) & 0xFu) - 8.0f;
+        const float q16 = (float)(int)((q01 >> 4) & 0xFu) - 8.0f;
+        const float q17 = (float)(int)(q01 >> 12) - 8.0f;
+        const unsigned off = (ib << 5) + (it << 1);
+        #pragma unroll
+        for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+            const float2 ya = *(const float2 *)(x + (uint64_t)t * K + off);
+            const float2 yb = *(const float2 *)(x + (uint64_t)t * K + off + 16u);
+            acc[t] += scale * ((q0 * ya.x + q1 * ya.y) + (q16 * yb.x + q17 * yb.y));
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+        const float v = sum(acc[t]);
+        if (!lane) out[(uint64_t)t * M + row] = v;
+    }
+}
+
 static int matvec_dispatch(float *out, const char *w, const float *x,
                            unsigned type, unsigned T, unsigned K, unsigned M) {
     const dim3 grid((M + 3) / 4, T);
@@ -1171,6 +1230,15 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
         else if (T <= 4) { QWEN_Q8_ROWS(4); }
         else { QWEN_Q8_ROWS(8); }
 #undef QWEN_Q8_ROWS
+        return launched();
+    }
+    if (type == 2 && T <= 8 && (K % 32u) == 0u && !((uintptr_t)x & 7u)) {
+#define QWEN_Q4_ROWS(N) matvec_q4_0<N><<<(M+3)/4,128,0,cuda_decode_stream()>>>(out,w,x,T,K,M,stride)
+        if (T == 1) { QWEN_Q4_ROWS(1); }
+        else if (T == 2) { QWEN_Q4_ROWS(2); }
+        else if (T <= 4) { QWEN_Q4_ROWS(4); }
+        else { QWEN_Q4_ROWS(8); }
+#undef QWEN_Q4_ROWS
         return launched();
     }
 #define QWEN_MV(TYPE) case TYPE: \
@@ -2170,7 +2238,20 @@ extern "C" int ds4_gpu_qwen4_multi_gemv_tensor(const ds4_gpu_tensor *x, uint32_t
 extern "C" int ds4_gpu_qwen4_q8_pair_tensor(ds4_gpu_tensor *o0, ds4_gpu_tensor *o1,
         const void *map, uint64_t size, uint64_t w0, uint64_t w1, uint64_t K,
         uint64_t M0, uint64_t M1, const ds4_gpu_tensor *x, uint64_t T) {
-    if ((M0 & 1) || (M1 & 1)) return 0;
+    using namespace qwen4_cuda;
+    if ((M0 & 1) || (M1 & 1) || !T || !K || !M0 || !M1 || K > UINT_MAX || M0 > UINT_MAX || M1 > UINT_MAX) return 0;
+    if (T == 1 && (K % 32u) == 0u && !((uintptr_t)x->ptr & 15u) &&
+        tensor(o0, M0 * sizeof(float)) && tensor(o1, M1 * sizeof(float)) && tensor(x, K * sizeof(float))) {
+        const uint64_t stride = row_bytes(8u, K);
+        const char *p0 = stride ? weight(map, size, w0, stride * M0) : NULL;
+        const char *p1 = stride ? weight(map, size, w1, stride * M1) : NULL;
+        if (!p0 || !p1) return 0;
+        const uint64_t total_m = M0 + M1;
+        matvec_q8_pair<<<(unsigned)((total_m + 3u) / 4u), 128u, 0, cuda_decode_stream()>>>(
+            (float *)o0->ptr, (float *)o1->ptr, p0, p1, (const float *)x->ptr,
+            (unsigned)K, (unsigned)M0, (unsigned)M1, stride);
+        return launched();
+    }
     return ds4_gpu_qwen4_matmul_q8_0_tensor(o0, map, size, w0, K, M0, x, T) &&
            ds4_gpu_qwen4_matmul_q8_0_tensor(o1, map, size, w1, K, M1, x, T);
 }

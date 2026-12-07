@@ -3946,6 +3946,123 @@ static inline void qwen4_moe_down_mxfp4_pass(
 #undef QWEN4_MXFP4_GROUPED_ROWS
 #undef QWEN4_MXFP4_GROUPED_TAIL
 
+template <uint NR, uint NJ>
+static inline void qwen4_moe_down_q4k_pass(
+        constant ds4_metal_args_qwen4_moe & args,
+        device const char *down_base, device const float *mid,
+        device float *part, device const int32_t *list,
+        uint64_t ebase, uint row0, uint nb, uint group, uint l, uint shift, ushort tiisg) {
+    device const float *ms[NJ];
+    uint pairs[NJ];
+#pragma unroll
+    for (uint j = 0; j < NJ; j++) {
+        pairs[j] = (uint)list[j];
+        ms[j] = mid + (uint64_t)pairs[j] * args.in_dim;
+    }
+    float sd_[NJ][NR];
+#pragma unroll
+    for (uint j = 0; j < NJ; j++) {
+#pragma unroll
+        for (uint r = 0; r < NR; r++) sd_[j][r] = 0.0f;
+    }
+    for (uint ib = 0; ib < nb; ib++) {
+        const uint mo = ib * 256u + group * 32u + l;
+        float y[NJ][8];
+#pragma unroll
+        for (uint j = 0; j < NJ; j++) {
+            const float4 ya = *(device const float4 *)(ms[j] + mo);
+            const float4 yb = *(device const float4 *)(ms[j] + mo + 4u);
+            y[j][0] = ya.x; y[j][1] = ya.y; y[j][2] = ya.z; y[j][3] = ya.w;
+            y[j][4] = yb.x; y[j][5] = yb.y; y[j][6] = yb.z; y[j][7] = yb.w;
+        }
+#pragma unroll
+        for (uint r = 0; r < NR; r++) {
+            if (row0 + r >= args.out_rows) break;
+            const uint64_t off = ebase + (uint64_t)(row0 + r) * args.row_bytes + (uint64_t)ib * 144u;
+            device const uchar *bd = (device const uchar *)(down_base + off);
+            const uint dd2 = *(device const uint *)bd;
+            const packed_uint3 scd = *(device const packed_uint3 *)(bd + 4u);
+            const uint2 qd2 = *(device const uint2 *)(bd + 16u + (group >> 1) * 32u + l);
+            const float dd = (float)as_type<half>((ushort)(dd2 & 0xFFFFu));
+            const float dmd = (float)as_type<half>((ushort)(dd2 >> 16));
+#define QWEN4_Q4K_SCB(W_, I_) ((((I_) < 4u ? (W_).x : (I_) < 8u ? (W_).y : (W_).z) >> (8u * ((I_) & 3u))) & 0xFFu)
+            uint sd, md;
+            if (group < 4u) {
+                sd = QWEN4_Q4K_SCB(scd, group) & 63u;
+                md = QWEN4_Q4K_SCB(scd, group + 4u) & 63u;
+            } else {
+                sd = (QWEN4_Q4K_SCB(scd, group + 4u) & 0xFu) | ((QWEN4_Q4K_SCB(scd, group - 4u) & 0xC0u) >> 2);
+                md = (QWEN4_Q4K_SCB(scd, group + 4u) >> 4) | ((QWEN4_Q4K_SCB(scd, group) & 0xC0u) >> 2);
+            }
+#undef QWEN4_Q4K_SCB
+            const float dsd = dd * (float)sd, dmin_d = dmd * (float)md;
+#pragma unroll
+            for (uint i = 0; i < 8u; i++) {
+                const uint qdi = ((i < 4u ? qd2.x : qd2.y) >> (8u * (i & 3u))) & 0xFFu;
+                const float wd = dsd * (float)((qdi >> shift) & 0xFu) - dmin_d;
+#pragma unroll
+                for (uint j = 0; j < NJ; j++) sd_[j][r] += wd * y[j][i];
+            }
+        }
+    }
+#pragma unroll
+    for (uint r = 0; r < NR; r++) {
+        if (row0 + r >= args.out_rows) break;
+#pragma unroll
+        for (uint j = 0; j < NJ; j++) {
+            const float d = simd_sum(sd_[j][r]);
+            if (tiisg == 0) part[(uint64_t)pairs[j] * args.out_rows + row0 + r] = d;
+        }
+    }
+}
+
+template <uint NR>
+kernel void kernel_qwen4_moe_down_q4k_grouped(
+        constant ds4_metal_args_qwen4_moe & args,
+        device const char    *down_base,
+        device const int32_t *selected,
+        device const float   *mid,
+        device float         *part,
+        device const int32_t *lists,
+        device const int32_t *counts,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint slot = tgpig.y, tok = tgpig.z;
+    const uint row0 = (tgpig.x * (ntg.x / 32u) + (uint)sgitg) * NR;
+    if (row0 >= args.out_rows || slot >= args.n_slots || tok >= args.n_tokens) return;
+    const uint pair = tok * args.n_slots + slot;
+    const int32_t expert = selected[pair];
+    if (expert < 0 || (uint)expert >= args.n_total_expert) {
+        if (tiisg == 0) {
+            for (uint r = row0; r < row0 + NR && r < args.out_rows; r++) part[(uint64_t)pair * args.out_rows + r] = 0.0f;
+        }
+        return;
+    }
+    device const int32_t *list = lists + (uint64_t)(uint)expert * args.list_cap;
+    const uint count = min((uint)counts[expert], args.list_cap);
+    if (count == 0 || (uint)list[0] != pair) return;
+    const uint64_t ebase = (uint64_t)(uint)expert * args.expert_bytes;
+    const uint nb = args.in_dim / 256u;
+    const uint group = tiisg / 4u, l = (tiisg % 4u) * 8u;
+    const uint shift = (group & 1u) * 4u;
+    for (uint j0 = 0; j0 < count; j0 += 4u) {
+        const uint nj = min(4u, count - j0);
+        switch (nj) {
+        case 1u: qwen4_moe_down_q4k_pass<NR, 1>(args, down_base, mid, part, list + j0, ebase, row0, nb, group, l, shift, tiisg); break;
+        case 2u: qwen4_moe_down_q4k_pass<NR, 2>(args, down_base, mid, part, list + j0, ebase, row0, nb, group, l, shift, tiisg); break;
+        case 3u: qwen4_moe_down_q4k_pass<NR, 3>(args, down_base, mid, part, list + j0, ebase, row0, nb, group, l, shift, tiisg); break;
+        default: qwen4_moe_down_q4k_pass<NR, 4>(args, down_base, mid, part, list + j0, ebase, row0, nb, group, l, shift, tiisg); break;
+        }
+    }
+}
+
+template [[host_name("kernel_qwen4_moe_down_q4k_grouped")]]
+kernel void kernel_qwen4_moe_down_q4k_grouped<2>(constant ds4_metal_args_qwen4_moe &,
+        device const char *, device const int32_t *, device const float *,
+        device float *, device const int32_t *, device const int32_t *, uint3, ushort, ushort, ushort3);
+
 /* kernel_qwen4_moe_down_mxfp4_pf over the batch's distinct experts, on the
  * same list ownership as kernel_qwen4_moe_mid_q4k_grouped: the owning
  * threadgroup walks each of its rows once per four pairs of the list, every
@@ -5297,10 +5414,10 @@ kernel void kernel_qwen4_dense_mm_reduce(
  * on each other.  Grid (rows/128, 1, n_split): a k-split writes its plane of
  * partials for kernel_qwen4_dense_mm_reduce.  The sums are fp32 in another
  * order than the matvec's. */
-template <uint NTT>   /* token tiles of 8: 1 or 2 */
-kernel void kernel_qwen4_batch_mm_q8(
+template <uint WTYPE, uint NTT>   /* WTYPE: 8 q8_0, 30 bf16, 2 q4_0; NTT token tiles of 8: 1 or 2 */
+kernel void kernel_qwen4_batch_mm_impl(
         constant ds4_metal_args_qwen4_dense_mm & args,
-        device const char  *w,          /* [out_rows] q8_0 rows */
+        device const char  *w,          /* [out_rows] quantized/bf16 rows */
         device const float *x,          /* [T][in_dim] */
         device float       *out,        /* [n_split][T][out_rows] */
         uint3 tgpig [[threadgroup_position_in_grid]],
@@ -5324,11 +5441,29 @@ kernel void kernel_qwen4_batch_mm_q8(
     const uint kb_lo = (uint)(((uint64_t)tgpig.z * nk) / nsplit);
     const uint kb_hi = (uint)(((uint64_t)(tgpig.z + 1u) * nk) / nsplit);
     for (uint kb = kb_lo; kb < kb_hi; kb++) {
-        {
+        threadgroup float *dst = A + tiisg * QWEN4_BMM_K;
+        if constexpr (WTYPE == 30u) {
+            device const packed_ushort4 *v = (device const packed_ushort4 *)(row + (uint64_t)kb * 64u);
+            threadgroup float4 *dst4 = (threadgroup float4 *)dst;
+#pragma unroll
+            for (uint i = 0; i < 8; i++) dst4[i] = as_type<float4>(uint4(v[i]) << 16);
+        } else if constexpr (WTYPE == 2u) {
+            device const char *blk = row + (uint64_t)kb * 18u;
+            const float d = (float)(*(device const half *)blk);
+            device const ushort *qs16 = (device const ushort *)(blk + 2);
+#pragma unroll
+            for (uint i = 0; i < 8; i++) {
+                const ushort u = qs16[i];
+                const uint u0 = u & 0xFFu, u1 = u >> 8;
+                dst[2 * i + 0]  = ((float)(u0 & 0xFu) - 8.0f) * d;
+                dst[2 * i + 1]  = ((float)(u1 & 0xFu) - 8.0f) * d;
+                dst[2 * i + 16] = ((float)(u0 >> 4)   - 8.0f) * d;
+                dst[2 * i + 17] = ((float)(u1 >> 4)   - 8.0f) * d;
+            }
+        } else {
             device const char *blk = row + (uint64_t)kb * 34u;
             const float d = (float)(*(device const half *)blk);
             device const ushort *qs16 = (device const ushort *)(blk + 2);
-            threadgroup float *dst = A + tiisg * QWEN4_BMM_K;
 #pragma unroll
             for (uint i = 0; i < 16; i++) {
                 const ushort u = qs16[i];
@@ -5364,12 +5499,17 @@ kernel void kernel_qwen4_batch_mm_q8(
     }
 }
 
-#define QWEN4_BATCH_MM_INSTANCE(NTT_) \
-template [[host_name("kernel_qwen4_batch_mm_q8_t" #NTT_)]] \
-kernel void kernel_qwen4_batch_mm_q8<NTT_>(constant ds4_metal_args_qwen4_dense_mm &, device const char *, \
+#define QWEN4_BATCH_MM_INSTANCE(PREFIX_, WTYPE_, NTT_) \
+template [[host_name("kernel_qwen4_batch_mm_" PREFIX_ "_t" #NTT_)]] \
+kernel void kernel_qwen4_batch_mm_impl<WTYPE_, NTT_>(constant ds4_metal_args_qwen4_dense_mm &, device const char *, \
         device const float *, device float *, uint3, ushort, ushort);
-QWEN4_BATCH_MM_INSTANCE(1)
-QWEN4_BATCH_MM_INSTANCE(2)
+QWEN4_BATCH_MM_INSTANCE("q8", 8u, 1)
+QWEN4_BATCH_MM_INSTANCE("q8", 8u, 2)
+QWEN4_BATCH_MM_INSTANCE("bf16", 30u, 1)
+QWEN4_BATCH_MM_INSTANCE("bf16", 30u, 2)
+QWEN4_BATCH_MM_INSTANCE("q4_0", 2u, 1)
+QWEN4_BATCH_MM_INSTANCE("q4_0", 2u, 2)
+#undef QWEN4_BATCH_MM_INSTANCE
 
 struct ds4_metal_args_qwen4_hc_mix_rows {
     uint32_t n_tokens;
@@ -5968,6 +6108,25 @@ kernel void kernel_qwen4_hist_advance(
     for (uint t = 0u; t < H; t++) hist[(uint64_t)t * C + c] = out_v[t];
 }
 
+struct ds4_metal_args_qwen4_copy_f32 {
+    uint64_t n_floats;
+    uint64_t pad0;
+};
+
+kernel void kernel_qwen4_copy_f32(
+        constant ds4_metal_args_qwen4_copy_f32 & args,
+        device float       *dst,
+        device const float *src,
+        uint gid [[thread_position_in_grid]]) {
+    const uint64_t n4 = args.n_floats >> 2u;
+    if ((uint64_t)gid < n4) {
+        ((device packed_float4 *)dst)[gid] = ((device const packed_float4 *)src)[gid];
+        return;
+    }
+    const uint64_t tail = (n4 << 2u) + ((uint64_t)gid - n4);
+    if (tail < args.n_floats) dst[tail] = src[tail];
+}
+
 struct ds4_metal_args_dfl_capture {
     uint32_t slot;
     uint32_t src_row_off;
@@ -6132,6 +6291,78 @@ kernel void kernel_qwen4_dfl_gate_up_bf16(
         const float gs = simd_sum(ag[m]);
         const float us = simd_sum(au[m]);
         if (tiisg == 0u) act_f32[(uint64_t)m * I + row] = qwen4_silu(gs) * us;
+    }
+}
+
+/* M = 4..8, K % 32 == 0, x_f32 padded to >= 8 rows: 16 rows/simdgroup,
+ * 64 rows/TG, reads x_f32 once per 16 rows for both gate and up via
+ * simdgroup_float8x8 and writes silu(g)*u directly to act_f32[0..M-1]. */
+kernel void kernel_qwen4_dfl_gate_up_bf16_m8(
+        constant ds4_metal_args_dfl_linear & args,
+        device float        *act_f32,
+        device const ushort *w_gate_bf16,
+        device const ushort *w_up_bf16,
+        device const float  *x_f32,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint M = args.M, I = args.N, K = args.K;
+    const uint row0 = (tgpig.x * 4u + sgitg) * 16u;
+    if (row0 >= I || M == 0u || M > 8u || (K & 31u) != 0u) return;
+    threadgroup float Ag[4][16 * 32];
+    threadgroup float Au[4][16 * 32];
+    simdgroup_float8x8 Cg[2], Cu[2];
+    for (uint i = 0; i < 2; i++) {
+        Cg[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        Cu[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    const bool is_up = tiisg >= 16u;
+    const uint local_r = tiisg & 15u;
+    const uint w_row = row0 + local_r;
+    device const packed_ushort4 *w4 = w_row < I ?
+        (device const packed_ushort4 *)((is_up ? w_up_bf16 : w_gate_bf16) + (uint64_t)w_row * K) : nullptr;
+    threadgroup float4 *A_dst4 = (threadgroup float4 *)((is_up ? Au[sgitg] : Ag[sgitg]) + local_r * 32u);
+    const uint nk = K / 32u;
+    for (uint kb = 0; kb < nk; kb++) {
+        if (w4) {
+            device const packed_ushort4 *wk = w4 + kb * 8u;
+#pragma unroll
+            for (uint i = 0; i < 8; i++) A_dst4[i] = as_type<float4>(uint4(wk[i]) << 16);
+        } else {
+#pragma unroll
+            for (uint i = 0; i < 8; i++) A_dst4[i] = float4(0.0f);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (uint ks = 0; ks < 4; ks++) {
+            simdgroup_float8x8 b;
+            simdgroup_load(b, x_f32 + kb * 32u + ks * 8u, K, 0, true);
+#pragma unroll
+            for (uint i = 0; i < 2; i++) {
+                simdgroup_float8x8 ag, au;
+                simdgroup_load(ag, Ag[sgitg] + (i * 8u) * 32u + ks * 8u, 32u, 0, false);
+                simdgroup_load(au, Au[sgitg] + (i * 8u) * 32u + ks * 8u, 32u, 0, false);
+                simdgroup_multiply_accumulate(Cg[i], ag, b, Cg[i]);
+                simdgroup_multiply_accumulate(Cu[i], au, b, Cu[i]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float *cg_s = Ag[sgitg];
+    threadgroup float *cu_s = Au[sgitg];
+    for (uint i = 0; i < 2; i++) {
+        if (row0 + i * 8u >= I) break;
+        simdgroup_store(Cg[i], cg_s, 8, 0, true);
+        simdgroup_store(Cu[i], cu_s, 8, 0, true);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tiisg; idx < 64u; idx += 32u) {
+            const uint t = idx >> 3u, r = idx & 7u;
+            const uint row = row0 + i * 8u + r;
+            if (t < M && row < I) {
+                act_f32[(uint64_t)t * I + row] = qwen4_silu(cg_s[idx]) * cu_s[idx];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

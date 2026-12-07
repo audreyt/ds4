@@ -69,15 +69,18 @@ __global__ void k_dfl_capture_tap4(
     tap_bf16[((uint64_t)(dst_row_off + r) * 5u + slot) * hidden + c] = dfl_f32_to_bf16(mean);
 }
 
-__global__ void k_dfl_linear_bf16(
+template <uint32_t ROWS>
+__global__ void k_dfl_linear_bf16_rows(
         float *y_f32, const uint16_t *w_bf16, const char *x_raw,
         uint32_t M, uint32_t N, uint32_t K, uint32_t x_is_bf16) {
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * 4u + warp;
-    if (row >= N || M == 0u || M > 8u) return;
+    if (row >= N || M == 0u || M > ROWS) return;
     const uint16_t *wr = w_bf16 + (uint64_t)row * K;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[ROWS];
+    #pragma unroll
+    for (uint32_t m = 0u; m < ROWS; m++) acc[m] = 0.0f;
     if (x_is_bf16) {
         const uint16_t *xb = (const uint16_t *)x_raw;
         if ((K & 3u) == 0u) {
@@ -86,7 +89,8 @@ __global__ void k_dfl_linear_bf16(
                 const float w1 = dfl_bf16_to_f32(wr[k + 1u]);
                 const float w2 = dfl_bf16_to_f32(wr[k + 2u]);
                 const float w3 = dfl_bf16_to_f32(wr[k + 3u]);
-                for (uint32_t m = 0u; m < M; m++) {
+                #pragma unroll
+                for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
                     const uint16_t *xr = xb + (uint64_t)m * K + k;
                     acc[m] = __fmaf_rn(w0, dfl_bf16_to_f32(xr[0]), acc[m]);
                     acc[m] = __fmaf_rn(w1, dfl_bf16_to_f32(xr[1]), acc[m]);
@@ -97,20 +101,39 @@ __global__ void k_dfl_linear_bf16(
         } else {
             for (uint32_t k = lane; k < K; k += 32u) {
                 const float wv = dfl_bf16_to_f32(wr[k]);
-                for (uint32_t m = 0u; m < M; m++) {
+                #pragma unroll
+                for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
                     acc[m] = __fmaf_rn(wv, dfl_bf16_to_f32(xb[(uint64_t)m * K + k]), acc[m]);
                 }
             }
         }
     } else {
         const float *xf = (const float *)x_raw;
-        if ((K & 3u) == 0u) {
+        const bool vec4 = (K & 3u) == 0u && !((uintptr_t)wr & 7u) && !((uintptr_t)xf & 15u);
+        if (vec4) {
+            for (uint32_t k = lane * 4u; k < K; k += 128u) {
+                const uint2 bits = *(const uint2 *)(wr + k);
+                const float w0 = __uint_as_float(bits.x << 16);
+                const float w1 = __uint_as_float(bits.x & 0xffff0000u);
+                const float w2 = __uint_as_float(bits.y << 16);
+                const float w3 = __uint_as_float(bits.y & 0xffff0000u);
+                #pragma unroll
+                for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
+                    const float4 xv = *(const float4 *)(xf + (uint64_t)m * K + k);
+                    acc[m] = __fmaf_rn(w0, xv.x, acc[m]);
+                    acc[m] = __fmaf_rn(w1, xv.y, acc[m]);
+                    acc[m] = __fmaf_rn(w2, xv.z, acc[m]);
+                    acc[m] = __fmaf_rn(w3, xv.w, acc[m]);
+                }
+            }
+        } else if ((K & 3u) == 0u) {
             for (uint32_t k = lane * 4u; k < K; k += 128u) {
                 const float w0 = dfl_bf16_to_f32(wr[k + 0u]);
                 const float w1 = dfl_bf16_to_f32(wr[k + 1u]);
                 const float w2 = dfl_bf16_to_f32(wr[k + 2u]);
                 const float w3 = dfl_bf16_to_f32(wr[k + 3u]);
-                for (uint32_t m = 0u; m < M; m++) {
+                #pragma unroll
+                for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
                     const float *xr = xf + (uint64_t)m * K + k;
                     acc[m] = __fmaf_rn(w0, xr[0], acc[m]);
                     acc[m] = __fmaf_rn(w1, xr[1], acc[m]);
@@ -121,36 +144,58 @@ __global__ void k_dfl_linear_bf16(
         } else {
             for (uint32_t k = lane; k < K; k += 32u) {
                 const float wv = dfl_bf16_to_f32(wr[k]);
-                for (uint32_t m = 0u; m < M; m++) {
+                #pragma unroll
+                for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
                     acc[m] = __fmaf_rn(wv, xf[(uint64_t)m * K + k], acc[m]);
                 }
             }
         }
     }
-    for (uint32_t m = 0u; m < M; m++) {
+    #pragma unroll
+    for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
         const float s = dfl_warp_sum(acc[m]);
         if (lane == 0u) y_f32[(uint64_t)m * N + row] = s;
     }
 }
 
-__global__ void k_dfl_gate_up_swiglu_bf16(
+template <uint32_t ROWS>
+__global__ void k_dfl_gate_up_swiglu_bf16_rows(
         float *act_f32, const uint16_t *w_gate_bf16, const uint16_t *w_up_bf16,
         const float *x_f32, uint32_t M, uint32_t I, uint32_t K) {
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * 4u + warp;
-    if (row >= I || M == 0u || M > 8u) return;
+    if (row >= I || M == 0u || M > ROWS) return;
     const uint16_t *wg = w_gate_bf16 + (uint64_t)row * K;
     const uint16_t *wu = w_up_bf16 + (uint64_t)row * K;
-    float ag[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float au[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if ((K & 3u) == 0u) {
+    float ag[ROWS], au[ROWS];
+    #pragma unroll
+    for (uint32_t m = 0u; m < ROWS; m++) { ag[m] = 0.0f; au[m] = 0.0f; }
+    const bool vec4 = (K & 3u) == 0u && !((uintptr_t)wg & 7u) && !((uintptr_t)wu & 7u) && !((uintptr_t)x_f32 & 15u);
+    if (vec4) {
+        for (uint32_t k = lane * 4u; k < K; k += 128u) {
+            const uint2 bg = *(const uint2 *)(wg + k), bu = *(const uint2 *)(wu + k);
+            const float g0 = __uint_as_float(bg.x << 16), g1 = __uint_as_float(bg.x & 0xffff0000u);
+            const float g2 = __uint_as_float(bg.y << 16), g3 = __uint_as_float(bg.y & 0xffff0000u);
+            const float u0 = __uint_as_float(bu.x << 16), u1 = __uint_as_float(bu.x & 0xffff0000u);
+            const float u2 = __uint_as_float(bu.y << 16), u3 = __uint_as_float(bu.y & 0xffff0000u);
+            #pragma unroll
+            for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
+                const float4 xv = *(const float4 *)(x_f32 + (uint64_t)m * K + k);
+                ag[m] = __fmaf_rn(g0, xv.x, ag[m]); ag[m] = __fmaf_rn(g1, xv.y, ag[m]);
+                ag[m] = __fmaf_rn(g2, xv.z, ag[m]); ag[m] = __fmaf_rn(g3, xv.w, ag[m]);
+                au[m] = __fmaf_rn(u0, xv.x, au[m]); au[m] = __fmaf_rn(u1, xv.y, au[m]);
+                au[m] = __fmaf_rn(u2, xv.z, au[m]); au[m] = __fmaf_rn(u3, xv.w, au[m]);
+            }
+        }
+    } else if ((K & 3u) == 0u) {
         for (uint32_t k = lane * 4u; k < K; k += 128u) {
             const float g0 = dfl_bf16_to_f32(wg[k + 0u]), g1 = dfl_bf16_to_f32(wg[k + 1u]);
             const float g2 = dfl_bf16_to_f32(wg[k + 2u]), g3 = dfl_bf16_to_f32(wg[k + 3u]);
             const float u0 = dfl_bf16_to_f32(wu[k + 0u]), u1 = dfl_bf16_to_f32(wu[k + 1u]);
             const float u2 = dfl_bf16_to_f32(wu[k + 2u]), u3 = dfl_bf16_to_f32(wu[k + 3u]);
-            for (uint32_t m = 0u; m < M; m++) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
                 const float *xr = x_f32 + (uint64_t)m * K + k;
                 const float xv0 = xr[0], xv1 = xr[1], xv2 = xr[2], xv3 = xr[3];
                 ag[m] = __fmaf_rn(g0, xv0, ag[m]); ag[m] = __fmaf_rn(g1, xv1, ag[m]);
@@ -162,14 +207,16 @@ __global__ void k_dfl_gate_up_swiglu_bf16(
     } else {
         for (uint32_t k = lane; k < K; k += 32u) {
             const float gv = dfl_bf16_to_f32(wg[k]), uv = dfl_bf16_to_f32(wu[k]);
-            for (uint32_t m = 0u; m < M; m++) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
                 const float xv = x_f32[(uint64_t)m * K + k];
                 ag[m] = __fmaf_rn(gv, xv, ag[m]);
                 au[m] = __fmaf_rn(uv, xv, au[m]);
             }
         }
     }
-    for (uint32_t m = 0u; m < M; m++) {
+    #pragma unroll
+    for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
         const float gs = dfl_warp_sum(ag[m]);
         const float us = dfl_warp_sum(au[m]);
         if (lane == 0u) act_f32[(uint64_t)m * I + row] = dfl_silu(gs) * us;
@@ -721,6 +768,18 @@ __global__ void k_dfl_sel_walk(
 
 } // namespace qwen4_cuda
 
+extern "C" int ds4_gpu_qwen4_copy_f32_tensor(
+        ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint64_t n_floats) {
+    using namespace qwen4_cuda;
+    if (n_floats == 0u) return 1;
+    if (!dst || !src) return 0;
+    const uint64_t bytes = n_floats * sizeof(float);
+    if (!tensor(dst, bytes) || !tensor(src, bytes)) return 0;
+    return cuda_ok(cudaMemcpyAsync(dst->ptr, src->ptr, (size_t)bytes,
+                                   cudaMemcpyDeviceToDevice, cuda_decode_stream()),
+                   "qwen4 copy_f32 async");
+}
+
 extern "C" int ds4_gpu_qwen4_hist_advance_tensor(
         ds4_gpu_tensor *hist, const ds4_gpu_tensor *rows, uint32_t n_commit, uint32_t C, uint32_t H) {
     using namespace qwen4_cuda;
@@ -779,8 +838,13 @@ extern "C" int ds4_gpu_dflash2_linear_bf16_tensor(
     }
     const uint16_t *wp = (const uint16_t *)((const uint8_t *)w_bf16->ptr + w_byte_off);
     const char *xp = (const char *)((const uint8_t *)x->ptr + x_byte_off);
-    k_dfl_linear_bf16<<<(N + 3u) / 4u, 128u, 0, cuda_decode_stream()>>>(
-        (float *)y_f32->ptr, wp, xp, M, N, K, x_is_bf16 ? 1u : 0u);
+#define DFL_LIN_ROWS(R_) k_dfl_linear_bf16_rows<R_><<<(N + 3u) / 4u, 128u, 0, cuda_decode_stream()>>>( \
+        (float *)y_f32->ptr, wp, xp, M, N, K, x_is_bf16 ? 1u : 0u)
+    if (M == 1u) { DFL_LIN_ROWS(1u); }
+    else if (M == 2u) { DFL_LIN_ROWS(2u); }
+    else if (M <= 4u) { DFL_LIN_ROWS(4u); }
+    else { DFL_LIN_ROWS(8u); }
+#undef DFL_LIN_ROWS
     return launched();
 }
 
@@ -796,9 +860,14 @@ extern "C" int ds4_gpu_dflash2_gate_up_swiglu_bf16_tensor(
         !tensor(x_f32, (uint64_t)M * K * sizeof(float))) {
         return 0;
     }
-    k_dfl_gate_up_swiglu_bf16<<<(I + 3u) / 4u, 128u, 0, cuda_decode_stream()>>>(
-        (float *)act_f32->ptr, (const uint16_t *)w_gate_bf16->ptr, (const uint16_t *)w_up_bf16->ptr,
-        (const float *)x_f32->ptr, M, I, K);
+#define DFL_GU_ROWS(R_) k_dfl_gate_up_swiglu_bf16_rows<R_><<<(I + 3u) / 4u, 128u, 0, cuda_decode_stream()>>>( \
+        (float *)act_f32->ptr, (const uint16_t *)w_gate_bf16->ptr, (const uint16_t *)w_up_bf16->ptr, \
+        (const float *)x_f32->ptr, M, I, K)
+    if (M == 1u) { DFL_GU_ROWS(1u); }
+    else if (M == 2u) { DFL_GU_ROWS(2u); }
+    else if (M <= 4u) { DFL_GU_ROWS(4u); }
+    else { DFL_GU_ROWS(8u); }
+#undef DFL_GU_ROWS
     return launched();
 }
 
