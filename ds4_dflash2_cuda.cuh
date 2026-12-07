@@ -1084,12 +1084,13 @@ extern "C" int ds4_gpu_dflash2_attn_tensor(
 extern "C" int ds4_gpu_dflash2_logits_top16_tensor(
         ds4_gpu_tensor *top_vals_f32, ds4_gpu_tensor *top_ids_i32, ds4_gpu_tensor *part_vals_f32,
         ds4_gpu_tensor *part_ids_i32, const ds4_gpu_tensor *logits_f32, const ds4_gpu_tensor *suppress_bits_u32,
-        uint32_t suppress_words, uint32_t n_draft, uint32_t V, float output_multiplier) {
+        uint32_t suppress_words, uint32_t n_draft, uint32_t V, float output_multiplier, uint32_t top_k) {
     using namespace qwen4_cuda;
-    if (n_draft == 0u || V == 0u || !top_vals_f32 || !top_ids_i32 || !part_vals_f32 || !part_ids_i32 || !logits_f32) {
+    if (n_draft == 0u || V == 0u || top_k == 0u || top_k > 32u ||
+        !top_vals_f32 || !top_ids_i32 || !part_vals_f32 || !part_ids_i32 || !logits_f32) {
         return 0;
     }
-    const uint32_t tk = 16u;
+    const uint32_t tk = top_k;
     uint32_t n_groups = (V + 255u) / 256u;
     if (n_groups == 0u) n_groups = 1u;
     if (n_groups > 1020u) n_groups = 1020u;

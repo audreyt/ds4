@@ -286,6 +286,43 @@ ds4_gpu_ctx g_gpu[DS4_MAX_GPUS];
 int         g_n_gpus = 0;
 int         g_gpu_peer_ok[DS4_MAX_GPUS][DS4_MAX_GPUS];
 static bool g_device_is_spark = false;
+typedef struct {
+    cudaEvent_t ev[4];
+    void       *stage[4];
+    int         device_id;
+    uint32_t    cur;
+    uint8_t     armed[4];
+    uint8_t     inited;
+} cuda_write_stage_pool;
+static cuda_write_stage_pool g_write_stage[DS4_MAX_GPUS];
+
+static void cuda_write_stage_release_one(int logical_idx) {
+    if (logical_idx < 0 || logical_idx >= DS4_MAX_GPUS) return;
+    cuda_write_stage_pool *pool = &g_write_stage[logical_idx];
+    if (!pool->inited) return;
+    int prev = -1;
+    cudaError_t derr = cudaGetDevice(&prev);
+    (void)cudaSetDevice(pool->device_id);
+    for (int s = 0; s < 4; s++) {
+        if (pool->ev[s]) {
+            if (pool->armed[s]) {
+                (void)cudaEventSynchronize(pool->ev[s]);
+            }
+            (void)cudaEventDestroy(pool->ev[s]);
+            pool->ev[s] = NULL;
+        }
+        if (pool->stage[s]) {
+            (void)cudaFreeHost(pool->stage[s]);
+            pool->stage[s] = NULL;
+        }
+        pool->armed[s] = 0u;
+    }
+    pool->cur = 0u;
+    pool->inited = 0u;
+    pool->device_id = -1;
+    if (derr == cudaSuccess && prev >= 0) (void)cudaSetDevice(prev);
+}
+
 static struct {
     cudaMemPool_t pool;
     uint64_t previous;
@@ -3007,6 +3044,9 @@ extern "C" void ds4_gpu_cleanup(void) {
     }
     cuda_stream_selected_cache_release();
     cuda_stream_selected_stage_release();
+    for (int i = 0; i < DS4_MAX_GPUS; i++) {
+        cuda_write_stage_release_one(i);
+    }
     g_n_gpus = 0;
     g_device_is_spark = false;
     g_cublas_ready = 0;
@@ -3313,43 +3353,58 @@ extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, con
     int d = ds4_tensor_device_idx(tensor);
     int ok = 0;
     WITH_DEVICE(g_gpu[d].device_id) {
-        static void *pinned_stage[DS4_MAX_GPUS][4] = {{0}};
-        static cudaEvent_t pinned_ev[DS4_MAX_GPUS][4] = {{0}};
-        static uint8_t pinned_armed[DS4_MAX_GPUS][4] = {{0}};
-        static uint32_t pinned_cur[DS4_MAX_GPUS] = {0};
         static const uint64_t STAGE_LIMIT = 1048576ull;
         bool used_pinned = false;
         if (!g_decode_graph_capturing && bytes <= STAGE_LIMIT && d >= 0 && d < DS4_MAX_GPUS) {
-            const uint32_t slot = pinned_cur[d] & 3u;
-            if (!pinned_stage[d][slot]) {
-                if (cudaMallocHost(&pinned_stage[d][slot], STAGE_LIMIT) != cudaSuccess ||
-                    cudaEventCreateWithFlags(&pinned_ev[d][slot], cudaEventDisableTiming) != cudaSuccess) {
+            cuda_write_stage_pool *pool = &g_write_stage[d];
+            if (pool->inited && pool->device_id != g_gpu[d].device_id) {
+                cuda_write_stage_release_one(d);
+            }
+            const uint32_t slot = pool->cur & 3u;
+            if (!pool->stage[slot]) {
+                if (cudaMallocHost(&pool->stage[slot], STAGE_LIMIT) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&pool->ev[slot], cudaEventDisableTiming) != cudaSuccess) {
                     (void)cudaGetLastError();
-                    if (pinned_stage[d][slot]) {
-                        (void)cudaFreeHost(pinned_stage[d][slot]);
-                        pinned_stage[d][slot] = NULL;
+                    if (pool->stage[slot]) {
+                        (void)cudaFreeHost(pool->stage[slot]);
+                        pool->stage[slot] = NULL;
                     }
-                    if (pinned_ev[d][slot]) {
-                        (void)cudaEventDestroy(pinned_ev[d][slot]);
-                        pinned_ev[d][slot] = NULL;
+                    if (pool->ev[slot]) {
+                        (void)cudaEventDestroy(pool->ev[slot]);
+                        pool->ev[slot] = NULL;
                     }
-                    pinned_armed[d][slot] = 0u;
+                    pool->armed[slot] = 0u;
+                } else {
+                    pool->device_id = g_gpu[d].device_id;
+                    pool->inited = 1u;
                 }
             }
-            if (pinned_stage[d][slot] && pinned_ev[d][slot]) {
-                if (pinned_armed[d][slot]) {
-                    (void)cudaEventSynchronize(pinned_ev[d][slot]);
-                    pinned_armed[d][slot] = 0u;
+            if (pool->stage[slot] && pool->ev[slot]) {
+                bool slot_ready = true;
+                if (pool->armed[slot]) {
+                    slot_ready = cuda_ok(cudaEventSynchronize(pool->ev[slot]),
+                                         "tensor write stage sync") != 0;
+                    pool->armed[slot] = 0u;
                 }
-                memcpy(pinned_stage[d][slot], data, (size_t)bytes);
-                cudaStream_t stream = cuda_decode_stream();
-                ok = cuda_ok(cudaMemcpyAsync((char *)tensor->ptr + offset, pinned_stage[d][slot],
-                                             (size_t)bytes, cudaMemcpyHostToDevice, stream),
-                             "tensor write async");
-                if (ok && cudaEventRecord(pinned_ev[d][slot], stream) == cudaSuccess) {
-                    pinned_armed[d][slot] = 1u;
+                if (slot_ready) {
+                    memcpy(pool->stage[slot], data, (size_t)bytes);
+                    cudaStream_t stream = cuda_decode_stream();
+                    ok = cuda_ok(cudaMemcpyAsync((char *)tensor->ptr + offset, pool->stage[slot],
+                                                 (size_t)bytes, cudaMemcpyHostToDevice, stream),
+                                 "tensor write async");
+                    if (ok) {
+                        ok = cuda_ok(cudaEventRecord(pool->ev[slot], stream),
+                                     "tensor write stage event");
+                        if (ok) {
+                            pool->armed[slot] = 1u;
+                        } else {
+                            (void)cudaStreamSynchronize(stream);
+                        }
+                    }
+                } else {
+                    ok = 0;
                 }
-                pinned_cur[d] = (slot + 1u) & 3u;
+                pool->cur = (slot + 1u) & 3u;
                 used_pinned = true;
             }
         }

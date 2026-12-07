@@ -60444,8 +60444,12 @@ static ds4_dflash2_gpu_state *ds4_dflash2_gpu_state_alloc(const ds4_dflash2_mode
     const uint64_t QKVdim = Qdim + 2u * KVdim;
     const uint64_t DYN = m->cfg.conv_dyn;
     const uint64_t RK = m->cfg.selector_rank;
-    const uint64_t TK = 16u;
+    const uint64_t TK = m->cfg.selector_top_k;
     const uint64_t ng = 1020u;
+    if (TK == 0u || TK > DS4_DFLASH2_MAX_TOPK) {
+        free(st);
+        return NULL;
+    }
 
     st->tap_buf = ds4_gpu_tensor_alloc((uint64_t)DS4_DFLASH2_WIN * 5u * H * 2u);
     bool ok = st->tap_buf != NULL;
@@ -63106,7 +63110,7 @@ static bool qwen4_dflash2_draft_block(
     if (ok) {
         ok = ds4_gpu_dflash2_logits_top16_tensor(dst->top_vals, dst->top_ids, dst->part_vals, dst->part_ids,
                                                  g->logits, e->dfl_gpu.suppress_bits, e->dfl_gpu.suppress_words,
-                                                 ND, DS4_N_VOCAB, dm->cfg.output_multiplier) &&
+                                                 ND, DS4_N_VOCAB, dm->cfg.output_multiplier, TK) &&
              ds4_gpu_dflash2_linear_bf16_tensor(dst->hp, e->dfl_gpu.sel_hp, dst->hf, 0u, ND, RK, H, 0u, 0u) &&
              ds4_gpu_dflash2_sel_walk_tensor(dst->out_toks, dst->hp, dst->top_vals, dst->top_ids,
                                              e->dfl_gpu.sel_pred, e->dfl_gpu.sel_succ,

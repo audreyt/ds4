@@ -5348,37 +5348,44 @@ static void test_dfl_model_parity(const ds4_dflash2_model *m, const char *label)
 
     ds4_gpu_tensor *g_logits = upload(logits, (uint64_t)ND * V);
     ds4_gpu_tensor *g_sup = dfl_upload_bytes(sup_bits, (uint64_t)sup_words * sizeof(uint32_t));
-    ds4_gpu_tensor *g_pv = upload(NULL, ND * 1020ull * TK);
-    ds4_gpu_tensor *g_pi = dfl_upload_bytes(NULL, ND * 1020ull * TK * sizeof(int32_t));
-    ds4_gpu_tensor *g_tv = upload(NULL, (uint64_t)ND * TK);
-    ds4_gpu_tensor *g_ti = dfl_upload_bytes(NULL, (uint64_t)ND * TK * sizeof(int32_t));
     ds4_gpu_tensor *g_hp = upload(NULL, (uint64_t)ND * RK);
     ds4_gpu_tensor *g_out_toks = dfl_upload_bytes(NULL, (uint64_t)ND * sizeof(int32_t));
 
     int32_t cpu_toks[DS4_DFLASH2_NUM_DRAFT], gpu_toks[DS4_DFLASH2_NUM_DRAFT];
-    for (int use_sup = 0; use_sup < 2; use_sup++) {
-        ds4_dflash2_cpu_select(m, hf_cpu, logits, use_sup ? sup_bits : NULL, use_sup ? sup_words : 0u,
-                               V, 11, cpu_toks);
-        require_ok(ds4_gpu_dflash2_logits_top16_tensor(g_tv, g_ti, g_pv, g_pi, g_logits,
-                                                       use_sup ? g_sup : NULL, use_sup ? sup_words : 0u,
-                                                       ND, V, m->cfg.output_multiplier), "top16");
-        require_ok(ds4_gpu_dflash2_linear_bf16_tensor(g_hp, g_shp, g_hf, 0u, ND, RK, H, 0u, 0u), "sel_hp");
-        require_ok(ds4_gpu_dflash2_sel_walk_tensor(g_out_toks, g_hp, g_tv, g_ti, g_spred, g_ssucc,
-                                                   11, ND, V, RK, TK), "sel_walk");
-        require_ok(ds4_gpu_tensor_read(g_out_toks, 0, gpu_toks, sizeof(gpu_toks)), "read out_toks");
-        for (uint32_t j = 0; j < ND; j++) {
-            if (gpu_toks[j] != cpu_toks[j]) {
-                fprintf(stderr, "dfl %s select(sup=%d) mismatch at %u: got %d ref %d\n",
-                        label, use_sup, j, gpu_toks[j], cpu_toks[j]);
-                exit(1);
+    const uint32_t width_cases[] = {TK, 8u, 32u};
+    ds4_dflash2_model m_var = *m;
+    for (uint32_t wi = 0; wi < 3u; wi++) {
+        const uint32_t tk = width_cases[wi];
+        if (wi > 0u && tk == TK) continue;
+        m_var.cfg.selector_top_k = tk;
+        ds4_gpu_tensor *g_pv = upload(NULL, ND * 1020ull * tk);
+        ds4_gpu_tensor *g_pi = dfl_upload_bytes(NULL, ND * 1020ull * tk * sizeof(int32_t));
+        ds4_gpu_tensor *g_tv = upload(NULL, (uint64_t)ND * tk);
+        ds4_gpu_tensor *g_ti = dfl_upload_bytes(NULL, (uint64_t)ND * tk * sizeof(int32_t));
+        for (int use_sup = 0; use_sup < 2; use_sup++) {
+            ds4_dflash2_cpu_select(&m_var, hf_cpu, logits, use_sup ? sup_bits : NULL, use_sup ? sup_words : 0u,
+                                   V, 11, cpu_toks);
+            require_ok(ds4_gpu_dflash2_logits_top16_tensor(g_tv, g_ti, g_pv, g_pi, g_logits,
+                                                           use_sup ? g_sup : NULL, use_sup ? sup_words : 0u,
+                                                           ND, V, m->cfg.output_multiplier, tk), "top16");
+            require_ok(ds4_gpu_dflash2_linear_bf16_tensor(g_hp, g_shp, g_hf, 0u, ND, RK, H, 0u, 0u), "sel_hp");
+            require_ok(ds4_gpu_dflash2_sel_walk_tensor(g_out_toks, g_hp, g_tv, g_ti, g_spred, g_ssucc,
+                                                       11, ND, V, RK, tk), "sel_walk");
+            require_ok(ds4_gpu_tensor_read(g_out_toks, 0, gpu_toks, sizeof(gpu_toks)), "read out_toks");
+            for (uint32_t j = 0; j < ND; j++) {
+                if (gpu_toks[j] != cpu_toks[j]) {
+                    fprintf(stderr, "dfl %s select(tk=%u,sup=%d) mismatch at %u: got %d ref %d\n",
+                            label, tk, use_sup, j, gpu_toks[j], cpu_toks[j]);
+                    exit(1);
+                }
             }
+            printf("  dfl %-16s select(tk=%u,sup=%d) ok  7/7 exact token match\n", label, tk, use_sup);
         }
-        printf("  dfl %-16s select(sup=%d) ok  7/7 exact token match\n", label, use_sup);
+        ds4_gpu_tensor_free(g_ti); ds4_gpu_tensor_free(g_tv);
+        ds4_gpu_tensor_free(g_pi); ds4_gpu_tensor_free(g_pv);
     }
 
     ds4_gpu_tensor_free(g_out_toks); ds4_gpu_tensor_free(g_hp);
-    ds4_gpu_tensor_free(g_ti); ds4_gpu_tensor_free(g_tv);
-    ds4_gpu_tensor_free(g_pi); ds4_gpu_tensor_free(g_pv);
     ds4_gpu_tensor_free(g_sup); ds4_gpu_tensor_free(g_logits);
     free(sup_bits); free(logits); free(hf_cpu); free(h_embed);
     ds4_dflash2_cpu_state_free(cst);

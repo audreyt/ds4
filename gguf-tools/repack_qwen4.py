@@ -33,7 +33,6 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from qwen4_pack import bf16_to_f32
 from qwen4_pack_to_qwen4exp import (
     BLOCK_ELEMS,
     GGUF_MAGIC,
@@ -48,6 +47,10 @@ from qwen4_pack_to_qwen4exp import (
     kv_bytes,
     w_str,
 )
+
+
+def bf16_to_f32(values: np.ndarray) -> np.ndarray:
+    return (np.asarray(values, dtype="<u2").astype("<u4") << 16).view("<f4")
 
 T_Q2_K = 10
 T_IQ2_XXS = 16

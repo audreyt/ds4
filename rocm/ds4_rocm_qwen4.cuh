@@ -2575,8 +2575,8 @@ extern "C" int ds4_gpu_dflash2_attn_tensor(
 extern "C" int ds4_gpu_dflash2_logits_top16_tensor(
         ds4_gpu_tensor *top_vals_f32, ds4_gpu_tensor *top_ids_i32, ds4_gpu_tensor *part_vals_f32,
         ds4_gpu_tensor *part_ids_i32, const ds4_gpu_tensor *logits_f32, const ds4_gpu_tensor *suppress_bits_u32,
-        uint32_t suppress_words, uint32_t n_draft, uint32_t V, float output_multiplier) {
-    (void)top_vals_f32; (void)top_ids_i32; (void)part_vals_f32; (void)part_ids_i32; (void)logits_f32; (void)suppress_bits_u32; (void)suppress_words; (void)n_draft; (void)V; (void)output_multiplier; return 0;
+        uint32_t suppress_words, uint32_t n_draft, uint32_t V, float output_multiplier, uint32_t top_k) {
+    (void)top_vals_f32; (void)top_ids_i32; (void)part_vals_f32; (void)part_ids_i32; (void)logits_f32; (void)suppress_bits_u32; (void)suppress_words; (void)n_draft; (void)V; (void)output_multiplier; (void)top_k; return 0;
 }
 extern "C" int ds4_gpu_dflash2_sel_walk_tensor(
         ds4_gpu_tensor *out_toks_i32, const ds4_gpu_tensor *hp_f32, const ds4_gpu_tensor *top_vals_f32,
