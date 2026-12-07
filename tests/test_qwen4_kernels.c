@@ -13,6 +13,7 @@
 
 #include "ds4.h"
 #include "ds4_gpu.h"
+#include "ds4_steer.h"
 
 bool ds4_log_is_tty(FILE *fp) {
     (void)fp;
@@ -4520,6 +4521,235 @@ static void test_dense_mm_large(arena_t *a, uint32_t wtype) {
 }
 #endif
 
+static void test_steer_run_one(
+        const char *label,
+        uint32_t T,
+        uint32_t D,
+        uint32_t n_sub,
+        uint32_t n_cast,
+        uint32_t preserve_norm,
+        const float *y_init,
+        const float *sub_in_h,
+        const float *sub_out_h,
+        const float *sub_scale_h,
+        const float *cast_gate_h,
+        const float *cast_add_h,
+        const float *cast_params_h,
+        uint64_t expected_fired,
+        uint64_t expected_total,
+        bool check_exact_noop) {
+    const uint64_t y_n = (uint64_t)T * D;
+    float *cpu_y = malloc(y_n * sizeof(float));
+    require_ok(cpu_y != NULL, "steer cpu_y alloc");
+    memcpy(cpu_y, y_init, y_n * sizeof(float));
+
+    ds4_steer_bank bank = {0};
+    uint32_t off0[2] = {0u, 0u}, cnt0[2] = {1u, 0u};
+    uint8_t has1[1] = {1u}, has0[1] = {0u};
+    ds4_steer_stage stg = {
+        .layer = 0u, .site = DS4_STEER_SITE_ATTN,
+        .preserve_norm = preserve_norm,
+        .n_sub = n_sub, .sub_off = 0u,
+        .n_cast = n_cast, .cast_off = 0u,
+    };
+    bank.n_layers = 1u;
+    bank.n_embd = D;
+    bank.n_specs = 1u;
+    bank.n_stages = 1u;
+    bank.n_sub_total = n_sub;
+    bank.n_cast_total = n_cast;
+    bank.layer_site_stage_off = off0;
+    bank.layer_site_stage_cnt = cnt0;
+    bank.layer_has_attn = has1;
+    bank.layer_has_ffn = has0;
+    bank.stages = &stg;
+    bank.sub_in = (float *)sub_in_h;
+    bank.sub_out = (float *)sub_out_h;
+    bank.sub_scale = (float *)sub_scale_h;
+    bank.cast_gate = (float *)cast_gate_h;
+    bank.cast_add = (float *)cast_add_h;
+    bank.cast_params = (float *)cast_params_h;
+
+    uint64_t cpu_fired = 0, cpu_total = 0;
+    ds4_steer_apply_cpu(&bank, cpu_y, T, 0u, DS4_STEER_SITE_ATTN, &cpu_fired, &cpu_total);
+    require_ok(cpu_fired == expected_fired && cpu_total == expected_total, label);
+
+    double *ref_d = malloc(y_n * sizeof(double));
+    require_ok(ref_d != NULL, "steer ref_d alloc");
+    for (uint64_t i = 0; i < y_n; i++) ref_d[i] = (double)cpu_y[i];
+
+    ds4_gpu_tensor *gy = upload(y_init, y_n);
+    ds4_gpu_tensor *g_sub_in = n_sub ? upload(sub_in_h, (uint64_t)n_sub * D) : NULL;
+    ds4_gpu_tensor *g_sub_out = n_sub ? upload(sub_out_h, (uint64_t)n_sub * D) : NULL;
+    ds4_gpu_tensor *g_sub_scale = n_sub ? upload(sub_scale_h, n_sub) : NULL;
+    ds4_gpu_tensor *g_cast_gate = n_cast ? upload(cast_gate_h, (uint64_t)n_cast * D) : NULL;
+    ds4_gpu_tensor *g_cast_add = n_cast ? upload(cast_add_h, (uint64_t)n_cast * D) : NULL;
+    ds4_gpu_tensor *g_cast_params = n_cast ? upload(cast_params_h, (uint64_t)n_cast * 4u) : NULL;
+    ds4_gpu_tensor *g_stats = ds4_gpu_tensor_alloc(4ull * sizeof(uint32_t));
+    uint32_t zeros[4] = {0u, 0u, 0u, 0u};
+    require_ok(g_stats && ds4_gpu_tensor_write(g_stats, 0, zeros, sizeof(zeros)), "steer stats alloc");
+
+    require_ok(ds4_gpu_begin_commands(), "steer begin cmds");
+    require_ok(ds4_gpu_qwen4_steer_stage_tensor(
+        gy, g_sub_in, g_sub_out, g_sub_scale,
+        g_cast_gate, g_cast_add, g_cast_params, g_stats,
+        T, D, preserve_norm, n_sub, n_cast, 0u, 0u), "steer gpu dispatch");
+    require_ok(ds4_gpu_end_commands(), "steer end cmds");
+
+    uint32_t gpu_stats[4] = {0};
+    require_ok(ds4_gpu_tensor_read(g_stats, 0, gpu_stats, sizeof(gpu_stats)), "steer read stats");
+    const uint64_t gpu_fired = ((uint64_t)gpu_stats[1] << 32) | gpu_stats[0];
+    const uint64_t gpu_total = ((uint64_t)gpu_stats[3] << 32) | gpu_stats[2];
+    require_ok(gpu_fired == expected_fired && gpu_total == expected_total, "steer gpu stats match");
+
+    float *got = download(gy, y_n);
+    check_close(label, got, ref_d, y_n, 2e-5);
+    if (check_exact_noop) {
+        for (uint64_t i = 0; i < y_n; i++) {
+            require_ok(memcmp(&got[i], &y_init[i], sizeof(float)) == 0, "CAST noop bit-exact");
+        }
+    }
+
+    free(got);
+    ds4_gpu_tensor_free(g_stats);
+    ds4_gpu_tensor_free(g_cast_params);
+    ds4_gpu_tensor_free(g_cast_add);
+    ds4_gpu_tensor_free(g_cast_gate);
+    ds4_gpu_tensor_free(g_sub_scale);
+    ds4_gpu_tensor_free(g_sub_out);
+    ds4_gpu_tensor_free(g_sub_in);
+    ds4_gpu_tensor_free(gy);
+    free(ref_d);
+    free(cpu_y);
+}
+
+static void test_steer_stage(void) {
+    printf("steering\n");
+    /* 1. Spec parser unit tests */
+    char path[512], err[256];
+    ds4_steer_spec_opts opts;
+    require_ok(ds4_steer_parse_spec("C:\\dir\\a.safetensors", path, sizeof(path), &opts, err, sizeof(err)) &&
+               strcmp(path, "C:\\dir\\a.safetensors") == 0 && !opts.has_norm, "steer parse win path");
+    require_ok(ds4_steer_parse_spec("C:\\dir\\a.safetensors:scale=0.5,attn=0,ffn=1,norm=0,alpha=0.25,tau_shift=-0.1",
+                                    path, sizeof(path), &opts, err, sizeof(err)) &&
+               strcmp(path, "C:\\dir\\a.safetensors") == 0 &&
+               fabsf(opts.scale - 0.5f) < 1e-6f && opts.has_attn && opts.attn == 0.0f &&
+               opts.has_ffn && opts.ffn == 1.0f && opts.has_norm && opts.norm_mode == 0 &&
+               opts.has_alpha && fabsf(opts.alpha - 0.25f) < 1e-6f &&
+               opts.has_tau_shift && fabsf(opts.tau_shift + 0.1f) < 1e-6f, "steer parse all opts");
+    require_ok(!ds4_steer_parse_spec("a.safetensors:", path, sizeof(path), &opts, err, sizeof(err)), "steer reject empty opts");
+    require_ok(!ds4_steer_parse_spec("a.safetensors:bogus=1", path, sizeof(path), &opts, err, sizeof(err)), "steer reject bad key");
+    require_ok(!ds4_steer_parse_spec("a.safetensors:scale=nan", path, sizeof(path), &opts, err, sizeof(err)), "steer reject nan");
+
+    /* 2. Synthetic CPU vs GPU parity for D=256 and D=2048 across subblock, CAST noop, CAST active, combined */
+    const uint32_t dims[2] = { 256u, 2048u };
+    const uint32_t toks[3] = { 1u, 6u, 17u };
+    for (int di = 0; di < 2; di++) {
+        const uint32_t D = dims[di];
+        for (int ti = 0; ti < 3; ti++) {
+            const uint32_t T = toks[ti];
+            const uint32_t K = 3u, M = 2u;
+            float *y = rand_vec((uint64_t)T * D, 1.0f);
+            float *sub_in = rand_vec((uint64_t)K * D, 0.25f);
+            float *sub_out = rand_vec((uint64_t)K * D, 0.25f);
+            float sub_sc[3] = { 0.8f, -0.4f, 0.0f };
+            float *gate = calloc((uint64_t)M * D, sizeof(float));
+            float *add = rand_vec((uint64_t)M * D, 0.2f);
+            /* Orthogonal CAST gate against tokens vs aligned gate */
+            for (uint32_t m = 0; m < M; m++) {
+                double ss = 0.0;
+                for (uint32_t d = 0; d < D; d++) {
+                    float v = (m == 0u) ? y[d] : frand();
+                    gate[(uint64_t)m * D + d] = v;
+                    ss += (double)v * v;
+                }
+                double inv = ss > 0.0 ? 1.0 / sqrt(ss) : 0.0;
+                for (uint32_t d = 0; d < D; d++) gate[(uint64_t)m * D + d] = (float)(gate[(uint64_t)m * D + d] * inv);
+            }
+            float params_noop[8] = { 0.9999f, 1.0f, 0.5f, 0.0f, 0.9999f, 1.0f, 0.5f, 0.0f };
+            /* force token 0 also below tau on params_noop */
+            if (gate[0] != 0.0f || params_noop[0] < 1.1f) {
+                params_noop[0] = 1.5f; params_noop[4] = 1.5f;
+            }
+            char lbl[96];
+            snprintf(lbl, sizeof(lbl), "steer D=%u T=%u sub norm=1", D, T);
+            test_steer_run_one(lbl, T, D, K, 0u, 1u, y, sub_in, sub_out, sub_sc, NULL, NULL, NULL, 0u, 0u, false);
+
+            snprintf(lbl, sizeof(lbl), "steer D=%u T=%u cast noop", D, T);
+            test_steer_run_one(lbl, T, D, 0u, M, 0u, y, NULL, NULL, NULL, gate, add, params_noop, 0u, (uint64_t)T * M, true);
+
+            float params_active[8] = { -1.5f, 0.35f, 0.75f, 0.0f, -1.5f, 2.0f, 0.5f, 0.0f };
+            snprintf(lbl, sizeof(lbl), "steer D=%u T=%u combined norm=1", D, T);
+            test_steer_run_one(lbl, T, D, K, M, 1u, y, sub_in, sub_out, sub_sc, gate, add, params_active,
+                               (uint64_t)T * M, (uint64_t)T * M, false);
+
+            free(add); free(gate); free(sub_out); free(sub_in); free(y);
+        }
+    }
+
+    /* 3. Optional real fixture file validation (when DS4_STEER_FIXTURE_DIR is set) */
+    const char *fdir = getenv("DS4_STEER_FIXTURE_DIR");
+    if (fdir && fdir[0]) {
+        char spec0[1024], spec1[1024], spec_arete[1024], spec_dong[1024];
+        snprintf(spec0, sizeof(spec0), "%s/synthetic_parity_test.steer.safetensors", fdir);
+        snprintf(spec1, sizeof(spec1), "%s/synthetic_parity_test.f32:scale=0.5,attn=1,ffn=0,norm=0", fdir);
+        const char *specs_syn[2] = { spec0, spec1 };
+        ds4_steer_bank *syn = ds4_steer_bank_load(specs_syn, 2, 4u, 256u, err, sizeof(err));
+        require_ok(syn != NULL, err[0] ? err : "load synthetic_parity specs");
+        require_ok(syn->n_layers == 4u && syn->n_embd == 256u && ds4_steer_bank_has_attn(syn, 2u), "synthetic layers");
+
+        /* Run GPU vs CPU stage-by-stage on synthetic fixture */
+        float *sy = rand_vec(6u * 256u, 1.0f);
+        float *cpu_sy = malloc(6u * 256u * sizeof(float));
+        memcpy(cpu_sy, sy, 6u * 256u * sizeof(float));
+        ds4_steer_apply_cpu(syn, cpu_sy, 6u, 2u, DS4_STEER_SITE_ATTN, NULL, NULL);
+
+        ds4_gpu_tensor *gsy = upload(sy, 6u * 256u);
+        ds4_gpu_tensor *gsi = upload(syn->sub_in, (uint64_t)syn->n_sub_total * 256u);
+        ds4_gpu_tensor *gso = upload(syn->sub_out, (uint64_t)syn->n_sub_total * 256u);
+        ds4_gpu_tensor *gss = upload(syn->sub_scale, syn->n_sub_total);
+        const uint32_t ls = 2u * 2u + DS4_STEER_SITE_ATTN;
+        const uint32_t s0 = syn->layer_site_stage_off[ls], sn = syn->layer_site_stage_cnt[ls];
+        require_ok(sn == 2u, "synthetic stacked stage count == 2");
+        require_ok(ds4_gpu_begin_commands(), "syn begin cmds");
+        for (uint32_t i = 0; i < sn; i++) {
+            const ds4_steer_stage *st = &syn->stages[s0 + i];
+            require_ok(ds4_gpu_qwen4_steer_stage_tensor(
+                           gsy, gsi, gso, gss, NULL, NULL, NULL, NULL,
+                           6u, 256u, st->preserve_norm, st->n_sub, st->n_cast,
+                           st->sub_off, st->cast_off),
+                       "syn gpu stage");
+        }
+        require_ok(ds4_gpu_end_commands(), "syn end cmds");
+        double *syn_ref = malloc(6u * 256u * sizeof(double));
+        for (size_t i = 0; i < 6u * 256u; i++) syn_ref[i] = cpu_sy[i];
+        check_tensor("steer fixture synthetic stacked CPU==GPU", gsy, syn_ref, 6u * 256u, 2e-5);
+        free(syn_ref);
+        ds4_gpu_tensor_free(gss); ds4_gpu_tensor_free(gso); ds4_gpu_tensor_free(gsi); ds4_gpu_tensor_free(gsy);
+        free(cpu_sy); free(sy);
+        ds4_steer_bank_free(syn);
+
+        snprintf(spec_dong, sizeof(spec_dong), "%s/dongfangshuo-qwen4-abliterated.steer.safetensors", fdir);
+        snprintf(spec_arete, sizeof(spec_arete), "%s/arete-cast-only-L16_39.steer.safetensors:alpha=0.50,norm=0", fdir);
+        const char *specs_real[2] = { spec_dong, spec_arete };
+        ds4_steer_bank *real_b = ds4_steer_bank_load(specs_real, 2, 40u, 2048u, err, sizeof(err));
+        require_ok(real_b != NULL, err[0] ? err : "load dual CAST real steer files");
+        require_ok(real_b->n_layers == 40u && real_b->n_embd == 2048u, "dual CAST shape");
+
+        ds4_steer_bank *arete_only = ds4_steer_bank_load(&specs_real[1], 1, 40u, 2048u, err, sizeof(err));
+        require_ok(arete_only != NULL, "load arete-only");
+        for (uint32_t l = 0; l < 16u; l++) {
+            require_ok(!ds4_steer_bank_has_attn(arete_only, l) && !ds4_steer_bank_has_ffn(arete_only, l),
+                       "arete L0..15 inactive");
+        }
+        require_ok(ds4_steer_bank_has_ffn(arete_only, 20u) || ds4_steer_bank_has_attn(arete_only, 20u),
+                   "arete L16..39 active");
+        ds4_steer_bank_free(arete_only);
+        ds4_steer_bank_free(real_b);
+        printf("  %-44s ok  (fixtures validated)\n", "steer fixture files");
+    }
+}
+
 int main(void) {
     /* A focused path avoids the full suite's large arena and dispatch bench.
      * ONLY accepts 1 (all), iq2, q2 or hc; BENCH=1 adds paired resident timings. */
@@ -4547,6 +4777,7 @@ int main(void) {
     require_ok(ds4_gpu_init(), "GPU initialization");
     require_ok(ds4_gpu_set_model_map(arena.base, arena.size), "model map registration");
     if (getenv("DS4_TEST_QWEN4_RAW16_ONLY")) { test_raw16_prefetch(&arena); return 0; }
+    if (getenv("DS4_TEST_QWEN4_STEER_ONLY")) { test_steer_stage(); ds4_gpu_cleanup(); munmap(arena.base, arena.size); return 0; }
 
 #ifdef __APPLE__
     if (run_q8_rows) {
@@ -4655,6 +4886,7 @@ int main(void) {
     printf("Metal-only session-batch kernel tests are not applicable on this backend.\n");
 #endif
     printf("hyper-connections\n");
+    test_steer_stage();
     test_decode_fusions(&arena);
 #ifdef __APPLE__
     test_qwen4_q8_decode_rows(&arena);

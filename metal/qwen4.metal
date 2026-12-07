@@ -5765,3 +5765,151 @@ kernel void kernel_qwen4_q8_concat(
     if (group.x < first) kernel_mul_mv_q8_0_f32_impl<2, constant ds4_metal_args_mul_mv &>(a, wa, x, oa, shared, group, lane, sg);
     else { group.x -= first; kernel_mul_mv_q8_0_f32_impl<2, constant ds4_metal_args_mul_mv &>(b, wb, x, ob, shared, group, lane, sg); }
 }
+
+/* --- stackable steer_v1 + steer_v2 CAST subblock steering ---------------- */
+
+struct ds4_metal_args_qwen4_steer_stage {
+    uint32_t n_tokens;
+    uint32_t n_embd;
+    uint32_t preserve_norm;
+    uint32_t n_sub;
+    uint32_t n_cast;
+    uint32_t sub_off;
+    uint32_t cast_off;
+    uint32_t has_stats;
+};
+
+static inline float qwen4_steer_block_sum(
+        float v,
+        threadgroup float *sh_red,
+        ushort tiisg,
+        ushort sgitg,
+        ushort nsg) {
+    v = simd_sum(v);
+    if (tiisg == 0) sh_red[sgitg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (ushort q = 0; q < nsg; q++) tot += sh_red[q];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return tot;
+}
+
+kernel void kernel_qwen4_steer_stage_f32(
+        constant ds4_metal_args_qwen4_steer_stage & args,
+        device float             *y,
+        device const float       *sub_in,
+        device const float       *sub_out,
+        device const float       *sub_scale,
+        device const float       *cast_gate,
+        device const float       *cast_add,
+        device const float4      *cast_params,
+        device atomic_uint       *stats,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint tok = tgpig.x;
+    const uint D = args.n_embd;
+    if (tok >= args.n_tokens || D == 0 || D > 4096u) return;
+
+    const ushort nsg = ntg.x / 32u;
+    threadgroup float sh_red[32];
+    device float *y_row = y + (uint64_t)tok * D;
+
+    float y_orig[16];
+    float y_out[16];
+    for (uint c = 0, d = tid; d < D; c++, d += 256u) {
+        const float v = y_row[d];
+        y_orig[c] = v;
+        y_out[c] = v;
+    }
+
+    float norm_before = 0.0f;
+    if (args.preserve_norm != 0u || args.n_cast > 0u) {
+        float ss = 0.0f;
+        for (uint c = 0, d = tid; d < D; c++, d += 256u) {
+            const float v = y_orig[c];
+            ss = fma(v, v, ss);
+        }
+        norm_before = metal::precise::sqrt(qwen4_steer_block_sum(ss, sh_red, tiisg, sgitg, nsg));
+    }
+
+    bool any_edit = false;
+    for (uint k = 0; k < args.n_sub; k++) {
+        const uint s_idx = args.sub_off + k;
+        const float sc = sub_scale[s_idx];
+        if (sc == 0.0f) continue;
+        device const float *iv = sub_in + (uint64_t)s_idx * D;
+        device const float *ov = sub_out + (uint64_t)s_idx * D;
+        float dot_part = 0.0f;
+        for (uint c = 0, d = tid; d < D; c++, d += 256u) {
+            dot_part = fma(iv[d], y_orig[c], dot_part);
+        }
+        const float ck = qwen4_steer_block_sum(dot_part, sh_red, tiisg, sgitg, nsg);
+        const float wk = sc * ck;
+        if (wk != 0.0f) {
+            any_edit = true;
+            for (uint c = 0, d = tid; d < D; c++, d += 256u) {
+                y_out[c] = fma(-wk, ov[d], y_out[c]);
+            }
+        }
+    }
+
+    for (uint m = 0; m < args.n_cast; m++) {
+        const uint m_idx = args.cast_off + m;
+        const float4 prm = cast_params[m_idx]; /* { tau, cap, alpha, 0 } */
+        const float tau = prm.x;
+        const float cap = prm.y;
+        const float al  = prm.z;
+        if (al == 0.0f || cap <= 0.0f) continue;
+        device const float *gv = cast_gate + (uint64_t)m_idx * D;
+        device const float *av = cast_add + (uint64_t)m_idx * D;
+        float gdot = 0.0f;
+        for (uint c = 0, d = tid; d < D; c++, d += 256u) {
+            gdot = fma(gv[d], y_orig[c], gdot);
+        }
+        const float gsum = qwen4_steer_block_sum(gdot, sh_red, tiisg, sgitg, nsg);
+        const float cos_val = (norm_before > 1e-8f) ? (gsum / norm_before) : 0.0f;
+        if (args.has_stats != 0u && tid == 0u) {
+            uint old_lo = atomic_fetch_add_explicit(&stats[2], 1u, memory_order_relaxed);
+            if (old_lo == 0xffffffffu) atomic_fetch_add_explicit(&stats[3], 1u, memory_order_relaxed);
+        }
+        const float excess = cos_val - tau;
+        if (excess > 0.0f) {
+            const float clamped = min(excess, cap);
+            const float coeff = al * clamped;
+            if (coeff != 0.0f) {
+                any_edit = true;
+                if (args.has_stats != 0u && tid == 0u) {
+                    uint old_lo = atomic_fetch_add_explicit(&stats[0], 1u, memory_order_relaxed);
+                    if (old_lo == 0xffffffffu) atomic_fetch_add_explicit(&stats[1], 1u, memory_order_relaxed);
+                }
+                for (uint c = 0, d = tid; d < D; c++, d += 256u) {
+                    y_out[c] = fma(coeff, av[d], y_out[c]);
+                }
+            }
+        }
+    }
+
+    if (!any_edit) return;
+
+    if (args.preserve_norm != 0u) {
+        float ss_after = 0.0f;
+        for (uint c = 0, d = tid; d < D; c++, d += 256u) {
+            const float v = y_out[c];
+            ss_after = fma(v, v, ss_after);
+        }
+        const float norm_after = metal::precise::sqrt(qwen4_steer_block_sum(ss_after, sh_red, tiisg, sgitg, nsg));
+        if (norm_after > 1e-8f) {
+            const float ratio = norm_before / norm_after;
+            for (uint c = 0, d = tid; d < D; c++, d += 256u) {
+                y_out[c] *= ratio;
+            }
+        }
+    }
+
+    for (uint c = 0, d = tid; d < D; c++, d += 256u) {
+        y_row[d] = y_out[c];
+    }
+}

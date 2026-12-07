@@ -15847,6 +15847,12 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--dir-steering-attn")) {
             c.engine.directional_steering_attn = parse_float_arg(need_arg(&i, argc, argv, arg), arg, -100.0f, 100.0f);
             directional_steering_scale_set = true;
+        } else if (!strcmp(arg, "--steer")) {
+            if (c.engine.n_steer_specs >= DS4_STEER_MAX_SPECS) {
+                server_log(DS4_LOG_DEFAULT, "ds4-server: too many --steer flags (max %d)", DS4_STEER_MAX_SPECS);
+                exit(2);
+            }
+            c.engine.steer_specs[c.engine.n_steer_specs++] = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--warm-weights")) {
             c.engine.warm_weights = true;
         } else if (!strcmp(arg, "--metal")) {

@@ -7,6 +7,7 @@
 #include <stdio.h>
 
 #include "ds4_ssd.h"
+#include "ds4_steer.h"
 
 /* Public engine boundary.
  *
@@ -156,6 +157,8 @@ typedef struct {
     const char *expert_profile_path;
     float directional_steering_attn;
     float directional_steering_ffn;
+    const char *steer_specs[DS4_STEER_MAX_SPECS];
+    int n_steer_specs;
     int power_percent;
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;

@@ -52,6 +52,7 @@
 #include "ds4_image.h"
 #include "ds4_engram.h"
 #include "ds4_tp.h"
+#include "ds4_steer.h"
 #if !defined(DS4_NO_GPU)
 #define DS4_HAS_DEEPSEEK41_GPU 1
 #endif
@@ -44860,6 +44861,18 @@ struct ds4_engine {
     float *directional_steering_dirs;
     float directional_steering_attn_scale;
     float directional_steering_ffn_scale;
+    ds4_steer_bank *steer_bank;
+#ifndef DS4_NO_GPU
+    struct {
+        ds4_gpu_tensor *sub_in;
+        ds4_gpu_tensor *sub_out;
+        ds4_gpu_tensor *sub_scale;
+        ds4_gpu_tensor *cast_gate;
+        ds4_gpu_tensor *cast_add;
+        ds4_gpu_tensor *cast_params;
+        ds4_gpu_tensor *stats;
+    } steer_gpu;
+#endif
     int power_percent;
     uint32_t prefill_chunk;
     uint32_t ssd_streaming_cache_experts;
@@ -60376,6 +60389,14 @@ typedef struct ds4_qwen4_gpu_graph {
     ds4_gpu_tensor *steer_dirs;
     float steer_attn_scale;
     float steer_ffn_scale;
+    const ds4_steer_bank *steer_bank;
+    const ds4_gpu_tensor *steer_sub_in;
+    const ds4_gpu_tensor *steer_sub_out;
+    const ds4_gpu_tensor *steer_sub_scale;
+    const ds4_gpu_tensor *steer_cast_gate;
+    const ds4_gpu_tensor *steer_cast_add;
+    const ds4_gpu_tensor *steer_cast_params;
+    ds4_gpu_tensor *steer_stats;
     bool dump_prompt_rows;
 } ds4_qwen4_gpu_graph;
 
@@ -60780,14 +60801,43 @@ static bool qwen4_graph_load_steering(ds4_qwen4_gpu_graph *g,
     return true;
 }
 
+static bool qwen4_graph_apply_steering_site(
+        ds4_qwen4_gpu_graph *g, ds4_gpu_tensor *target, uint32_t il, uint32_t site, uint32_t T) {
+    if (!g || !g->steer_bank || il >= g->steer_bank->n_layers) return true;
+    const uint32_t ls_idx = il * 2u + site;
+    const uint32_t s0 = g->steer_bank->layer_site_stage_off[ls_idx];
+    const uint32_t sn = g->steer_bank->layer_site_stage_cnt[ls_idx];
+    for (uint32_t i = 0; i < sn; i++) {
+        const ds4_steer_stage *st = &g->steer_bank->stages[s0 + i];
+        if (!ds4_gpu_qwen4_steer_stage_tensor(
+                target,
+                g->steer_sub_in, g->steer_sub_out, g->steer_sub_scale,
+                g->steer_cast_gate, g->steer_cast_add, g->steer_cast_params,
+                g->steer_stats,
+                T, DS4_N_EMBD,
+                st->preserve_norm, st->n_sub, st->n_cast,
+                st->sub_off, st->cast_off)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool qwen4_graph_apply_steering_attn(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
-    if (!g || !g->steer_dirs || g->steer_attn_scale == 0.0f) return true;
+    if (!g) return false;
+    if (!qwen4_graph_apply_steering_site(g, g->blk, il, DS4_STEER_SITE_ATTN, T)) return false;
+    if (!g->steer_dirs || g->steer_attn_scale == 0.0f) return true;
     return ds4_gpu_directional_steering_project_tensor(
                g->blk, g->steer_dirs, il, DS4_N_EMBD, T, g->steer_attn_scale) != 0;
 }
 
 static bool qwen4_graph_apply_steering_ffn(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
-    if (!g || !g->steer_dirs || g->steer_ffn_scale == 0.0f) return true;
+    if (!g) return false;
+    if (ds4_steer_bank_has_ffn(g->steer_bank, il)) {
+        if (!qwen4_graph_apply_steering_site(g, g->blk, il, DS4_STEER_SITE_FFN, T)) return false;
+        if (!ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, T, DS4_N_EMBD, DS4_N_HC)) return false;
+    }
+    if (!g->steer_dirs || g->steer_ffn_scale == 0.0f) return true;
     return ds4_gpu_directional_steering_project_tensor(
                g->R, g->steer_dirs, il, DS4_N_EMBD, T * DS4_N_HC, g->steer_ffn_scale) != 0;
 }
@@ -61318,9 +61368,7 @@ static bool qwen4_moe_profile_boundary(bool enabled, double *last, double *elaps
 
 static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                 uint32_t il, uint32_t T, bool last_only) {
-#ifndef DS4_HAS_QWEN4_METAL
-    (void)il;
-#endif
+    const bool defer_hc = !last_only && ds4_steer_bank_has_ffn(g->steer_bank, il);
     const bool profile = !g->ssd_streaming && T > 8u && getenv("DS4_QWEN4_MOE_PROFILE") != NULL;
     double elapsed[7] = {0}, last = 0;
     if (!qwen4_moe_profile_boundary(profile, &last, &elapsed[0])) return false;
@@ -61428,8 +61476,9 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
             qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
         ok = ok && ds4_gpu_qwen4_moe_reduce_tensor(
             g->blk, g->part, g->weights, g->sh_gate_logit, shared_dense ? g->sh_out : NULL,
-            g->R, g->inj, T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u),
-            DS4_N_EMBD, DS4_N_HC) != 0;
+            defer_hc ? NULL : g->R, defer_hc ? NULL : g->inj,
+            T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u),
+            DS4_N_EMBD, defer_hc ? 0u : DS4_N_HC) != 0;
         goto done;
     }
 #endif
@@ -61458,8 +61507,10 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[5]);
         }
         if (ok) {
-            ok = ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit, g->sh_out, g->R, g->inj,
-                                                 T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_HC) != 0 &&
+            ok = ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit, g->sh_out,
+                                                 defer_hc ? NULL : g->R, defer_hc ? NULL : g->inj,
+                                                 T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED, DS4_N_EMBD,
+                                                 defer_hc ? 0u : DS4_N_HC) != 0 &&
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[6]);
         }
         if (profile) fprintf(stderr,
@@ -61509,7 +61560,8 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
                                           shared_dense ? UINT32_MAX : l->ffn_gate_shexp->type) != 0;
 #ifdef DS4_HAS_QWEN4_METAL
         /* One token with Q2_K down rows: the reduce rides on the down kernel. */
-        if (ok && T == 1u && !shared_dense && l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
+        if (ok && T == 1u && !shared_dense && !defer_hc &&
+            l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
             getenv("DS4_QWEN4_NO_DOWN_REDUCE") == NULL) {
             ok = ds4_gpu_qwen4_moe_down_reduce_tensor(g->blk, g->mid, g->selected, g->weights, g->sh_gate_logit,
                                                         g->R, g->inj, m->map, m->size, l->ffn_down_exps->abs_offset,
@@ -61527,8 +61579,11 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
     }
     if (ok) {
         ok = ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit,
-                                             shared_dense ? g->sh_out : NULL, g->R, g->inj, T, DS4_N_EXPERT_USED,
-                                             DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u), DS4_N_EMBD, DS4_N_HC) != 0;
+                                             shared_dense ? g->sh_out : NULL,
+                                             defer_hc ? NULL : g->R, defer_hc ? NULL : g->inj,
+                                             T, DS4_N_EXPERT_USED,
+                                             DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u), DS4_N_EMBD,
+                                             defer_hc ? 0u : DS4_N_HC) != 0;
     }
 done:
     if (last_only) {
@@ -70917,7 +70972,8 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
 
 /* one trunk-layer step on the wide residual R */
 static void qwen4_ref_layer(const ds4_model *m, const ds4_weights *w, uint32_t il,
-                            qwen4_ref_state *st, int token, uint32_t pos, float *R) {
+                            qwen4_ref_state *st, int token, uint32_t pos, float *R,
+                            const ds4_steer_bank *steer) {
     const ds4_layer_weights *l = &w->layer[il];
     float mixed[DS4_MAX_EMBD], blk[DS4_MAX_EMBD], inj[DS4_MAX_HC];
 
@@ -70925,9 +70981,11 @@ static void qwen4_ref_layer(const ds4_model *m, const ds4_weights *w, uint32_t i
     qwen4_ref_hc_mix(m, R, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, mixed, inj);
     if (ds4_qwen4_layer_is_linear(il)) qwen4_ref_linear(m, l, il, st, mixed, blk);
     else qwen4_ref_attention(m, l, il, st, mixed, pos, blk);
+    ds4_steer_apply_cpu(steer, blk, 1u, il, DS4_STEER_SITE_ATTN, NULL, NULL);
     qwen4_ref_hc_combine(R, blk, inj);
     qwen4_ref_hc_mix(m, R, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, mixed, inj);
     qwen4_ref_moe(m, l, mixed, blk);
+    ds4_steer_apply_cpu(steer, blk, 1u, il, DS4_STEER_SITE_FFN, NULL, NULL);
     qwen4_ref_hc_combine(R, blk, inj);
 }
 
@@ -70938,7 +70996,8 @@ static void qwen4_ref_output(const ds4_model *m, const ds4_weights *w, const flo
 /* Forward `token` at `pos`; R_out (optional) receives the pre-mixer stream,
  * streams (optional) the stream after every trunk layer. */
 static void qwen4_ref_forward_token(const ds4_model *m, const ds4_weights *w, qwen4_ref_state *st,
-                                    int token, uint32_t pos, float *logits, float *R_out, float *streams) {
+                                    int token, uint32_t pos, float *logits, float *R_out, float *streams,
+                                    const ds4_steer_bank *steer) {
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     float *R = xmalloc(hc_dim * sizeof(float));
@@ -70951,7 +71010,7 @@ static void qwen4_ref_forward_token(const ds4_model *m, const ds4_weights *w, qw
     for (uint32_t s = 1; s < hc; s++) memcpy(R + (uint64_t)s * E, R, E * sizeof(float));
     qwen4_mrope_pos(fake, n_fake, pos, &st->mrope_delta, st->pos3 + (uint64_t)pos * 3u);
     for (uint32_t il = 0; il < n_trunk; il++) {
-        qwen4_ref_layer(m, w, il, st, token, pos, R);
+        qwen4_ref_layer(m, w, il, st, token, pos, R, steer);
         if (streams) memcpy(streams + (uint64_t)il * hc_dim, R, hc_dim * sizeof(float));
     }
     if (R_out) memcpy(R_out, R, hc_dim * sizeof(float));
@@ -71035,7 +71094,21 @@ static void qwen4_dump_f32(const char *path, const float *v, uint64_t n) {
  * streams, DS4_QWEN4_MTP_OUT the [n-1][vocab] teacher-forced MTP drafts.
  * DS4_QWEN4_MTP_BATCH_CHECK also compares sequential and paired GPU drafts
  * (requires MTP_OUT, GPU=1, and GPU_CHUNK >= 2). */
-static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab,
+#ifdef DS4_HAS_QWEN4_GPU
+static void qwen4_attach_engine_steer(ds4_qwen4_gpu_graph *g, const ds4_engine *e) {
+    if (!g || !e) return;
+    g->steer_bank = e->steer_bank;
+    g->steer_sub_in = e->steer_gpu.sub_in;
+    g->steer_sub_out = e->steer_gpu.sub_out;
+    g->steer_sub_scale = e->steer_gpu.sub_scale;
+    g->steer_cast_gate = e->steer_gpu.cast_gate;
+    g->steer_cast_add = e->steer_gpu.cast_add;
+    g->steer_cast_params = e->steer_gpu.cast_params;
+    g->steer_stats = e->steer_gpu.stats;
+}
+#endif
+
+static int qwen4_first_token_test(const ds4_engine *engine, const ds4_model *model, const ds4_vocab *vocab,
                                   const ds4_weights *weights, const ds4_tokens *prompt, bool metal) {
     /* DS4_QWEN4_FT_LIST=<file>: batch mode.  Each line is
      * "<comma ids>\t<out path>"; every sequence runs through the Metal graph
@@ -71060,6 +71133,7 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
             fclose(lf);
             return 1;
         }
+        qwen4_attach_engine_steer(g, engine);
         ds4_gpu_tensor_free(g->logits);
         g->n_logit_rows = g->cap_tokens;
         g->logits = qwen4_graph_alloc_f32((uint64_t)g->n_logit_rows * DS4_N_VOCAB);
@@ -71160,7 +71234,8 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
         qwen4_ref_forward_token(model, weights, &st, seq[t], t,
                                 logits + (uint64_t)t * V,
                                 streams + (uint64_t)t * hc_dim,
-                                layer_streams ? layer_streams + (uint64_t)t * n_trunk * hc_dim : NULL);
+                                layer_streams ? layer_streams + (uint64_t)t * n_trunk * hc_dim : NULL,
+                                engine ? engine->steer_bank : NULL);
     }
     qwen4_ref_state_free(&st);
 
@@ -71197,6 +71272,7 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
             free(g);
             return 1;
         }
+        qwen4_attach_engine_steer(g, engine);
         qwen4_graph_reset(g);
         float *gpu = xmalloc((uint64_t)V * sizeof(float));
         float worst = 0.0f, mtp_worst = 0.0f;
@@ -71346,7 +71422,7 @@ int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
     const ds4_weights *weights = &e->weights;
 
     if (ds4_model_is_qwen4()) {
-        return qwen4_first_token_test(model, vocab, weights, prompt, ds4_backend_uses_graph(e->backend));
+        return qwen4_first_token_test(e, model, vocab, weights, prompt, ds4_backend_uses_graph(e->backend));
     }
 
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
@@ -74778,6 +74854,26 @@ static int ds4_engine_open_internal(ds4_engine **out,
         *out = NULL;
         return 1;
     }
+    if (!opt->inspect_only) {
+        char steer_err[512] = {0};
+        const uint32_t steer_layers = ds4_model_is_qwen4() ? directional_steering_layer_count() : 0u;
+        const uint32_t steer_embd = ds4_model_is_qwen4() ? DS4_N_EMBD : 0u;
+        e->steer_bank = ds4_steer_bank_load_with_env(
+                opt->steer_specs, opt->n_steer_specs, steer_layers, steer_embd,
+                steer_err, sizeof(steer_err));
+        if (steer_err[0] != '\0') {
+            fprintf(stderr, "ds4: %s\n", steer_err);
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (e->steer_bank && !ds4_model_is_qwen4()) {
+            fprintf(stderr, "ds4: --steer stackable steering is currently supported for Qwen4 models\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+    }
     if (engine_classify_multi_tier(e, gpu_cfg) != 0) {
         fprintf(stderr, "ds4: failed to classify multi-tier placement\n");
         ds4_engine_close(e);
@@ -75556,6 +75652,54 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 *out = NULL;
                 return 1;
             }
+        }
+        if (e->steer_bank) {
+            const ds4_steer_bank *sb = e->steer_bank;
+            const size_t D = sb->n_embd;
+            bool up_ok = true;
+            if (sb->n_sub_total > 0u) {
+                const uint64_t v_bytes = (uint64_t)sb->n_sub_total * D * sizeof(float);
+                const uint64_t s_bytes = (uint64_t)sb->n_sub_total * sizeof(float);
+                e->steer_gpu.sub_in = ds4_gpu_tensor_alloc(v_bytes);
+                e->steer_gpu.sub_out = ds4_gpu_tensor_alloc(v_bytes);
+                e->steer_gpu.sub_scale = ds4_gpu_tensor_alloc(s_bytes);
+                up_ok = e->steer_gpu.sub_in && e->steer_gpu.sub_out && e->steer_gpu.sub_scale &&
+                        ds4_gpu_tensor_write(e->steer_gpu.sub_in, 0, sb->sub_in, v_bytes) != 0 &&
+                        ds4_gpu_tensor_write(e->steer_gpu.sub_out, 0, sb->sub_out, v_bytes) != 0 &&
+                        ds4_gpu_tensor_write(e->steer_gpu.sub_scale, 0, sb->sub_scale, s_bytes) != 0;
+            }
+            if (up_ok && sb->n_cast_total > 0u) {
+                const uint64_t v_bytes = (uint64_t)sb->n_cast_total * D * sizeof(float);
+                const uint64_t p_bytes = (uint64_t)sb->n_cast_total * 4ull * sizeof(float);
+                const uint32_t zeros[4] = { 0u, 0u, 0u, 0u };
+                e->steer_gpu.cast_gate = ds4_gpu_tensor_alloc(v_bytes);
+                e->steer_gpu.cast_add = ds4_gpu_tensor_alloc(v_bytes);
+                e->steer_gpu.cast_params = ds4_gpu_tensor_alloc(p_bytes);
+                e->steer_gpu.stats = ds4_gpu_tensor_alloc(sizeof(zeros));
+                up_ok = e->steer_gpu.cast_gate && e->steer_gpu.cast_add &&
+                        e->steer_gpu.cast_params && e->steer_gpu.stats &&
+                        ds4_gpu_tensor_write(e->steer_gpu.cast_gate, 0, sb->cast_gate, v_bytes) != 0 &&
+                        ds4_gpu_tensor_write(e->steer_gpu.cast_add, 0, sb->cast_add, v_bytes) != 0 &&
+                        ds4_gpu_tensor_write(e->steer_gpu.cast_params, 0, sb->cast_params, p_bytes) != 0 &&
+                        ds4_gpu_tensor_write(e->steer_gpu.stats, 0, zeros, sizeof(zeros)) != 0;
+            }
+            if (!up_ok) {
+                fprintf(stderr, "ds4: failed to upload stackable steering buffers to GPU\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            uint32_t n_attn_layers = 0, n_ffn_layers = 0;
+            for (uint32_t l = 0; l < sb->n_layers; l++) {
+                if (sb->layer_has_attn[l]) n_attn_layers++;
+                if (sb->layer_has_ffn[l]) n_ffn_layers++;
+            }
+            fprintf(stderr,
+                    "ds4: stackable steering enabled (specs=%u, stages=%u, attn_layers=%u, "
+                    "ffn_layers=%u, sub=%u, cast=%u, vram=%.2f MiB)\n",
+                    sb->n_specs, sb->n_stages, n_attn_layers, n_ffn_layers,
+                    sb->n_sub_total, sb->n_cast_total,
+                    (double)sb->total_host_bytes / (1024.0 * 1024.0));
         }
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
@@ -76581,10 +76725,20 @@ void ds4_engine_close(ds4_engine *e) {
         metal_graph_free_prefill_workspace(&e->shared_prefill_workspace);
         e->shared_prefill_workspace_ready = false;
     }
+    ds4_gpu_tensor_free(e->steer_gpu.sub_in);
+    ds4_gpu_tensor_free(e->steer_gpu.sub_out);
+    ds4_gpu_tensor_free(e->steer_gpu.sub_scale);
+    ds4_gpu_tensor_free(e->steer_gpu.cast_gate);
+    ds4_gpu_tensor_free(e->steer_gpu.cast_add);
+    ds4_gpu_tensor_free(e->steer_gpu.cast_params);
+    ds4_gpu_tensor_free(e->steer_gpu.stats);
+    memset(&e->steer_gpu, 0, sizeof(e->steer_gpu));
     ds4_gpu_cleanup();
 #endif
     ds4_ssd_memory_lock_release(&e->simulated_memory);
     ds4_release_instance_lock();
+    ds4_steer_bank_free(e->steer_bank);
+    e->steer_bank = NULL;
     free(e->directional_steering_dirs);
     free(e->directional_steering_file);
     free(e->model_path);
@@ -76881,6 +77035,10 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
                     "ds4: shared Qwen3.8 session transients: cap=%u, %.2f GiB once; "
                     "each further session costs its caches only\n",
                     cap_tokens, (double)arena / (1024.0 * 1024.0 * 1024.0));
+        }
+        qwen4_attach_engine_steer(&s->qwen4_graph, e);
+        if (e->qwen4_shared_workspace) {
+            qwen4_attach_engine_steer(e->qwen4_shared_workspace, e);
         }
         s->qwen4_graph.ssd_streaming = e->ssd_streaming;
         qwen4_graph_reset(&s->qwen4_graph);
@@ -82898,12 +83056,14 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
                 : qwen4_batch_attention(count, rowg, g, m, l, il, T);
         }
         QWEN4_BATCH_PROF(ds4_qwen4_layer_is_linear(il) ? 3 : 4);
+        if (ok) ok = qwen4_graph_apply_steering_attn(g, il, T);
         if (ok) ok = ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, T,
                                                      DS4_N_EMBD, DS4_N_HC) != 0;
         if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_ffn_norm, l->hc_ffn_down,
                                         l->hc_ffn_up, l->hc_ffn_inject, T);
         QWEN4_BATCH_PROF(5);
         if (ok) ok = qwen4_graph_moe(g, m, l, il, T);
+        if (ok) ok = qwen4_graph_apply_steering_ffn(g, il, T);
         QWEN4_BATCH_PROF(6);
     }
     /* Preserve each trunk stream before another session or predictor reuses
@@ -83118,9 +83278,11 @@ static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_mem
             if (ok) ok = qwen4_batch_attention_entries(arows, T, g, m, l, il) &&
                          qwen4_gemv(g->blk, m, l->attn_output, g->attn_o, T);
         }
+        if (ok) ok = qwen4_graph_apply_steering_attn(g, il, T);
         if (ok) ok = ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, T, DS4_N_EMBD, DS4_N_HC) != 0;
         if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, T);
         if (ok) ok = qwen4_graph_moe(g, m, l, il, T);
+        if (ok) ok = qwen4_graph_apply_steering_ffn(g, il, T);
     }
     for (int i = 0; ok && i < count; i++) {
         ds4_qwen4_gpu_graph *sg = &mem[i].session->qwen4_graph;

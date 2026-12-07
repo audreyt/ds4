@@ -51204,6 +51204,7 @@ enum {
     QWEN4_K_VIS_ATTENTION,
     QWEN4_K_VIS_BIAS_RESIDUAL,
     QWEN4_K_VIS_BIAS_ACT,
+    QWEN4_K_STEER_STAGE,
     QWEN4_K_COUNT,
 };
 
@@ -51332,6 +51333,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_vis_attention",
     "kernel_qwen4_vis_bias_residual",
     "kernel_qwen4_vis_bias_act",
+    "kernel_qwen4_steer_stage_f32",
 };
 
 typedef struct {
@@ -54502,4 +54504,61 @@ int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *mixed, const ds4_gpu_tensor
     }
     return qwen4_dispatch(QWEN4_K_HC_MIX_ROWS, &args, sizeof(args), b, 3,
                           MTLSizeMake((n_embd + 255) / 256, n_tokens, 1), MTLSizeMake(256, 1, 1), 0);
+}
+
+int ds4_gpu_qwen4_steer_stage_tensor(
+        ds4_gpu_tensor *y,
+        const ds4_gpu_tensor *sub_in,
+        const ds4_gpu_tensor *sub_out,
+        const ds4_gpu_tensor *sub_scale,
+        const ds4_gpu_tensor *cast_gate,
+        const ds4_gpu_tensor *cast_add,
+        const ds4_gpu_tensor *cast_params,
+        ds4_gpu_tensor *stats,
+        uint32_t n_tokens,
+        uint32_t n_embd,
+        uint32_t preserve_norm,
+        uint32_t n_sub,
+        uint32_t n_cast,
+        uint32_t sub_off,
+        uint32_t cast_off) {
+    if (!y || n_tokens == 0 || n_embd == 0 || n_embd > 4096u) return 0;
+    if (n_sub == 0u && n_cast == 0u) return 1;
+    struct {
+        uint32_t n_tokens, n_embd, preserve_norm, n_sub, n_cast, sub_off, cast_off, has_stats;
+    } args = {
+        n_tokens, n_embd, preserve_norm, n_sub, n_cast,
+        sub_off, cast_off, stats ? 1u : 0u
+    };
+    qwen4_bind b[8];
+    if (!qwen4_bind_tensor(&b[0], y, (uint64_t)n_tokens * n_embd * sizeof(float), "steer y")) {
+        return 0;
+    }
+    if (n_sub > 0u) {
+        const uint64_t end_sub = (uint64_t)sub_off + n_sub;
+        if (!qwen4_bind_tensor(&b[1], sub_in, end_sub * n_embd * sizeof(float), "steer sub_in") ||
+            !qwen4_bind_tensor(&b[2], sub_out, end_sub * n_embd * sizeof(float), "steer sub_out") ||
+            !qwen4_bind_tensor(&b[3], sub_scale, end_sub * sizeof(float), "steer sub_scale")) {
+            return 0;
+        }
+    } else {
+        b[1] = b[0]; b[2] = b[0]; b[3] = b[0];
+    }
+    if (n_cast > 0u) {
+        const uint64_t end_cast = (uint64_t)cast_off + n_cast;
+        if (!qwen4_bind_tensor(&b[4], cast_gate, end_cast * n_embd * sizeof(float), "steer cast_gate") ||
+            !qwen4_bind_tensor(&b[5], cast_add, end_cast * n_embd * sizeof(float), "steer cast_add") ||
+            !qwen4_bind_tensor(&b[6], cast_params, end_cast * 4ull * sizeof(float), "steer cast_params")) {
+            return 0;
+        }
+    } else {
+        b[4] = b[0]; b[5] = b[0]; b[6] = b[0];
+    }
+    if (stats) {
+        if (!qwen4_bind_tensor(&b[7], stats, 4ull * sizeof(uint32_t), "steer stats")) return 0;
+    } else {
+        b[7] = b[0];
+    }
+    return qwen4_dispatch(QWEN4_K_STEER_STAGE, &args, sizeof(args), b, 8,
+                          MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1), 0);
 }

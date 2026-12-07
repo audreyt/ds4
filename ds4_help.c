@@ -232,6 +232,7 @@ static void print_sampling(FILE *fp, const help_colors *c, bool full, ds4_help_t
 
 static void print_steering(FILE *fp, const help_colors *c) {
     title(fp, c, "Directional Steering");
+    opt(fp, c, "--steer SPEC", "Repeatable stackable steer_v1/steer_v2 CAST or .f32 spec (FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=AL,tau_shift=TS]), or $DS4_STEER (';'-separated).");
     opt(fp, c, "--dir-steering-file FILE", "Load one f32 direction vector per layer.");
     opt(fp, c, "--dir-steering-ffn F", "Apply steering after FFN outputs. Default with file: 1");
     opt(fp, c, "--dir-steering-attn F", "Apply steering after attention outputs. Default: 0");

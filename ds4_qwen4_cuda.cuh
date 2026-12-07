@@ -2435,3 +2435,189 @@ extern "C" int ds4_gpu_qwen4_attn_decode_tensor(ds4_gpu_tensor *out, const ds4_g
         (const float *)partial->ptr, (const float *)gate->ptr, H, D, splits);
     return launched();
 }
+
+namespace qwen4_cuda {
+
+__device__ __forceinline__ float steer_block_sum(float v, float *sh_red) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned wid = threadIdx.x >> 5;
+    for (unsigned off = 16u; off > 0u; off >>= 1u) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    if (lane == 0u) sh_red[wid] = v;
+    __syncthreads();
+    float tot = 0.0f;
+    for (unsigned w = 0u; w < 8u; w++) tot += sh_red[w];
+    __syncthreads();
+    return tot;
+}
+
+__global__ void steer_stage(
+        float *y,
+        const float *sub_in,
+        const float *sub_out,
+        const float *sub_scale,
+        const float *cast_gate,
+        const float *cast_add,
+        const float4 *cast_params,
+        uint32_t *stats,
+        uint32_t T,
+        uint32_t D,
+        uint32_t preserve_norm,
+        uint32_t n_sub,
+        uint32_t n_cast,
+        uint32_t sub_off,
+        uint32_t cast_off) {
+    const uint32_t tok = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (tok >= T || D == 0u || D > 4096u) return;
+
+    __shared__ float sh_red[8];
+    float *y_row = y + (uint64_t)tok * D;
+
+    float y_orig[16];
+    float y_out[16];
+    for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+        const float v = y_row[d];
+        y_orig[c] = v;
+        y_out[c] = v;
+    }
+
+    float norm_before = 0.0f;
+    if (preserve_norm != 0u || n_cast > 0u) {
+        float ss = 0.0f;
+        for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+            const float v = y_orig[c];
+            ss = __fmaf_rn(v, v, ss);
+        }
+        norm_before = __fsqrt_rn(steer_block_sum(ss, sh_red));
+    }
+
+    bool any_edit = false;
+    for (uint32_t k = 0u; k < n_sub; k++) {
+        const uint32_t s_idx = sub_off + k;
+        const float sc = sub_scale[s_idx];
+        if (sc == 0.0f) continue;
+        const float *iv = sub_in + (uint64_t)s_idx * D;
+        const float *ov = sub_out + (uint64_t)s_idx * D;
+        float dot_part = 0.0f;
+        for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+            dot_part = __fmaf_rn(iv[d], y_orig[c], dot_part);
+        }
+        const float ck = steer_block_sum(dot_part, sh_red);
+        const float wk = sc * ck;
+        if (wk != 0.0f) {
+            any_edit = true;
+            for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+                y_out[c] = __fmaf_rn(-wk, ov[d], y_out[c]);
+            }
+        }
+    }
+
+    for (uint32_t m = 0u; m < n_cast; m++) {
+        const uint32_t m_idx = cast_off + m;
+        const float4 prm = cast_params[m_idx];
+        const float tau = prm.x;
+        const float cap = prm.y;
+        const float al  = prm.z;
+        if (al == 0.0f || cap <= 0.0f) continue;
+        const float *gv = cast_gate + (uint64_t)m_idx * D;
+        const float *av = cast_add + (uint64_t)m_idx * D;
+        float gdot = 0.0f;
+        for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+            gdot = __fmaf_rn(gv[d], y_orig[c], gdot);
+        }
+        const float gsum = steer_block_sum(gdot, sh_red);
+        const float cos_val = (norm_before > 1e-8f) ? __fdiv_rn(gsum, norm_before) : 0.0f;
+        if (stats && tid == 0u) {
+            const unsigned old_lo = atomicAdd(stats + 2, 1u);
+            if (old_lo == 0xffffffffu) atomicAdd(stats + 3, 1u);
+        }
+        const float excess = cos_val - tau;
+        if (excess > 0.0f) {
+            const float clamped = fminf(excess, cap);
+            const float coeff = al * clamped;
+            if (coeff != 0.0f) {
+                any_edit = true;
+                if (stats && tid == 0u) {
+                    const unsigned old_lo = atomicAdd(stats + 0, 1u);
+                    if (old_lo == 0xffffffffu) atomicAdd(stats + 1, 1u);
+                }
+                for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+                    y_out[c] = __fmaf_rn(coeff, av[d], y_out[c]);
+                }
+            }
+        }
+    }
+
+    if (!any_edit) return;
+
+    if (preserve_norm != 0u) {
+        float ss_after = 0.0f;
+        for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+            const float v = y_out[c];
+            ss_after = __fmaf_rn(v, v, ss_after);
+        }
+        const float norm_after = __fsqrt_rn(steer_block_sum(ss_after, sh_red));
+        if (norm_after > 1e-8f) {
+            const float ratio = __fdiv_rn(norm_before, norm_after);
+            for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+                y_out[c] *= ratio;
+            }
+        }
+    }
+
+    for (uint32_t c = 0u, d = tid; d < D; c++, d += 256u) {
+        y_row[d] = y_out[c];
+    }
+}
+
+} // namespace qwen4_cuda
+
+extern "C" int ds4_gpu_qwen4_steer_stage_tensor(
+        ds4_gpu_tensor *y,
+        const ds4_gpu_tensor *sub_in,
+        const ds4_gpu_tensor *sub_out,
+        const ds4_gpu_tensor *sub_scale,
+        const ds4_gpu_tensor *cast_gate,
+        const ds4_gpu_tensor *cast_add,
+        const ds4_gpu_tensor *cast_params,
+        ds4_gpu_tensor *stats,
+        uint32_t n_tokens,
+        uint32_t n_embd,
+        uint32_t preserve_norm,
+        uint32_t n_sub,
+        uint32_t n_cast,
+        uint32_t sub_off,
+        uint32_t cast_off) {
+    using namespace qwen4_cuda;
+    if (!y || !n_tokens || !n_embd || n_embd > 4096u ||
+        !tensor(y, (uint64_t)n_tokens * n_embd * sizeof(float))) return 0;
+    if (n_sub > 0u) {
+        const uint64_t end_sub = (uint64_t)sub_off + n_sub;
+        if (!tensor(sub_in, end_sub * n_embd * sizeof(float)) ||
+            !tensor(sub_out, end_sub * n_embd * sizeof(float)) ||
+            !tensor(sub_scale, end_sub * sizeof(float))) return 0;
+    }
+    if (n_cast > 0u) {
+        const uint64_t end_cast = (uint64_t)cast_off + n_cast;
+        if (!tensor(cast_gate, end_cast * n_embd * sizeof(float)) ||
+            !tensor(cast_add, end_cast * n_embd * sizeof(float)) ||
+            !tensor(cast_params, end_cast * 4ull * sizeof(float))) return 0;
+    }
+    if (stats && !tensor(stats, 4ull * sizeof(uint32_t))) return 0;
+    if (n_sub == 0u && n_cast == 0u) return 1;
+    steer_stage<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
+        (float *)y->ptr,
+        n_sub ? (const float *)sub_in->ptr : NULL,
+        n_sub ? (const float *)sub_out->ptr : NULL,
+        n_sub ? (const float *)sub_scale->ptr : NULL,
+        n_cast ? (const float *)cast_gate->ptr : NULL,
+        n_cast ? (const float *)cast_add->ptr : NULL,
+        n_cast ? (const float4 *)cast_params->ptr : NULL,
+        stats ? (uint32_t *)stats->ptr : NULL,
+        n_tokens, n_embd,
+        preserve_norm, n_sub, n_cast,
+        sub_off, cast_off);
+    return launched();
+}
