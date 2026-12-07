@@ -4,8 +4,9 @@
 Reads an existing `qwen4exp` GGUF (such as `Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf`)
 and writes a compact, 64 KiB-aligned GGUF with zero external library deps:
 
-  - `per_layer_token_embd.weight`: always preserved verbatim in BF16 and
-    placed LAST so runtime pread streaming uses zero resident GPU RAM.
+  - `per_layer_token_embd.weight`: copied verbatim in BF16 or quantized via
+    `--ngram {bf16,q8_0,q4_0}`, always placed LAST so runtime pread
+    streaming uses zero resident GPU RAM.
   - Non-BF16 tensors (F32 norms/biases/routers, Q4_K/MXFP4/Q2_K/IQ2_XXS
     routed experts) and 1D/conv tensors (`ssm_conv1d.weight`,
     `ple_conv1d.weight`, `dim0 % 32 != 0`): always copied verbatim.
@@ -66,6 +67,9 @@ CHUNK_BYTES = 64 * 1024 * 1024
 QUANT_ROWS_CHUNK = 4096
 
 
+NGRAM_QUANT_ROWS_CHUNK = 65536
+
+
 def align_up(n: int, step: int) -> int:
     return (n + step - 1) // step * step
 
@@ -99,8 +103,14 @@ def type_label(ttype: int) -> str:
     }.get(ttype, f"T{ttype}")
 
 
-def choose_target_type(name: str, orig_type: int, dims: list[int], dense_t: int, head_t: int) -> int:
-    if orig_type != T_BF16 or name == NGRAM_NAME or name.endswith(CONV_NAMES):
+def choose_target_type(
+    name: str, orig_type: int, dims: list[int], dense_t: int, head_t: int, ngram_t: int
+) -> int:
+    if name == NGRAM_NAME:
+        if orig_type == T_BF16 and len(dims) == 2 and (dims[0] % 32) == 0:
+            return ngram_t
+        return orig_type
+    if orig_type != T_BF16 or name.endswith(CONV_NAMES):
         return orig_type
     if len(dims) != 2 or (dims[0] % 32) != 0:
         return orig_type
@@ -196,8 +206,8 @@ def verify_gguf(path: Path, expected_align: int | None = None) -> int:
             if r.data_start + off + nb > file_size:
                 raise ValueError(f"{path}: tensor {name} exceeds file size {file_size}")
             if name == NGRAM_NAME:
-                if tt != T_BF16:
-                    raise ValueError(f"{path}: {NGRAM_NAME} type {tt} != BF16")
+                if tt not in (T_BF16, T_Q8_0, T_Q4_0):
+                    raise ValueError(f"{path}: {NGRAM_NAME} type {tt} not in BF16/Q8_0/Q4_0")
                 streamed_bytes += nb
             else:
                 resident_bytes += nb
@@ -227,6 +237,7 @@ def repack(args: argparse.Namespace) -> None:
 
     dense_t = type_from_name(args.dense)
     head_t = type_from_name(args.head)
+    ngram_t = type_from_name(args.ngram)
     model = Reader(str(args.input))
     try:
         arch = model.kv.get("general.architecture")
@@ -237,8 +248,9 @@ def repack(args: argparse.Namespace) -> None:
         meta["general.alignment"] = (4, args.alignment)
         meta["ds4.qwen4.compact_dense"] = (8, args.dense)
         meta["ds4.qwen4.compact_head"] = (8, args.head)
-        if args.dense == "q8_0":
-            meta["general.file_type"] = (4, 7)
+        meta["ds4.qwen4.compact_ngram"] = (8, args.ngram)
+        if args.dense in ("q8_0", "q4_0"):
+            meta["general.file_type"] = (4, 7 if args.dense == "q8_0" else 2)
 
         ordered_names = [n for n in model.tensors if n != NGRAM_NAME]
         if NGRAM_NAME in model.tensors:
@@ -257,7 +269,7 @@ def repack(args: argparse.Namespace) -> None:
 
         for name in ordered_names:
             orig_t, dims, orig_off = model.tensors[name]
-            tgt_t = choose_target_type(name, orig_t, dims, dense_t, head_t)
+            tgt_t = choose_target_type(name, orig_t, dims, dense_t, head_t, ngram_t)
             n_elems = math.prod(dims)
             orig_nb = tensor_nbytes(orig_t, n_elems)
             tgt_nb = tensor_nbytes(tgt_t, n_elems)
@@ -284,7 +296,7 @@ def repack(args: argparse.Namespace) -> None:
         expected_size = data_start + pos
         print(
             f"Repacking {args.input} -> {dest}\n"
-            f"  dense={args.dense} head={args.head} align={args.alignment} "
+            f"  dense={args.dense} head={args.head} ngram={args.ngram} align={args.alignment} "
             f"quantized_tensors={n_quantized}/{len(plan)}\n"
             f"  resident={dst_resident / (1024**3):.2f} GiB "
             f"streamed={dst_streamed / (1024**3):.2f} GiB "
@@ -318,9 +330,12 @@ def repack(args: argparse.Namespace) -> None:
                 else:
                     cols, rows = int(dims[0]), int(dims[1])
                     in_row_bytes = cols * 2
+                    row_chunk = NGRAM_QUANT_ROWS_CHUNK if name == NGRAM_NAME else QUANT_ROWS_CHUNK
+                    report_step = 2 * 1024 * 1024 * 1024
+                    next_report = cur + report_step
                     tasks = []
-                    for r0 in range(0, rows, QUANT_ROWS_CHUNK):
-                        rc = min(QUANT_ROWS_CHUNK, rows - r0)
+                    for r0 in range(0, rows, row_chunk):
+                        rc = min(row_chunk, rows - r0)
                         raw = os.pread(fd, rc * in_row_bytes, src_off + r0 * in_row_bytes)
                         if len(raw) != rc * in_row_bytes:
                             raise EOFError(f"{name} at row {r0}")
@@ -330,6 +345,10 @@ def repack(args: argparse.Namespace) -> None:
                                 out.write(blob)
                                 cur += len(blob)
                             tasks.clear()
+                            if name == NGRAM_NAME and cur >= next_report:
+                                pct = (r0 + rc) * 100.0 / rows
+                                print(f"    {name}: {pct:.1f}% ({(cur - target_off) / (1024**3):.2f} GiB)", flush=True)
+                                next_report = cur + report_step
                     if tasks:
                         for blob in pool.map(lambda a: quantize_bf16_bytes(*a), tasks):
                             out.write(blob)
@@ -359,6 +378,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, help="Output compact GGUF path")
     parser.add_argument("--dense", choices=["q8_0", "q4_0"], default="q8_0")
     parser.add_argument("--head", choices=["q8_0", "bf16", "q4_0"], default="q8_0")
+    parser.add_argument("--ngram", choices=["bf16", "q8_0", "q4_0"], default="bf16")
     parser.add_argument("--alignment", type=int, default=65536)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--verify-only", action="store_true", help="Verify --input GGUF alignment/layout only")

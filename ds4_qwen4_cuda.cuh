@@ -1186,6 +1186,34 @@ __global__ void matvec_q8_pair(float *o0, float *o1, const char *w0, const char 
     if (!lane) out[row] = v;
 }
 
+__global__ void matvec_q4_0_pair(float *o0, float *o1, const char *w0, const char *w1,
+        const float *x, unsigned K, unsigned M0, unsigned M1, uint64_t stride) {
+    const unsigned gw = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const unsigned lane = threadIdx.x & 31u;
+    if (gw >= M0 + M1) return;
+    const bool second = gw >= M0;
+    const unsigned row = second ? (gw - M0) : gw;
+    const char *wr = (second ? w1 : w0) + (uint64_t)row * stride;
+    float *out = second ? o1 : o0;
+    const unsigned ix = lane >> 3, it = lane & 7u, nb = K >> 5;
+    float acc = 0.0f;
+    for (unsigned ib = ix; ib < nb; ib += 4u) {
+        const uint8_t *b = (const uint8_t *)wr + (uint64_t)ib * 18u;
+        const float scale = __half2float(*(const __half *)b);
+        const unsigned q01 = *(const uint16_t *)(b + 2u + it * 2u);
+        const float q0 = (float)(int)(q01 & 0xFu) - 8.0f;
+        const float q1 = (float)(int)((q01 >> 8) & 0xFu) - 8.0f;
+        const float q16 = (float)(int)((q01 >> 4) & 0xFu) - 8.0f;
+        const float q17 = (float)(int)(q01 >> 12) - 8.0f;
+        const unsigned off = (ib << 5) + (it << 1);
+        const float2 ya = *(const float2 *)(x + off);
+        const float2 yb = *(const float2 *)(x + off + 16u);
+        acc += scale * ((q0 * ya.x + q1 * ya.y) + (q16 * yb.x + q17 * yb.y));
+    }
+    const float v = sum(acc);
+    if (!lane) out[row] = v;
+}
+
 template<unsigned ROWS>
 __global__ void matvec_q4_0(float *out, const char *w, const float *x,
         unsigned T, unsigned K, unsigned M, uint64_t stride) {
@@ -1408,32 +1436,33 @@ __global__ void dense_rescale2(float *out, const float *xs, const float *ws,
     }
 }
 
-static int dense_q8_blas(float *out, const float *x, const char *w,
+template<unsigned TYPE>
+static int dense_quant_blas(float *out, const float *x, const char *w,
         unsigned T, unsigned K, unsigned M) {
     const unsigned bound = (unsigned)std::max(UINT64_C(1),(UINT64_C(32)<<20)/((uint64_t)K*4));
     const unsigned tile = std::min(M,bound >= 64 ? bound/64*64 : bound);
     const uint64_t xn = (uint64_t)T*K, wn = (uint64_t)tile*K;
-    __half *xh = (__half *)cuda_tmp_alloc((xn+wn+T+tile)*4,"Qwen Q8 projection scratch");
+    __half *xh = (__half *)cuda_tmp_alloc((xn+wn+T+tile)*4,"Qwen quant projection scratch");
     if (!xh) return 0;
     __half *xl = xh+xn, *wh = xl+xn, *wl = wh+wn;
     float *xs = (float *)(wl+wn), *ws = xs+T;
     pack_half_components<0><<<T,256,0,cuda_decode_stream()>>>(xs,xh,xl,(const char *)x,K,(uint64_t)K*4);
     if (!launched()) return 0;
     const float zero = 0, one = 1, low = 0x1p-12f;
-    const uint64_t rb = row_bytes(8,K);
+    const uint64_t rb = row_bytes(TYPE,K);
     for (unsigned r = 0; r < M; r += tile) {
         const unsigned n = std::min(tile,M-r);
-        pack_half_components<8><<<n,256,0,cuda_decode_stream()>>>(ws,wh,wl,w+(uint64_t)r*rb,K,rb);
+        pack_half_components<TYPE><<<n,256,0,cuda_decode_stream()>>>(ws,wh,wl,w+(uint64_t)r*rb,K,rb);
         if (!launched()) return 0;
         if (!cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
                 n,T,K,&low,wl,CUDA_R_16F,K,xh,CUDA_R_16F,K,&zero,out+r,CUDA_R_32F,M,
-                CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen Q8 weight residual") ||
+                CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen quant weight residual") ||
             !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
                 n,T,K,&low,wh,CUDA_R_16F,K,xl,CUDA_R_16F,K,&one,out+r,CUDA_R_32F,M,
-                CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen Q8 input residual") ||
+                CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen quant input residual") ||
             !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
                 n,T,K,&one,wh,CUDA_R_16F,K,xh,CUDA_R_16F,K,&one,out+r,CUDA_R_32F,M,
-                CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen Q8 leading product")) return 0;
+                CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen quant leading product")) return 0;
         dense_rescale2<<<((uint64_t)n*T+255)/256,256,0,cuda_decode_stream()>>>(out+r,xs,ws,n,T,M);
         if (!launched()) return 0;
     }
@@ -2198,9 +2227,10 @@ extern "C" int ds4_gpu_qwen4_dense_mm_tensor(ds4_gpu_tensor *out, const ds4_gpu_
     if (type == 1 && T >= 32 && T <= INT_MAX && K <= INT_MAX && M <= INT_MAX &&
         g_cublas_ready && !g_quality_mode && !getenv("DS4_CUDA_NO_TF32"))
         return dense_f16_blas((float *)out->ptr,(const float *)x->ptr,(const __half *)w,T,K,M);
-    if (type == 8 && T >= 32 && T <= INT_MAX && K <= INT_MAX && M <= INT_MAX &&
+    if ((type == 8 || type == 2) && T >= 32 && T <= INT_MAX && K <= INT_MAX && M <= INT_MAX &&
         g_cublas_ready && !g_quality_mode && !getenv("DS4_CUDA_NO_TF32"))
-        return dense_q8_blas((float *)out->ptr,(const float *)x->ptr,w,T,K,M);
+        return type == 8 ? dense_quant_blas<8>((float *)out->ptr,(const float *)x->ptr,w,T,K,M)
+                         : dense_quant_blas<2>((float *)out->ptr,(const float *)x->ptr,w,T,K,M);
     if (g_cublas_ready && T >= 32 && K <= INT_MAX && M <= INT_MAX && T <= INT_MAX)
         return dense_blas((float *)out->ptr,(const float *)x->ptr,w,type,T,K,M);
     return matrix_dispatch((float *)out->ptr, (const float *)x->ptr, w, NULL, NULL, NULL,
@@ -2254,6 +2284,27 @@ extern "C" int ds4_gpu_qwen4_q8_pair_tensor(ds4_gpu_tensor *o0, ds4_gpu_tensor *
     }
     return ds4_gpu_qwen4_matmul_q8_0_tensor(o0, map, size, w0, K, M0, x, T) &&
            ds4_gpu_qwen4_matmul_q8_0_tensor(o1, map, size, w1, K, M1, x, T);
+}
+
+extern "C" int ds4_gpu_qwen4_q4_0_pair_tensor(ds4_gpu_tensor *o0, ds4_gpu_tensor *o1,
+        const void *map, uint64_t size, uint64_t w0, uint64_t w1, uint64_t K,
+        uint64_t M0, uint64_t M1, const ds4_gpu_tensor *x, uint64_t T) {
+    using namespace qwen4_cuda;
+    if ((M0 & 1) || (M1 & 1) || !T || !K || !M0 || !M1 || K > UINT_MAX || M0 > UINT_MAX || M1 > UINT_MAX || T > UINT_MAX) return 0;
+    if (T == 1 && (K % 32u) == 0u && !((uintptr_t)x->ptr & 7u) &&
+        tensor(o0, M0 * sizeof(float)) && tensor(o1, M1 * sizeof(float)) && tensor(x, K * sizeof(float))) {
+        const uint64_t stride = row_bytes(2u, K);
+        const char *p0 = stride ? weight(map, size, w0, stride * M0) : NULL;
+        const char *p1 = stride ? weight(map, size, w1, stride * M1) : NULL;
+        if (!p0 || !p1) return 0;
+        const uint64_t total_m = M0 + M1;
+        matvec_q4_0_pair<<<(unsigned)((total_m + 3u) / 4u), 128u, 0, cuda_decode_stream()>>>(
+            (float *)o0->ptr, (float *)o1->ptr, p0, p1, (const float *)x->ptr,
+            (unsigned)K, (unsigned)M0, (unsigned)M1, stride);
+        return launched();
+    }
+    return ds4_gpu_qwen4_dense_mm_tensor(o0, x, map, size, w0, 2u, (uint32_t)T, (uint32_t)K, (uint32_t)M0) &&
+           ds4_gpu_qwen4_dense_mm_tensor(o1, x, map, size, w1, 2u, (uint32_t)T, (uint32_t)K, (uint32_t)M1);
 }
 
 extern "C" int ds4_gpu_qwen4_router_topk_tensor(ds4_gpu_tensor *sel, ds4_gpu_tensor *weights,

@@ -2942,6 +2942,21 @@ static void model_unmap_engram(ds4_model *m) {
     m->size = start;
 }
 
+static bool qwen4_ngram_type_ok(uint32_t type, uint64_t dim0) {
+    if (type == DS4_TENSOR_BF16) return dim0 > 0 && dim0 <= 160u;
+    if (type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_Q4_0) {
+        return dim0 > 0 && dim0 <= 160u && (dim0 % 32u) == 0u;
+    }
+    return false;
+}
+
+static uint32_t qwen4_ngram_row_bytes(uint32_t type, uint64_t dim0) {
+    if (type == DS4_TENSOR_BF16) return (uint32_t)dim0 * 2u;
+    if (type == DS4_TENSOR_Q8_0) return (uint32_t)(dim0 / 32u) * 34u;
+    if (type == DS4_TENSOR_Q4_0) return (uint32_t)(dim0 / 32u) * 18u;
+    return 0u;
+}
+
 /* Like V4.1 Engram, the n-gram table must trail the resident weights. This
  * prevents warming or a future whole-model GPU view from faulting it in. */
 static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
@@ -2954,9 +2969,9 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         const ds4_tensor *t = &m->tensors[i];
         if (ds4_streq(t->name, "per_layer_token_embd.weight")) {
-            if (table || t->type != DS4_TENSOR_BF16 || t->ndim != 2 ||
-                !t->dim[0] || t->dim[0] > 160 || !t->dim[1] || t->dim[1] > UINT32_MAX)
-                ds4_die("Qwen requires original BF16 n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
+            if (table || t->ndim != 2 || !qwen4_ngram_type_ok(t->type, t->dim[0]) ||
+                !t->dim[1] || t->dim[1] > UINT32_MAX)
+                ds4_die("Qwen n-grams must be BF16, Q8_0, or Q4_0; repack with gguf-tools/repack_qwen4.py");
             table = t;
         } else {
             if (!t->bytes) ds4_die("unsupported Qwen resident tensor type");
@@ -5809,8 +5824,8 @@ static void weights_validate_qwen4_layout(
         ds4_die("Qwen GGUF lacks its n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
     if (w->ple_embd) {
         const uint32_t t = w->ple_embd->type;
-        if (t != DS4_TENSOR_BF16) {
-            fprintf(stderr, "ds4: n-gram embeddings must use original BF16, got type %u\n", t);
+        if (!qwen4_ngram_type_ok(t, w->ple_embd->dim[0])) {
+            fprintf(stderr, "ds4: n-gram embeddings must use BF16, Q8_0, or Q4_0 (dim0=160), got type %u\n", t);
             exit(1);
         }
         if (w->ple_embd->ndim != 2 || w->ple_embd->dim[0] != DS4_N_PLE_HEAD_DIM ||
@@ -7773,16 +7788,17 @@ static void deepseek4_vision_weights_bind(
 }
 
 /* Qwen3.8 vision: llama.cpp's Qwen3-VL mmproj (clip / qwen3vl_merger).
- * Matmul weights may be f32, f16 or q8_0; everything else is f32. */
+ * Matmul weights may be f32, f16, bf16 or q8_0; everything else is f32. */
 static uint64_t qwen4_vision_dense(const ds4_model *m, const char *name, uint64_t in_dim, uint64_t out_dim,
                                    uint32_t *type) {
     const ds4_tensor *t = required_tensor(m, name);
     uint64_t in = 1;
     for (uint32_t d = 0; d + 1 < t->ndim; d++) in *= t->dim[d];
-    if ((t->type != DS4_TENSOR_F32 && t->type != DS4_TENSOR_F16 && t->type != DS4_TENSOR_Q8_0) ||
+    if ((t->type != DS4_TENSOR_F32 && t->type != DS4_TENSOR_F16 &&
+         t->type != DS4_TENSOR_BF16 && t->type != DS4_TENSOR_Q8_0) ||
         t->ndim < 2 || in != in_dim || t->dim[t->ndim - 1] != out_dim) {
         fprintf(stderr, "ds4: vision tensor %s has type %s/shape [%" PRIu64 " x %" PRIu64 "], expected "
-                "f32|f16|q8_0 [%" PRIu64 " x %" PRIu64 "]\n", name, tensor_type_name(t->type),
+                "f32|f16|bf16|q8_0 [%" PRIu64 " x %" PRIu64 "]\n", name, tensor_type_name(t->type),
                 in, t->ndim ? t->dim[t->ndim - 1] : 0, in_dim, out_dim);
         exit(1);
     }
@@ -7825,7 +7841,7 @@ static void qwen4_vision_weights_bind(ds4_qwen4_vision_weights *w, const ds4_mod
     uint32_t patch_type1 = 0;
     w->patch_w0 = qwen4_vision_dense(m, "v.patch_embd.weight", 3u * P * P, E, &w->patch_type);
     w->patch_w1 = qwen4_vision_dense(m, "v.patch_embd.weight.1", 3u * P * P, E, &patch_type1);
-    if (patch_type1 != w->patch_type || w->patch_type == DS4_TENSOR_Q8_0) ds4_die("vision patch weights must both be f32 or f16");
+    if (patch_type1 != w->patch_type || w->patch_type == DS4_TENSOR_Q8_0) ds4_die("vision patch weights must both be f32, f16 or bf16");
     w->patch_b = deepseek4_vision_required_offset(m, "v.patch_embd.bias", DS4_TENSOR_F32, 1, d_e);
     w->post_ln_w = deepseek4_vision_required_offset(m, "v.post_ln.weight", DS4_TENSOR_F32, 1, d_e);
     w->post_ln_b = deepseek4_vision_required_offset(m, "v.post_ln.bias", DS4_TENSOR_F32, 1, d_e);
@@ -60100,13 +60116,13 @@ static void qwen4_ple_step(int token, int *prev, uint32_t *rows);
 
 static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
     const ds4_tensor *t = m->ngram_tensor;
+    const uint32_t bytes = t ? qwen4_ngram_row_bytes(t->type, t->dim[0]) : 0u;
     if (!t || m->ngram_fd < 0 || !out || row >= t->dim[1] ||
-        t->type != DS4_TENSOR_BF16 || !t->dim[0] || t->dim[0] > 160) {
+        !qwen4_ngram_type_ok(t->type, t->dim[0]) || bytes == 0u || bytes > 320u) {
         errno = EINVAL;
         return false;
     }
     uint8_t disk[320];
-    const uint32_t bytes = (uint32_t)t->dim[0] * 2u;
     const uint64_t row_offset = (uint64_t)row * bytes;
     const uint8_t *raw = disk;
     if (m->ngram_memory) {
@@ -60121,13 +60137,39 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
             done += (uint32_t)n;
         }
     }
-    for (size_t i = 0; i < t->dim[0]; i++) {
-        uint32_t bits = ((uint32_t)raw[2*i] | ((uint32_t)raw[2*i+1] << 8)) << 16;
-        if ((bits & 0x7f800000u) == 0x7f800000u) {
-            errno = EDOM;
-            return false;
+    if (t->type == DS4_TENSOR_BF16) {
+        for (size_t i = 0; i < t->dim[0]; i++) {
+            uint32_t bits = ((uint32_t)raw[2*i] | ((uint32_t)raw[2*i+1] << 8)) << 16;
+            if ((bits & 0x7f800000u) == 0x7f800000u) {
+                errno = EDOM;
+                return false;
+            }
+            memcpy(out + i, &bits, sizeof(bits));
         }
-        memcpy(out + i, &bits, sizeof(bits));
+    } else if (t->type == DS4_TENSOR_Q8_0) {
+        const size_t blocks = (size_t)(t->dim[0] / 32u);
+        for (size_t b = 0; b < blocks; b++) {
+            const uint8_t *blk = raw + b * 34u;
+            uint16_t dh;
+            memcpy(&dh, blk, sizeof(dh));
+            const float d = f16_to_f32(dh);
+            if (!isfinite(d)) { errno = EDOM; return false; }
+            const int8_t *qs = (const int8_t *)(blk + 2u);
+            for (size_t j = 0; j < 32u; j++) out[b * 32u + j] = d * (float)qs[j];
+        }
+    } else {
+        const size_t blocks = (size_t)(t->dim[0] / 32u);
+        for (size_t b = 0; b < blocks; b++) {
+            const uint8_t *blk = raw + b * 18u;
+            uint16_t dh;
+            memcpy(&dh, blk, sizeof(dh));
+            const float d = f16_to_f32(dh);
+            if (!isfinite(d)) { errno = EDOM; return false; }
+            for (size_t j = 0; j < 16u; j++) {
+                out[b * 32u + j] = d * ((float)(blk[2u + j] & 0x0fu) - 8.0f);
+                out[b * 32u + 16u + j] = d * ((float)(blk[2u + j] >> 4) - 8.0f);
+            }
+        }
     }
     return true;
 }
@@ -60590,8 +60632,8 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         fprintf(stderr, "ds4: Qwen3.8 GPU graph needs Q8_0/Q4_0/F16/BF16/F32 dense weights\n");
         return false;
     }
-    if (!w->ple_embd || w->ple_embd->type != DS4_TENSOR_BF16) {
-        fprintf(stderr, "ds4: Qwen3.8 requires original BF16 n-grams in the model GGUF\n");
+    if (!w->ple_embd || !qwen4_ngram_type_ok(w->ple_embd->type, w->ple_embd->dim[0])) {
+        fprintf(stderr, "ds4: Qwen3.8 requires BF16, Q8_0, or Q4_0 n-grams in the model GGUF\n");
         return false;
     }
     if (DS4_N_NEXTN_PREDICT != 0) {
@@ -61130,7 +61172,9 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
     const bool f16_batch = !legacy && n_tok > 3u && w->type == DS4_TENSOR_F16 &&
         n_tok <= 64u && (out_dim <= 512u || n_tok > 8u);
     const bool bf16_batch = !legacy && n_tok >= 4u && w->type == DS4_TENSOR_BF16;
-    if (((n_tok > 8u && (w->type == DS4_TENSOR_F32 || w->type == DS4_TENSOR_BF16)) || bf16_batch || f16_batch) &&
+    const bool q4_prefill = !legacy && n_tok >= 4u && w->type == DS4_TENSOR_Q4_0;
+    if (((n_tok > 8u && (w->type == DS4_TENSOR_F32 || w->type == DS4_TENSOR_BF16)) ||
+         bf16_batch || f16_batch || q4_prefill) &&
         (in_dim % 32) == 0) {
         rc = ds4_gpu_qwen4_dense_mm_tensor(out, x, m->map, m->size, w->abs_offset, w->type, n_tok,
                                            (uint32_t)in_dim, (uint32_t)out_dim);
@@ -61140,7 +61184,17 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
     case DS4_TENSOR_Q8_0: rc = ds4_gpu_qwen4_matmul_q8_0_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, n_tok); break;
     case DS4_TENSOR_F16:  rc = ds4_gpu_matmul_f16_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, n_tok); break;
     case DS4_TENSOR_F32:  rc = ds4_gpu_matmul_f32_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, n_tok); break;
-    case DS4_TENSOR_Q4_0: rc = ds4_gpu_matmul_quant_tensor(out, m->map, m->size, w->abs_offset, w->type, in_dim, out_dim, x, n_tok); break;
+    case DS4_TENSOR_Q4_0:
+        if (!legacy && (in_dim % 32) == 0 && n_tok <= UINT32_MAX && in_dim <= UINT32_MAX && out_dim <= UINT32_MAX) {
+            ds4_gpu_tensor *outs[1] = { out };
+            const uint64_t offs[1] = { w->abs_offset };
+            const uint32_t types[1] = { w->type };
+            const uint32_t rows[1] = { (uint32_t)out_dim };
+            rc = ds4_gpu_qwen4_multi_gemv_tensor(x, (uint32_t)n_tok, (uint32_t)in_dim, 1, outs, m->map, m->size, offs, types, rows);
+        } else {
+            rc = ds4_gpu_matmul_quant_tensor(out, m->map, m->size, w->abs_offset, w->type, in_dim, out_dim, x, n_tok);
+        }
+        break;
     case DS4_TENSOR_BF16: {
         ds4_gpu_tensor *outs[1] = { out };
         const uint64_t offs[1] = { w->abs_offset };
@@ -61306,6 +61360,11 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
     if (T == 1u && !g->mtp_R && ds4_gpu_qwen4_decode_fusions_enabled() &&
         l->lin_qkv->type == DS4_TENSOR_Q8_0 && l->lin_gate->type == DS4_TENSOR_Q8_0) {
         paired = ds4_gpu_qwen4_q8_pair_tensor(g->qkv, g->z, m->map, m->size,
+            l->lin_qkv->abs_offset, l->lin_gate->abs_offset, DS4_N_EMBD,
+            l->lin_qkv->dim[1], l->lin_gate->dim[1], g->mixed, T) != 0;
+    } else if (T == 1u && !g->mtp_R &&
+               l->lin_qkv->type == DS4_TENSOR_Q4_0 && l->lin_gate->type == DS4_TENSOR_Q4_0) {
+        paired = ds4_gpu_qwen4_q4_0_pair_tensor(g->qkv, g->z, m->map, m->size,
             l->lin_qkv->abs_offset, l->lin_gate->abs_offset, DS4_N_EMBD,
             l->lin_qkv->dim[1], l->lin_gate->dim[1], g->mixed, T) != 0;
     }
@@ -76866,6 +76925,10 @@ uint64_t ds4_engine_model_bytes(ds4_engine *e) {
 
 bool ds4_engine_has_vision(ds4_engine *e) {
     return e && e->vision_ready;
+}
+
+int ds4_engine_steer_count(const ds4_engine *e) {
+    return (e && e->steer_bank) ? (int)e->steer_bank->n_specs : 0;
 }
 
 void ds4_vision_embedding_free(ds4_vision_embedding *embedding) {

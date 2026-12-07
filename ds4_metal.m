@@ -54147,6 +54147,31 @@ int ds4_gpu_qwen4_mtp_combine_tensor(
                           MTLSizeMake((n + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1), 0);
 }
 
+int ds4_gpu_qwen4_q4_0_pair_tensor(
+        ds4_gpu_tensor       *out0,
+        ds4_gpu_tensor       *out1,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight0_offset,
+        uint64_t              weight1_offset,
+        uint64_t              in_dim,
+        uint64_t              out0_dim,
+        uint64_t              out1_dim,
+        const ds4_gpu_tensor *x,
+        uint64_t              n_tok) {
+    if (!out0 || !out1 || !x || !model_map || n_tok == 0 || n_tok > UINT32_MAX ||
+        in_dim == 0 || in_dim > UINT32_MAX || (in_dim % 32u) != 0 ||
+        out0_dim == 0 || out0_dim > UINT32_MAX || out1_dim == 0 || out1_dim > UINT32_MAX) {
+        return 0;
+    }
+    ds4_gpu_tensor *outs[2] = { out0, out1 };
+    const uint64_t offs[2] = { weight0_offset, weight1_offset };
+    const uint32_t types[2] = { 2u, 2u };
+    const uint32_t rows[2] = { (uint32_t)out0_dim, (uint32_t)out1_dim };
+    return ds4_gpu_qwen4_multi_gemv_tensor(x, (uint32_t)n_tok, (uint32_t)in_dim, 2u, outs,
+                                           model_map, model_size, offs, types, rows);
+}
+
 int ds4_gpu_qwen4_gdn_front_tensor(
         ds4_gpu_tensor *qkv, ds4_gpu_tensor *state, const ds4_gpu_tensor *mixed,
         ds4_gpu_tensor *ga, ds4_gpu_tensor *gb,
@@ -54274,8 +54299,9 @@ int ds4_gpu_qwen4_dense_mm_tensor(
     struct { uint32_t n_tokens, in_dim, out_rows, weight_type, row_bytes, n_split, pad1, pad2; } args =
         { n_tokens, in_dim, out_rows, weight_type, row_bytes, 1, 0, 0 };
     qwen4_bind b[3];
-    if (n_tokens == 0 || row_bytes == 0 || (weight_type != 0u && weight_type != 1u && weight_type != 8u && weight_type != 30u) ||
-        (weight_type == 8u && (in_dim % 32) != 0) || (in_dim % 8) != 0 || out_rows == 0) {
+    if (n_tokens == 0 || row_bytes == 0 ||
+        (weight_type != 0u && weight_type != 1u && weight_type != 2u && weight_type != 8u && weight_type != 30u) ||
+        ((weight_type == 8u || weight_type == 2u) && (in_dim % 32) != 0) || (in_dim % 8) != 0 || out_rows == 0) {
         fprintf(stderr, "ds4: Qwen3.8 dense mm rejected type %u in %u out %u tokens %u\n",
                 weight_type, in_dim, out_rows, n_tokens);
         return 0;

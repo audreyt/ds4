@@ -2959,6 +2959,30 @@ static inline float2 qwen4_q8_pair_dot(device const char *gr, device const char 
     return float2(simd_sum(sumg), simd_sum(sumu));
 }
 
+/* Two Q4_0 projections (or adjacent rows) sharing activation loads and
+ * preserving qwen4_row_dot's lane mapping and summation order. */
+static inline float2 qwen4_q4_0_pair_dot(device const char *gr, device const char *ur,
+                                         device const float *x, uint in_dim, ushort tiisg) {
+    const short ix = tiisg / 8, it = tiisg % 8;
+    const uint nb = in_dim / 32u;
+    float sumg = 0.0f, sumu = 0.0f;
+    for (uint ib = (uint)ix; ib < nb; ib += 4) {
+        device const uchar *bg = (device const uchar *)(gr + (uint64_t)ib * 18);
+        device const uchar *bu = (device const uchar *)(ur + (uint64_t)ib * 18);
+        device const float *y = x + ib * 32 + (uint)it * 2;
+        const float dg = (float)(*(device const half *)bg);
+        const float du = (float)(*(device const half *)bu);
+        const uint g0 = bg[2 + it * 2], g1 = bg[3 + it * 2];
+        const uint u0 = bu[2 + it * 2], u1 = bu[3 + it * 2];
+        const float y0 = y[0], y1 = y[1], y16 = y[16], y17 = y[17];
+        sumg += dg * (y0 * ((float)(g0 & 0xfu) - 8.0f) + y1 * ((float)(g1 & 0xfu) - 8.0f) +
+                      y16 * ((float)(g0 >> 4) - 8.0f) + y17 * ((float)(g1 >> 4) - 8.0f));
+        sumu += du * (y0 * ((float)(u0 & 0xfu) - 8.0f) + y1 * ((float)(u1 & 0xfu) - 8.0f) +
+                      y16 * ((float)(u0 >> 4) - 8.0f) + y17 * ((float)(u1 >> 4) - 8.0f));
+    }
+    return float2(simd_sum(sumg), simd_sum(sumu));
+}
+
 /* --- small multi-output GEMV (rows via the generic row dot) ------------- */
 
 struct ds4_metal_args_qwen4_gemv {
@@ -2993,14 +3017,31 @@ kernel void kernel_qwen4_multi_gemv(
     const uint total = args.out_rows[0] + args.out_rows[1] + args.out_rows[2] + args.out_rows[3];
     device const float *xt = x + (uint64_t)tok * args.in_dim;
     const uint r0 = (tgpig.x * 4 + (uint)sgitg) * 2;
-    if (args.n_out == 1 && args.types[0] == 30 && r0 + 1 < total) {
-        device const ushort *w = (device const ushort *)w0 + (uint64_t)r0 * args.in_dim;
-        const float2 v = qwen4_bf16_rows<true>(w, xt, args.in_dim, tiisg);
-        if (tiisg == 0) {
-            o0[(uint64_t)tok * total + r0] = v.x;
-            o0[(uint64_t)tok * total + r0 + 1] = v.y;
+    if (r0 + 1 < total) {
+        uint i0 = 0, local0 = r0;
+        while (i0 + 1 < args.n_out && local0 >= args.out_rows[i0]) { local0 -= args.out_rows[i0]; i0++; }
+        if (local0 + 1u < args.out_rows[i0]) {
+            const uint tp = args.types[i0];
+            device const char *w = i0 == 0 ? w0 : i0 == 1 ? w1 : i0 == 2 ? w2 : w3;
+            device float *o = i0 == 0 ? o0 : i0 == 1 ? o1 : i0 == 2 ? o2 : o3;
+            if (tp == 30u || tp == 8u || tp == 2u) {
+                float2 v;
+                if (tp == 30u) {
+                    v = qwen4_bf16_rows<true>((device const ushort *)(w + (uint64_t)local0 * args.row_bytes[i0]),
+                                            xt, args.in_dim, tiisg);
+                } else {
+                    device const char *row0 = w + (uint64_t)local0 * args.row_bytes[i0];
+                    device const char *row1 = row0 + args.row_bytes[i0];
+                    v = tp == 8u ? qwen4_q8_pair_dot(row0, row1, xt, args.in_dim, tiisg)
+                                 : qwen4_q4_0_pair_dot(row0, row1, xt, args.in_dim, tiisg);
+                }
+                if (tiisg == 0) {
+                    o[(uint64_t)tok * args.out_rows[i0] + local0] = v.x;
+                    o[(uint64_t)tok * args.out_rows[i0] + local0 + 1u] = v.y;
+                }
+                return;
+            }
         }
-        return;
     }
     for (uint r = r0; r < r0 + 2 && r < total; r++) {
         uint i = 0, local = r;
@@ -3264,6 +3305,8 @@ kernel void kernel_qwen4_moe_mid_q4k(
             const uint64_t off = (uint64_t)r * args.shared_row_bytes;
             const float2 gu = args.shared_type == 8u ?
                 qwen4_q8_pair_dot(sh_gate + off, sh_up + off, xt, args.in_dim, tiisg) :
+                args.shared_type == 2u ?
+                qwen4_q4_0_pair_dot(sh_gate + off, sh_up + off, xt, args.in_dim, tiisg) :
                 float2(qwen4_row_dot(sh_gate + off, xt, args.shared_type, args.in_dim, tiisg),
                        qwen4_row_dot(sh_up + off, xt, args.shared_type, args.in_dim, tiisg));
             if (tiisg == 0) mid[mid_base + r] = qwen4_silu(gu.x) * gu.y;
@@ -5299,8 +5342,8 @@ static inline void qwen4_dm_stage8(device const char *row, uint k0, uint k_end, 
         } else {
             d[0] = d[1] = float4(0.0f);
         }
-    } else if (type == 8) {
-        qwen4_mm_stage8<float>(row, k0 / 32, (k0 % 32) / 8, 8u, dst);
+    } else if (type == 8 || type == 2) {
+        qwen4_mm_stage8<float>(row, k0 / 32, (k0 % 32) / 8, type, dst);
     } else if (type == 1) {
         device const half *w = (device const half *)row + k0;
         for (uint i = 0; i < 8; i++) dst[i] = k0 + i < k_end ? (float)w[i] : 0.0f;

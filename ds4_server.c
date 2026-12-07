@@ -15811,6 +15811,39 @@ static bool server_try_handle_parity_route(server *s, int fd, const http_request
                                     "{\"status\":\"unavailable\"}\n");
         return true;
     }
+    if (!strcmp(hr->method, "GET") && !strcmp(hr->path, "/status")) {
+        bool ready = false;
+        if (s) {
+            pthread_mutex_lock(&s->mu);
+            ready = s->ready && !s->stopping;
+            pthread_mutex_unlock(&s->mu);
+        }
+        const bool loaded = s && s->engine != NULL;
+        const char *model_id = loaded ? server_model_id_from_engine(s->engine) : "";
+        const bool has_vision = loaded && ds4_engine_has_vision(s->engine);
+        const bool has_dflash2 = loaded && ds4_engine_has_dflash2(s->engine);
+        const int steer_count = loaded ? ds4_engine_steer_count(s->engine) : 0;
+        const bool has_opencc = s && s->opencc != NULL;
+        const int max_ctx = s ? s->ctx_size : 0;
+        buf b = {0};
+        buf_puts(&b, "{\"status\":\"ok\",\"loaded\":");
+        buf_puts(&b, loaded ? "true" : "false");
+        buf_puts(&b, ",\"ready\":");
+        buf_puts(&b, ready ? "true" : "false");
+        buf_puts(&b, ",\"model\":");
+        json_escape(&b, model_id);
+        buf_printf(&b,
+            ",\"vision\":%s,"
+            "\"capabilities\":{\"max_context_tokens\":%d,\"dflash2\":%s,\"steer_count\":%d,\"opencc\":%s}}\n",
+            has_vision ? "true" : "false",
+            max_ctx,
+            has_dflash2 ? "true" : "false",
+            steer_count,
+            has_opencc ? "true" : "false");
+        (void)http_response(fd, s ? s->enable_cors : false, 200, "application/json", b.ptr);
+        buf_free(&b);
+        return true;
+    }
     if (!strcmp(hr->method, "POST") && !strcmp(hr->path, "/v1/messages/count_tokens")) {
         request req;
         char err[160] = {0};
@@ -23766,6 +23799,19 @@ static void test_pr2_parity_features(void) {
     resp = read_socket_text(sv[1]);
     TEST_ASSERT(strstr(resp, "200 OK") && strstr(resp, "\"status\":\"ready\""));
     free(resp); close(sv[0]); close(sv[1]);
+
+    /* /status -> 200 with capabilities.max_context_tokens */
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    snprintf(hreq.path, sizeof(hreq.path), "/status");
+    TEST_ASSERT(server_try_handle_parity_route(&hs, sv[0], &hreq));
+    shutdown(sv[0], SHUT_WR);
+    resp = read_socket_text(sv[1]);
+    TEST_ASSERT(strstr(resp, "200 OK") &&
+                strstr(resp, "\"ready\":true") &&
+                strstr(resp, "\"max_context_tokens\":4096") &&
+                strstr(resp, "\"steer_count\":0"));
+    free(resp); close(sv[0]); close(sv[1]);
+    snprintf(hreq.path, sizeof(hreq.path), "/ready");
 
     /* /ready after stopping -> 503 */
     hs.stopping = true;

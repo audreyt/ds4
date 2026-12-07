@@ -5778,6 +5778,101 @@ static void test_pr4_suite(arena_t *a) {
     }
 }
 
+static void test_pr6_suite(arena_t *a) {
+    /* 1. Q4_0 dense_mm across T=1, 2, 8, 33, 64 (decode + batch + prefill) */
+    {
+        const uint32_t ts[] = {1u, 2u, 8u, 33u, 64u};
+        const uint32_t K = 256u, R = 128u;
+        for (uint32_t ti = 0; ti < 5u; ti++) {
+            const uint32_t T = ts[ti];
+            double *sh = NULL;
+            const uint64_t off = arena_q4_0(a, R, K, &sh, 0.05f);
+            float *x = rand_vec((uint64_t)T * K, 1.0f);
+            double *ref = malloc((uint64_t)T * R * sizeof(double));
+            require_ok(ref != NULL, "pr6 q4_0 dense ref");
+            for (uint32_t t = 0; t < T; t++) {
+                for (uint32_t r = 0; r < R; r++) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < K; k++) acc += sh[(uint64_t)r * K + k] * x[(uint64_t)t * K + k];
+                    ref[(uint64_t)t * R + r] = acc;
+                }
+            }
+            ds4_gpu_tensor *gx = upload(x, (uint64_t)T * K);
+            ds4_gpu_tensor *go = upload(NULL, (uint64_t)T * R);
+            require_ok(ds4_gpu_qwen4_dense_mm_tensor(go, gx, a->base, a->size, off, 2u, T, K, R), "pr6 q4_0 dense_mm");
+            char nm[48];
+            snprintf(nm, sizeof(nm), "pr6 q4_0 dense_mm T=%u", T);
+            check_tensor(nm, go, ref, (uint64_t)T * R, 2e-4);
+            ds4_gpu_tensor_free(go); ds4_gpu_tensor_free(gx);
+            free(ref); free(x); free(sh);
+        }
+    }
+
+    /* 2. Q4_0 pair at T=1 and T=8 */
+    {
+        const uint32_t ts[] = {1u, 8u};
+        const uint32_t K = 256u, M0 = 128u, M1 = 64u;
+        for (uint32_t ti = 0; ti < 2u; ti++) {
+            const uint32_t T = ts[ti];
+            double *sh0 = NULL, *sh1 = NULL;
+            const uint64_t off0 = arena_q4_0(a, M0, K, &sh0, 0.05f);
+            const uint64_t off1 = arena_q4_0(a, M1, K, &sh1, 0.05f);
+            float *x = rand_vec((uint64_t)T * K, 1.0f);
+            double *ref0 = malloc((uint64_t)T * M0 * sizeof(double));
+            double *ref1 = malloc((uint64_t)T * M1 * sizeof(double));
+            require_ok(ref0 && ref1, "pr6 q4_0 pair ref");
+            for (uint32_t t = 0; t < T; t++) {
+                for (uint32_t r = 0; r < M0; r++) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < K; k++) acc += sh0[(uint64_t)r * K + k] * x[(uint64_t)t * K + k];
+                    ref0[(uint64_t)t * M0 + r] = acc;
+                }
+                for (uint32_t r = 0; r < M1; r++) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < K; k++) acc += sh1[(uint64_t)r * K + k] * x[(uint64_t)t * K + k];
+                    ref1[(uint64_t)t * M1 + r] = acc;
+                }
+            }
+            ds4_gpu_tensor *gx = upload(x, (uint64_t)T * K);
+            ds4_gpu_tensor *c0 = upload(NULL, (uint64_t)T * M0);
+            ds4_gpu_tensor *c1 = upload(NULL, (uint64_t)T * M1);
+            require_ok(ds4_gpu_begin_commands() &&
+                       ds4_gpu_qwen4_q4_0_pair_tensor(c0, c1, a->base, a->size, off0, off1, K, M0, M1, gx, T) &&
+                       ds4_gpu_end_commands(), "pr6 q4_0_pair");
+            char n0[48], n1[48];
+            snprintf(n0, sizeof(n0), "pr6 q4_0_pair out0 T=%u", T);
+            snprintf(n1, sizeof(n1), "pr6 q4_0_pair out1 T=%u", T);
+            check_tensor(n0, c0, ref0, (uint64_t)T * M0, 2e-4);
+            check_tensor(n1, c1, ref1, (uint64_t)T * M1, 2e-4);
+            free(ref1); free(ref0); free(x); free(sh1); free(sh0);
+            ds4_gpu_tensor_free(c1); ds4_gpu_tensor_free(c0); ds4_gpu_tensor_free(gx);
+        }
+    }
+
+    /* 3. Vision mmproj-BF16 shape K=4304 (mod 32 == 16) with BF16 dense_mm at T=64 */
+    {
+        const uint32_t T = 64u, K = 4304u, M = 1152u;
+        double *sh = NULL;
+        const uint64_t off = arena_bf16(a, (uint64_t)M * K, &sh, 0.05f);
+        float *x = rand_vec((uint64_t)T * K, 0.5f);
+        double *ref = malloc((uint64_t)T * M * sizeof(double));
+        require_ok(ref != NULL, "pr6 vision bf16 ref");
+        for (uint32_t t = 0; t < T; t++) {
+            for (uint32_t r = 0; r < M; r++) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < K; k++) acc += sh[(uint64_t)r * K + k] * x[(uint64_t)t * K + k];
+                ref[(uint64_t)t * M + r] = acc;
+            }
+        }
+        ds4_gpu_tensor *gx = upload(x, (uint64_t)T * K);
+        ds4_gpu_tensor *go = upload(NULL, (uint64_t)T * M);
+        require_ok(ds4_gpu_qwen4_dense_mm_tensor(go, gx, a->base, a->size, off, 30u, T, K, M), "pr6 vision bf16");
+        check_tensor("pr6 vision bf16 K=4304 T=64", go, ref, (uint64_t)T * M, 1e-3);
+        ds4_gpu_tensor_free(go); ds4_gpu_tensor_free(gx);
+        free(ref); free(x); free(sh);
+    }
+}
+
 int main(void) {
     /* A focused path avoids the full suite's large arena and dispatch bench.
      * ONLY accepts 1 (all), iq2, q2 or hc; BENCH=1 adds paired resident timings. */
@@ -5795,8 +5890,9 @@ int main(void) {
 #endif
     const bool run_dfl = getenv("DS4_TEST_QWEN4_DFLASH2_ONLY") != NULL;
     const bool run_pr4 = getenv("DS4_TEST_QWEN4_PR4_ONLY") != NULL;
+    const bool run_pr6 = getenv("DS4_TEST_QWEN4_PR6_ONLY") != NULL;
     arena_t arena;
-    arena.size = (uint64_t)(run_reuse || bench_reuse || run_mtp || run_prep || run_pr4 ? 192u : run_dfl ? 1536u : 1536u) << 20;
+    arena.size = (uint64_t)(run_reuse || bench_reuse || run_mtp || run_prep || run_pr4 || run_pr6 ? 192u : run_dfl ? 1536u : 1536u) << 20;
 #ifdef __APPLE__
     if (run_q8_rows) arena.size = 128ull << 20;
 #endif
@@ -5810,6 +5906,7 @@ int main(void) {
     if (getenv("DS4_TEST_QWEN4_STEER_ONLY")) { test_steer_stage(); ds4_gpu_cleanup(); munmap(arena.base, arena.size); return 0; }
     if (getenv("DS4_TEST_QWEN4_DFLASH2_ONLY")) { test_dflash2_suite(&arena); ds4_gpu_cleanup(); munmap(arena.base, arena.size); printf("all qwen4 dflash2 tests passed\n"); return 0; }
     if (getenv("DS4_TEST_QWEN4_PR4_ONLY")) { test_pr4_suite(&arena); ds4_gpu_cleanup(); munmap(arena.base, arena.size); printf("all qwen4 pr4 tests passed\n"); return 0; }
+    if (run_pr6) { test_pr6_suite(&arena); ds4_gpu_cleanup(); munmap(arena.base, arena.size); printf("all qwen4 pr6 tests passed\n"); return 0; }
 
 #ifdef __APPLE__
     if (run_q8_rows) {
@@ -6075,6 +6172,7 @@ int main(void) {
     test_conv_tiles(&arena);
 #endif
     test_pr4_suite(&arena);
+    test_pr6_suite(&arena);
     printf("all qwen4 kernel tests passed\n");
     return 0;
 }

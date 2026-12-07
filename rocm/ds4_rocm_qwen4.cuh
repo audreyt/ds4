@@ -2013,6 +2013,14 @@ extern "C" int ds4_gpu_qwen4_q8_pair_tensor(ds4_gpu_tensor *o0, ds4_gpu_tensor *
            ds4_gpu_qwen4_matmul_q8_0_tensor(o1, map, size, w1, K, M1, x, T);
 }
 
+extern "C" int ds4_gpu_qwen4_q4_0_pair_tensor(ds4_gpu_tensor *o0, ds4_gpu_tensor *o1,
+        const void *map, uint64_t size, uint64_t w0, uint64_t w1, uint64_t K,
+        uint64_t M0, uint64_t M1, const ds4_gpu_tensor *x, uint64_t T) {
+    if (K > UINT_MAX || M0 > UINT_MAX || M1 > UINT_MAX || T > UINT_MAX) return 0;
+    return ds4_gpu_qwen4_dense_mm_tensor(o0, x, map, size, w0, 2, (uint32_t)T, (uint32_t)K, (uint32_t)M0) &&
+           ds4_gpu_qwen4_dense_mm_tensor(o1, x, map, size, w1, 2, (uint32_t)T, (uint32_t)K, (uint32_t)M1);
+}
+
 extern "C" int ds4_gpu_qwen4_router_topk_tensor(ds4_gpu_tensor *sel, ds4_gpu_tensor *weights,
         const ds4_gpu_tensor *logits, const ds4_gpu_tensor *x, const void *map, uint64_t size,
         uint64_t off, uint32_t type, uint32_t K, ds4_gpu_tensor *sg, uint32_t T, uint32_t NE, uint32_t NS) {
