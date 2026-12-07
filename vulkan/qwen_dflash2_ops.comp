@@ -1,0 +1,151 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* DFlash2 point/norm/gconv ops and conv history advance (256 B SMEM). */
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t dst, src, a, b, c, d;
+    uint mode, p0, p1, p2, p3, p4, p5;
+    float f0;
+} pc;
+
+shared float s_red[64];
+
+uint16_t f32_to_bf16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uint16_t((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
+float bf16_to_f32(uint16_t u) {
+    return uintBitsToFloat(uint(u) << 16);
+}
+
+float wg_sum(float v) {
+    float r = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = r;
+    barrier();
+    float tot = 0.0;
+    for (uint q = 0u; q < gl_NumSubgroups; q++) tot += s_red[q];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        /* capture_tap: p0=slot, p1=src_row_off, p2=dst_row_off, p3=n_rows, p4=hidden */
+        uint c = gl_GlobalInvocationID.x;
+        uint r = gl_WorkGroupID.y;
+        uint H = pc.p4;
+        if (r >= pc.p3 || c >= H) return;
+        float v = F(pc.src).v[(pc.p1 + r) * H + c];
+        U16(pc.dst).v[((pc.p2 + r) * 5u + pc.p0) * H + c] = f32_to_bf16(v);
+    } else if (pc.mode == 1u) {
+        /* capture_tap4: p0=slot, p1=src_row_off, p2=dst_row_off, p3=n_rows, p4=hidden, p5=hc */
+        uint c = gl_GlobalInvocationID.x;
+        uint r = gl_WorkGroupID.y;
+        uint H = pc.p4, hc = pc.p5;
+        if (r >= pc.p3 || c >= H || hc == 0u) return;
+        uint64_t src_off = (uint64_t(pc.p1 + r) * uint64_t(hc) * uint64_t(H) + uint64_t(c)) * 4ul;
+        F base = F(pc.src + src_off);
+        float mean = 0.0;
+        if (hc == 4u) {
+            mean = 0.25 * ((base.v[0] + base.v[H]) + (base.v[2u * H] + base.v[3u * H]));
+        } else {
+            for (uint s = 0u; s < hc; s++) mean += base.v[s * H];
+            mean /= float(hc);
+        }
+        uint64_t dst_off = ((uint64_t(pc.p2 + r) * 5ul + uint64_t(pc.p0)) * uint64_t(H) + uint64_t(c)) * 2ul;
+        U16(pc.dst + dst_off).v[0] = f32_to_bf16(mean);
+    } else if (pc.mode == 2u) {
+        /* rmsnorm_bf16: p0=M, p1=H, f0=eps, a=w_bf16 */
+        uint m = gl_WorkGroupID.x, H = pc.p1;
+        if (m >= pc.p0 || H == 0u) return;
+        F xr = F(pc.src + uint64_t(m) * uint64_t(H) * 4ul);
+        F yr = F(pc.dst + uint64_t(m) * uint64_t(H) * 4ul);
+        U16 w = U16(pc.a);
+        float sq = 0.0;
+        for (uint c = tid; c < H; c += 256u) {
+            float v = xr.v[c];
+            sq = fma(v, v, sq);
+        }
+        float tot = wg_sum(sq);
+        float r = inversesqrt(tot / float(H) + pc.f0);
+        for (uint c = tid; c < H; c += 256u) {
+            yr.v[c] = xr.v[c] * r * bf16_to_f32(w.v[c]);
+        }
+    } else if (pc.mode == 3u) {
+        /* gconv_in: p0=M, p1=H, p2=group_size, a=dyn, b=base_bf16 */
+        uint c = gl_GlobalInvocationID.x;
+        uint m = gl_WorkGroupID.y;
+        uint H = pc.p1, gs = pc.p2;
+        if (m >= pc.p0 || c >= H || gs == 0u) return;
+        uint grp = H / gs;
+        uint dyn_dim = 4u * grp;
+        uint g = c / gs;
+        F dm = F(pc.a + uint64_t(m) * uint64_t(dyn_dim) * 4ul);
+        U16 base = U16(pc.b);
+        F xin = F(pc.src);
+        float v = (bf16_to_f32(base.v[c]) + dm.v[g]) * xin.v[m * H + c];
+        if (m > 0u) {
+            v += (bf16_to_f32(base.v[H + c]) + dm.v[grp + g]) * xin.v[(m - 1u) * H + c];
+        }
+        F(pc.dst).v[m * H + c] = v;
+    } else if (pc.mode == 4u) {
+        /* gconv_res_norm: dst=h_inout, src=x_out, a=y_in, b=dyn, c=base_bf16, d=next_ln_bf16
+         * p0=M, p1=H, p2=group_size, p3=is_final, f0=eps */
+        uint m = gl_WorkGroupID.x, H = pc.p1, gs = pc.p2;
+        if (m >= pc.p0 || H == 0u || gs == 0u) return;
+        uint grp = H / gs;
+        uint dyn_dim = 4u * grp;
+        F dm = F(pc.b + (uint64_t(m) * uint64_t(dyn_dim) + 2u * grp) * 4ul);
+        U16 b1 = U16(pc.c + uint64_t(2u * H) * 2ul);
+        F yin = F(pc.a), hio = F(pc.dst);
+        float sq = 0.0;
+        for (uint c = tid; c < H; c += 256u) {
+            uint g = c / gs;
+            float v = (bf16_to_f32(b1.v[c]) + dm.v[g]) * yin.v[m * H + c];
+            if (m > 0u) {
+                v += (bf16_to_f32(b1.v[H + c]) + dm.v[grp + g]) * yin.v[(m - 1u) * H + c];
+            }
+            float nh = hio.v[m * H + c] + v;
+            hio.v[m * H + c] = nh;
+            sq = fma(nh, nh, sq);
+        }
+        if (pc.p3 != 0u && m == 0u) return;
+        float tot = wg_sum(sq);
+        float r = inversesqrt(tot / float(H) + pc.f0);
+        uint out_m = pc.p3 != 0u ? (m - 1u) : m;
+        F xout = F(pc.src);
+        U16 nln = U16(pc.d);
+        for (uint c = tid; c < H; c += 256u) {
+            xout.v[out_m * H + c] = hio.v[m * H + c] * r * bf16_to_f32(nln.v[c]);
+        }
+    } else if (pc.mode == 5u) {
+        /* hist_advance: dst=hist, src=rows, p0=n_commit, p1=C, p2=H */
+        uint c = gl_GlobalInvocationID.x;
+        uint nc = pc.p0, C = pc.p1, H = pc.p2;
+        if (c >= C || H == 0u || H > 16u || nc == 0u) return;
+        F hist = F(pc.dst), rows = F(pc.src);
+        float out_v[16];
+        if (nc >= H) {
+            uint base = nc - H;
+            for (uint t = 0u; t < H; t++) out_v[t] = rows.v[(base + t) * C + c];
+        } else {
+            uint keep = H - nc;
+            for (uint t = 0u; t < keep; t++) out_v[t] = hist.v[(t + nc) * C + c];
+            for (uint t = keep; t < H; t++) out_v[t] = rows.v[(t - keep) * C + c];
+        }
+        for (uint t = 0u; t < H; t++) hist.v[t * C + c] = out_v[t];
+    }
+}

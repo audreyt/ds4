@@ -40,6 +40,23 @@ layout(push_constant) uniform PC {
 
 shared float ssum[5][4][4];
 
+float q8_dot_scaled(float d, i8vec4 q0, i8vec4 q1, vec4 xa, vec4 xb) {
+    vec4 fq0 = vec4(q0), fq1 = vec4(q1);
+    /* Non-finite d (Inf/NaN) must multiply elementwise so 0 * Inf = NaN matches q8 dequantize. */
+    if ((floatBitsToUint(d) & 0x7f800000u) == 0x7f800000u) {
+        return dot(fq0 * d, xa) + dot(fq1 * d, xb);
+    }
+    return d * (dot(fq0, xa) + dot(fq1, xb));
+}
+
+float q8_dot4_scaled(float d, i8vec4 q, vec4 x) {
+    vec4 fq = vec4(q);
+    if ((floatBitsToUint(d) & 0x7f800000u) == 0x7f800000u) {
+        return dot(fq * d, x);
+    }
+    return d * dot(fq, x);
+}
+
 void main() {
     const uint COOP = MODE_SPEC & 1u;
     const uint TB = (MODE_SPEC >> 1u) != 0u ? (MODE_SPEC >> 1u) : 1u;
@@ -143,7 +160,7 @@ void main() {
                     for (uint r = 0u; r < NR_SG; r++) {
                         float d = float(F16Ref(wrow[r]).v[0]);
                         I8V4Ref qr = I8V4Ref(wrow[r] + qoff);
-                        acc[r] += d * (dot(vec4(qr.v[0]), xa) + dot(vec4(qr.v[1]), xb));
+                        acc[r] += q8_dot_scaled(d, qr.v[0], qr.v[1], xa, xb);
                         wrow[r] += 1088ul;
                     }
                     xi += 256u;
@@ -206,7 +223,7 @@ void main() {
                 for (uint r = 0u; r < NR_SG; r++) {
                     float d = float(F16Ref(wrow[r]).v[0]);
                     I8V4Ref qr = I8V4Ref(wrow[r] + qoff);
-                    acc[r] += d * (dot(vec4(qr.v[0]), xa) + dot(vec4(qr.v[1]), xb));
+                    acc[r] += q8_dot_scaled(d, qr.v[0], qr.v[1], xa, xb);
                     wrow[r] += 272ul;
                 }
                 xi += 64u;
@@ -377,54 +394,54 @@ void main() {
                 vec4 x2a = (TB >= 3u) ? r2x.v[xi] : vec4(0.0);
                 vec4 x3a = (TB >= 4u) ? r3x.v[xi] : vec4(0.0);
                 vec4 x4a = (TB >= 5u) ? r4x.v[xi] : vec4(0.0);
-                vec4 q;
-                q = vec4(I8V4Ref(wp0 + qoff).v[0]);
-                a0.x += d0 * dot(q, x0a); a1.x += d0 * dot(q, x1a);
-                if (TB >= 3u) a2.x += d0 * dot(q, x2a);
-                if (TB >= 4u) a3.x += d0 * dot(q, x3a);
-                if (TB >= 5u) a4.x += d0 * dot(q, x4a);
-                q = vec4(I8V4Ref(wp1 + qoff).v[0]);
-                a0.y += d1 * dot(q, x0a); a1.y += d1 * dot(q, x1a);
-                if (TB >= 3u) a2.y += d1 * dot(q, x2a);
-                if (TB >= 4u) a3.y += d1 * dot(q, x3a);
-                if (TB >= 5u) a4.y += d1 * dot(q, x4a);
-                q = vec4(I8V4Ref(wp2 + qoff).v[0]);
-                a0.z += d2 * dot(q, x0a); a1.z += d2 * dot(q, x1a);
-                if (TB >= 3u) a2.z += d2 * dot(q, x2a);
-                if (TB >= 4u) a3.z += d2 * dot(q, x3a);
-                if (TB >= 5u) a4.z += d2 * dot(q, x4a);
-                q = vec4(I8V4Ref(wp3 + qoff).v[0]);
-                a0.w += d3 * dot(q, x0a); a1.w += d3 * dot(q, x1a);
-                if (TB >= 3u) a2.w += d3 * dot(q, x2a);
-                if (TB >= 4u) a3.w += d3 * dot(q, x3a);
-                if (TB >= 5u) a4.w += d3 * dot(q, x4a);
+                i8vec4 q;
+                q = I8V4Ref(wp0 + qoff).v[0];
+                a0.x += q8_dot4_scaled(d0, q, x0a); a1.x += q8_dot4_scaled(d0, q, x1a);
+                if (TB >= 3u) a2.x += q8_dot4_scaled(d0, q, x2a);
+                if (TB >= 4u) a3.x += q8_dot4_scaled(d0, q, x3a);
+                if (TB >= 5u) a4.x += q8_dot4_scaled(d0, q, x4a);
+                q = I8V4Ref(wp1 + qoff).v[0];
+                a0.y += q8_dot4_scaled(d1, q, x0a); a1.y += q8_dot4_scaled(d1, q, x1a);
+                if (TB >= 3u) a2.y += q8_dot4_scaled(d1, q, x2a);
+                if (TB >= 4u) a3.y += q8_dot4_scaled(d1, q, x3a);
+                if (TB >= 5u) a4.y += q8_dot4_scaled(d1, q, x4a);
+                q = I8V4Ref(wp2 + qoff).v[0];
+                a0.z += q8_dot4_scaled(d2, q, x0a); a1.z += q8_dot4_scaled(d2, q, x1a);
+                if (TB >= 3u) a2.z += q8_dot4_scaled(d2, q, x2a);
+                if (TB >= 4u) a3.z += q8_dot4_scaled(d2, q, x3a);
+                if (TB >= 5u) a4.z += q8_dot4_scaled(d2, q, x4a);
+                q = I8V4Ref(wp3 + qoff).v[0];
+                a0.w += q8_dot4_scaled(d3, q, x0a); a1.w += q8_dot4_scaled(d3, q, x1a);
+                if (TB >= 3u) a2.w += q8_dot4_scaled(d3, q, x2a);
+                if (TB >= 4u) a3.w += q8_dot4_scaled(d3, q, x3a);
+                if (TB >= 5u) a4.w += q8_dot4_scaled(d3, q, x4a);
             }
             {
                 vec4 x0b = r0x.v[xi + 1u], x1b = r1x.v[xi + 1u];
                 vec4 x2b = (TB >= 3u) ? r2x.v[xi + 1u] : vec4(0.0);
                 vec4 x3b = (TB >= 4u) ? r3x.v[xi + 1u] : vec4(0.0);
                 vec4 x4b = (TB >= 5u) ? r4x.v[xi + 1u] : vec4(0.0);
-                vec4 q;
-                q = vec4(I8V4Ref(wp0 + qoff).v[1]);
-                a0.x += d0 * dot(q, x0b); a1.x += d0 * dot(q, x1b);
-                if (TB >= 3u) a2.x += d0 * dot(q, x2b);
-                if (TB >= 4u) a3.x += d0 * dot(q, x3b);
-                if (TB >= 5u) a4.x += d0 * dot(q, x4b);
-                q = vec4(I8V4Ref(wp1 + qoff).v[1]);
-                a0.y += d1 * dot(q, x0b); a1.y += d1 * dot(q, x1b);
-                if (TB >= 3u) a2.y += d1 * dot(q, x2b);
-                if (TB >= 4u) a3.y += d1 * dot(q, x3b);
-                if (TB >= 5u) a4.y += d1 * dot(q, x4b);
-                q = vec4(I8V4Ref(wp2 + qoff).v[1]);
-                a0.z += d2 * dot(q, x0b); a1.z += d2 * dot(q, x1b);
-                if (TB >= 3u) a2.z += d2 * dot(q, x2b);
-                if (TB >= 4u) a3.z += d2 * dot(q, x3b);
-                if (TB >= 5u) a4.z += d2 * dot(q, x4b);
-                q = vec4(I8V4Ref(wp3 + qoff).v[1]);
-                a0.w += d3 * dot(q, x0b); a1.w += d3 * dot(q, x1b);
-                if (TB >= 3u) a2.w += d3 * dot(q, x2b);
-                if (TB >= 4u) a3.w += d3 * dot(q, x3b);
-                if (TB >= 5u) a4.w += d3 * dot(q, x4b);
+                i8vec4 q;
+                q = I8V4Ref(wp0 + qoff).v[1];
+                a0.x += q8_dot4_scaled(d0, q, x0b); a1.x += q8_dot4_scaled(d0, q, x1b);
+                if (TB >= 3u) a2.x += q8_dot4_scaled(d0, q, x2b);
+                if (TB >= 4u) a3.x += q8_dot4_scaled(d0, q, x3b);
+                if (TB >= 5u) a4.x += q8_dot4_scaled(d0, q, x4b);
+                q = I8V4Ref(wp1 + qoff).v[1];
+                a0.y += q8_dot4_scaled(d1, q, x0b); a1.y += q8_dot4_scaled(d1, q, x1b);
+                if (TB >= 3u) a2.y += q8_dot4_scaled(d1, q, x2b);
+                if (TB >= 4u) a3.y += q8_dot4_scaled(d1, q, x3b);
+                if (TB >= 5u) a4.y += q8_dot4_scaled(d1, q, x4b);
+                q = I8V4Ref(wp2 + qoff).v[1];
+                a0.z += q8_dot4_scaled(d2, q, x0b); a1.z += q8_dot4_scaled(d2, q, x1b);
+                if (TB >= 3u) a2.z += q8_dot4_scaled(d2, q, x2b);
+                if (TB >= 4u) a3.z += q8_dot4_scaled(d2, q, x3b);
+                if (TB >= 5u) a4.z += q8_dot4_scaled(d2, q, x4b);
+                q = I8V4Ref(wp3 + qoff).v[1];
+                a0.w += q8_dot4_scaled(d3, q, x0b); a1.w += q8_dot4_scaled(d3, q, x1b);
+                if (TB >= 3u) a2.w += q8_dot4_scaled(d3, q, x2b);
+                if (TB >= 4u) a3.w += q8_dot4_scaled(d3, q, x3b);
+                if (TB >= 5u) a4.w += q8_dot4_scaled(d3, q, x4b);
             }
             wp0 += 272ul; wp1 += 272ul; wp2 += 272ul; wp3 += 272ul;
             xi += 64u;
@@ -488,13 +505,13 @@ void main() {
             for (uint ib = ib0; ib < nblocks; ib += ib_step) {
                 float d = float(F16Ref(wp0).v[0]);
                 I8V4Ref qr = I8V4Ref(wp0 + qoff);
-                vec4 q0 = vec4(qr.v[0]), q1 = vec4(qr.v[1]);
+                i8vec4 q0 = qr.v[0], q1 = qr.v[1];
                 wp0 += w_step;
-                V4Ref r0x = V4Ref(x0); a00 += d * (dot(q0, r0x.v[xi]) + dot(q1, r0x.v[xi + 1u]));
-                V4Ref r1x = V4Ref(x1); a10 += d * (dot(q0, r1x.v[xi]) + dot(q1, r1x.v[xi + 1u]));
-                if (TB >= 3u) { V4Ref r2x = V4Ref(x2); a20 += d * (dot(q0, r2x.v[xi]) + dot(q1, r2x.v[xi + 1u])); }
-                if (TB >= 4u) { V4Ref r3x = V4Ref(x3); a30 += d * (dot(q0, r3x.v[xi]) + dot(q1, r3x.v[xi + 1u])); }
-                if (TB >= 5u) { V4Ref r4x = V4Ref(x4); a40 += d * (dot(q0, r4x.v[xi]) + dot(q1, r4x.v[xi + 1u])); }
+                V4Ref r0x = V4Ref(x0); a00 += q8_dot_scaled(d, q0, q1, r0x.v[xi], r0x.v[xi + 1u]);
+                V4Ref r1x = V4Ref(x1); a10 += q8_dot_scaled(d, q0, q1, r1x.v[xi], r1x.v[xi + 1u]);
+                if (TB >= 3u) { V4Ref r2x = V4Ref(x2); a20 += q8_dot_scaled(d, q0, q1, r2x.v[xi], r2x.v[xi + 1u]); }
+                if (TB >= 4u) { V4Ref r3x = V4Ref(x3); a30 += q8_dot_scaled(d, q0, q1, r3x.v[xi], r3x.v[xi + 1u]); }
+                if (TB >= 5u) { V4Ref r4x = V4Ref(x4); a40 += q8_dot_scaled(d, q0, q1, r4x.v[xi], r4x.v[xi + 1u]); }
                 xi += xi_step;
             }
         } else if (TB == 2u) {
@@ -505,17 +522,17 @@ void main() {
                 {
                     float d = float(F16Ref(wp0).v[0]);
                     I8V4Ref qr = I8V4Ref(wp0 + qoff);
-                    vec4 q0 = vec4(qr.v[0]), q1 = vec4(qr.v[1]);
-                    a00 += d * (dot(q0, x0a) + dot(q1, x0b));
-                    a10 += d * (dot(q0, x1a) + dot(q1, x1b));
+                    i8vec4 q0 = qr.v[0], q1 = qr.v[1];
+                    a00 += q8_dot_scaled(d, q0, q1, x0a, x0b);
+                    a10 += q8_dot_scaled(d, q0, q1, x1a, x1b);
                     wp0 += w_step;
                 }
                 {
                     float d = float(F16Ref(wp1).v[0]);
                     I8V4Ref qr = I8V4Ref(wp1 + qoff);
-                    vec4 q0 = vec4(qr.v[0]), q1 = vec4(qr.v[1]);
-                    a01 += d * (dot(q0, x0a) + dot(q1, x0b));
-                    a11 += d * (dot(q0, x1a) + dot(q1, x1b));
+                    i8vec4 q0 = qr.v[0], q1 = qr.v[1];
+                    a01 += q8_dot_scaled(d, q0, q1, x0a, x0b);
+                    a11 += q8_dot_scaled(d, q0, q1, x1a, x1b);
                     wp1 += w_step;
                 }
                 xi += xi_step;
@@ -528,23 +545,23 @@ void main() {
                 {
                     float d = float(F16Ref(wp0).v[0]);
                     I8V4Ref qr = I8V4Ref(wp0 + qoff);
-                    vec4 q0 = vec4(qr.v[0]), q1 = vec4(qr.v[1]);
-                    a00 += d * (dot(q0, r0x.v[xi]) + dot(q1, r0x.v[xi + 1u]));
-                    a10 += d * (dot(q0, r1x.v[xi]) + dot(q1, r1x.v[xi + 1u]));
-                    a20 += d * (dot(q0, r2x.v[xi]) + dot(q1, r2x.v[xi + 1u]));
-                    if (TB >= 4u) a30 += d * (dot(q0, r3x.v[xi]) + dot(q1, r3x.v[xi + 1u]));
-                    if (TB >= 5u) a40 += d * (dot(q0, r4x.v[xi]) + dot(q1, r4x.v[xi + 1u]));
+                    i8vec4 q0 = qr.v[0], q1 = qr.v[1];
+                    a00 += q8_dot_scaled(d, q0, q1, r0x.v[xi], r0x.v[xi + 1u]);
+                    a10 += q8_dot_scaled(d, q0, q1, r1x.v[xi], r1x.v[xi + 1u]);
+                    a20 += q8_dot_scaled(d, q0, q1, r2x.v[xi], r2x.v[xi + 1u]);
+                    if (TB >= 4u) a30 += q8_dot_scaled(d, q0, q1, r3x.v[xi], r3x.v[xi + 1u]);
+                    if (TB >= 5u) a40 += q8_dot_scaled(d, q0, q1, r4x.v[xi], r4x.v[xi + 1u]);
                     wp0 += w_step;
                 }
                 {
                     float d = float(F16Ref(wp1).v[0]);
                     I8V4Ref qr = I8V4Ref(wp1 + qoff);
-                    vec4 q0 = vec4(qr.v[0]), q1 = vec4(qr.v[1]);
-                    a01 += d * (dot(q0, r0x.v[xi]) + dot(q1, r0x.v[xi + 1u]));
-                    a11 += d * (dot(q0, r1x.v[xi]) + dot(q1, r1x.v[xi + 1u]));
-                    a21 += d * (dot(q0, r2x.v[xi]) + dot(q1, r2x.v[xi + 1u]));
-                    if (TB >= 4u) a31 += d * (dot(q0, r3x.v[xi]) + dot(q1, r3x.v[xi + 1u]));
-                    if (TB >= 5u) a41 += d * (dot(q0, r4x.v[xi]) + dot(q1, r4x.v[xi + 1u]));
+                    i8vec4 q0 = qr.v[0], q1 = qr.v[1];
+                    a01 += q8_dot_scaled(d, q0, q1, r0x.v[xi], r0x.v[xi + 1u]);
+                    a11 += q8_dot_scaled(d, q0, q1, r1x.v[xi], r1x.v[xi + 1u]);
+                    a21 += q8_dot_scaled(d, q0, q1, r2x.v[xi], r2x.v[xi + 1u]);
+                    if (TB >= 4u) a31 += q8_dot_scaled(d, q0, q1, r3x.v[xi], r3x.v[xi + 1u]);
+                    if (TB >= 5u) a41 += q8_dot_scaled(d, q0, q1, r4x.v[xi], r4x.v[xi + 1u]);
                     wp1 += w_step;
                 }
                 xi += xi_step;

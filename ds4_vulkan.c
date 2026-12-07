@@ -89,6 +89,7 @@ typedef struct {
     VkPhysicalDevice16BitStorageFeatures f16s;
     VkPhysicalDeviceSubgroupProperties subgroup;
     VkPhysicalDeviceFeatures core;
+    uint32_t max_shared_mem;
     int coop_mat_f16;
     int coop_mat_f32;
     VkDevice device;
@@ -498,6 +499,15 @@ static int vulkan_init(void) {
     };
     vkGetPhysicalDeviceProperties2(chosen, &properties);
     g_vk.props = properties.properties;
+    g_vk.max_shared_mem = g_vk.props.limits.maxComputeSharedMemorySize;
+    {
+        const char *smem_env = getenv("DS4_VK_MAX_SMEM");
+        if (smem_env && smem_env[0]) {
+            long long req = atoll(smem_env);
+            if (req >= 4096 && (uint64_t)req < (uint64_t)g_vk.max_shared_mem)
+                g_vk.max_shared_mem = (uint32_t)req;
+        }
+    }
     vkGetPhysicalDeviceMemoryProperties(chosen, &g_vk.mem_props);
 
     uint32_t ext_count = 0;
@@ -667,6 +677,10 @@ static int vulkan_init(void) {
     }
     g_initialized = 1;
     return 1;
+}
+
+static bool vk_smem_ok(uint32_t bytes) {
+    return g_vk.max_shared_mem >= bytes;
 }
 
 int ds4_gpu_init(void) {
@@ -1551,6 +1565,32 @@ int ds4_gpu_qwen4_argmax_tensor(ds4_gpu_tensor *out_idx, ds4_gpu_tensor *scratch
     return vk_dispatch_rw("qwen_util",&pc,sizeof(pc),1,1,1,NULL,sp,rd,1,wr,1);
 }
 
+int ds4_gpu_qwen4_argmax_batch_tensor(ds4_gpu_tensor *out_ids, ds4_gpu_tensor *scratch,
+                                      const ds4_gpu_tensor *logits, uint32_t n_rows, uint32_t n_vocab) {
+    if (!n_rows) return 1;
+    if (!n_vocab || n_vocab > INT32_MAX ||
+        !tensor_bounds(out_ids, 0, (uint64_t)n_rows * 4u) ||
+        !tensor_bounds(logits, 0, (uint64_t)n_rows * n_vocab * 4u)) return 0;
+    uint32_t groups = (n_vocab + 4095u) / 4096u;
+    if (groups > 1u && scratch && tensor_bounds(scratch, 0, (uint64_t)n_rows * groups * 8u)) {
+        VkUtilPush p1 = { .out_data = scratch->address, .a = logits->address,
+                          .mode = 7u, .stride = groups, .count = n_vocab };
+        const uint32_t sp1[3] = { 7u, 0u, 0u };
+        const ds4_gpu_tensor *rd1[] = { logits }, *wr1[] = { scratch };
+        if (!vk_dispatch_rw("qwen_util", &p1, sizeof(p1), groups, n_rows, 1, NULL, sp1, rd1, 1, wr1, 1))
+            return 0;
+        VkUtilPush p2 = { .out_data = out_ids->address, .a = scratch->address,
+                          .mode = 8u, .count = groups };
+        const uint32_t sp2[3] = { 8u, 0u, 0u };
+        const ds4_gpu_tensor *rd2[] = { scratch }, *wr2[] = { out_ids };
+        return vk_dispatch_rw("qwen_util", &p2, sizeof(p2), 1, n_rows, 1, NULL, sp2, rd2, 1, wr2, 1);
+    }
+    VkUtilPush pc = { .out_data = out_ids->address, .a = logits->address, .mode = 5u, .count = n_vocab };
+    const uint32_t sp[3] = { 5u, 0u, 0u };
+    const ds4_gpu_tensor *rd[] = { logits }, *wr[] = { out_ids };
+    return vk_dispatch_rw("qwen_util", &pc, sizeof(pc), 1, n_rows, 1, NULL, sp, rd, 1, wr, 1);
+}
+
 /* -------------------------------------------------------------------------
  * Model weight lookup and CPU reference operations.
  *
@@ -1763,19 +1803,19 @@ static int vk_matmul_impl(ds4_gpu_tensor *out, const void *model_map, uint64_t m
         const ds4_gpu_tensor *rd[] = { x };
         const ds4_gpu_tensor *wr[] = { out };
         if (n_tok >= 8u && g_vk.subgroup.subgroupSize == 32u) {
-            if (exact_fp32 && g_vk.coop_mat_f32) {
+            if (exact_fp32 && g_vk.coop_mat_f32 && vk_smem_ok(8448u)) {
                 uint32_t rb = (out_dim + 31u) / 32u;
                 uint32_t tb = (n_tok + 31u) / 32u;
                 if (tb <= g_vk.props.limits.maxComputeWorkGroupCount[2])
                     return vk_dispatch_rw("dense_mm_f32", &pc, sizeof(pc),
                                           rb < 65535u ? rb : 65535u,
                                           (rb + 65534u) / 65535u, tb, NULL, spec, rd, 1, wr, 1);
-            } else if (!exact_fp32 && n_tok > 8u && g_vk.coop_mat_f16) {
+            } else if (!exact_fp32 && n_tok > 8u && g_vk.coop_mat_f16 && vk_smem_ok(6912u)) {
                 uint32_t fast_aligned = ((in_dim & 31u) == 0u && (x->address & 15u) == 0u &&
                     (type == 8u || (type == 1u && ((addr | rowb) & 15u) == 0u))) ? 1u : 0u;
                 const uint32_t mm_spec[] = { type, fast_aligned, 0u };
                 uint32_t rb = (out_dim + 63u) / 64u;
-                int use_t32 = (n_tok <= 32u || out_dim <= 256u);
+                int use_t32 = (n_tok <= 32u || out_dim <= 256u || !vk_smem_ok(9216u));
                 if (use_t32) {
                     uint32_t tb = (n_tok + 31u) / 32u;
                     if (tb <= g_vk.props.limits.maxComputeWorkGroupCount[0] &&
@@ -1982,6 +2022,31 @@ int ds4_gpu_qwen4_q8_pair_tensor(ds4_gpu_tensor *out0, ds4_gpu_tensor *out1,
         return 0;
     return vk_matmul(out1, model_map, model_size, weight1_offset, 8,
                        (uint32_t)in_dim, (uint32_t)out1_dim, x, (uint32_t)n_tok);
+}
+
+int ds4_gpu_qwen4_q4_0_pair_tensor(ds4_gpu_tensor *out0, ds4_gpu_tensor *out1,
+                                   const void *model_map, uint64_t model_size,
+                                   uint64_t weight0_offset, uint64_t weight1_offset,
+                                   uint64_t in_dim, uint64_t out0_dim,
+                                   uint64_t out1_dim, const ds4_gpu_tensor *x,
+                                   uint64_t n_tok) {
+    if (!in_dim || n_tok == 0 ||
+        in_dim > UINT32_MAX || out0_dim > UINT32_MAX || out1_dim > UINT32_MAX ||
+        n_tok > UINT32_MAX || out0_dim == 0 || out1_dim == 0)
+        return 0;
+    if (n_tok <= 8u && ((out0_dim | out1_dim) & 1u) == 0u && (in_dim & 31u) == 0u) {
+        ds4_gpu_tensor *outs[2] = { out0, out1 };
+        const uint64_t offs[2] = { weight0_offset, weight1_offset };
+        const uint32_t types[2] = { 2u, 2u };
+        const uint32_t rows[2] = { (uint32_t)out0_dim, (uint32_t)out1_dim };
+        if (vk_multi_mv_dispatch(x, (uint32_t)n_tok, (uint32_t)in_dim, 2u, outs,
+                                 model_map, model_size, offs, types, rows))
+            return 1;
+    }
+    return ds4_gpu_qwen4_dense_mm_tensor(out0, x, model_map, model_size, weight0_offset, 2u,
+                                         (uint32_t)n_tok, (uint32_t)in_dim, (uint32_t)out0_dim) &&
+           ds4_gpu_qwen4_dense_mm_tensor(out1, x, model_map, model_size, weight1_offset, 2u,
+                                         (uint32_t)n_tok, (uint32_t)in_dim, (uint32_t)out1_dim);
 }
 
 
@@ -2193,6 +2258,12 @@ static VkDeviceAddress model_address(const void *map, uint64_t size, uint64_t of
     return model_location(map,size,offset,bytes,&m,&packed)?m->address+packed:0;
 }
 
+static int g_verify_ro = 0;
+
+void ds4_gpu_qwen4_set_verify_ro(bool on) {
+    g_verify_ro = on ? 1 : 0;
+}
+
 static int vk_gdn_conv(ds4_gpu_tensor *x, ds4_gpu_tensor *state, VkDeviceAddress weight,
     uint32_t tokens, uint32_t channels, uint32_t kernel, int silu,
     ds4_gpu_tensor *snap, uint32_t snap_tok, ds4_gpu_tensor *snap2, uint32_t snap2_tok) {
@@ -2201,7 +2272,8 @@ static int vk_gdn_conv(ds4_gpu_tensor *x, ds4_gpu_tensor *state, VkDeviceAddress
         !tensor_bounds(x,0,(uint64_t)tokens*channels*4) || !tensor_bounds(state,0,hist_bytes) ||
         (snap && !tensor_bounds(snap,0,hist_bytes)) || (snap2 && !tensor_bounds(snap2,0,hist_bytes))) return 0;
     VkGdnPush pc={.x=x->address,.state=state->address,.a=weight,.tokens=tokens,
-        .hk=silu,.dim=channels,.kernel=kernel,.snap=snap?snap->address:0,
+        .hk=(uint32_t)(silu ? 1u : 0u) | (g_verify_ro ? 2u : 0u),
+        .dim=channels,.kernel=kernel,.snap=snap?snap->address:0,
         .snap2=snap2?snap2->address:0,.snap_tok=snap_tok,.snap2_tok=snap2_tok};
     const ds4_gpu_tensor *rd[] = { x, state };
     const ds4_gpu_tensor *wr[] = { x, state, snap, snap2 };
@@ -2250,7 +2322,7 @@ int ds4_gpu_qwen4_gdn_front_tensor(
     uint32_t C=(2*n_k_head+n_v_head)*head_dim;
     uint64_t rowb = type_row_bytes(weight_type, in_dim);
     uint64_t hist_bytes = (uint64_t)(conv_kernel - 1u) * C * 4;
-    if (n_tokens <= 4u && rowb && rowb <= UINT32_MAX && conv_kernel >= 2u && head_dim &&
+    if (!g_verify_ro && n_tokens <= 4u && rowb && rowb <= UINT32_MAX && conv_kernel >= 2u && head_dim &&
         (weight_type == 0u || weight_type == 1u || weight_type == 2u || weight_type == 8u || weight_type == 30u) &&
         (weight_type != 8u || ((in_dim % 32u) == 0u && (mixed->address & 15u) == 0u && (n_tokens == 1u || (in_dim & 3u) == 0u))) &&
         tensor_bounds(qkv, 0, (uint64_t)n_tokens * C * 4) &&
@@ -2309,10 +2381,10 @@ int ds4_gpu_qwen4_gdn_scan_tensor(
         (snap_state && !tensor_bounds(snap_state,0,sb)) || (snap2_state && !tensor_bounds(snap2_state,0,sb))) return 0;
     VkGdnPush pc={.x=qkv->address,.state=state->address,.a=a->address,.b=b->address,.out_data=out->address,
         .snap=snap_state?snap_state->address:0,.snap2=snap2_state?snap2_state->address:0,
-        .mode=2,.tokens=n_tokens,.hk=n_k_head,.hv=n_v_head,.dim=head_dim,.snap_tok=snap_tok,.snap2_tok=snap2_tok};
+        .mode=2,.tokens=n_tokens,.hk=n_k_head,.hv=n_v_head,.dim=head_dim,.kernel=g_verify_ro ? 1u : 0u,.snap_tok=snap_tok,.snap2_tok=snap2_tok};
     const ds4_gpu_tensor *rd[] = { qkv, a, b, state };
     const ds4_gpu_tensor *wr[] = { out, state, snap_state, snap2_state };
-    if (!getenv("DS4_VK_GDN_REFERENCE") && head_dim == 128 && g_vk.subgroup.subgroupSize == 32 &&
+    if (!g_verify_ro && !getenv("DS4_VK_GDN_REFERENCE") && head_dim == 128 && g_vk.subgroup.subgroupSize == 32 &&
         (g_vk.subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
         (g_vk.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) &&
         (g_vk.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT)) {
@@ -2339,7 +2411,7 @@ int ds4_vulkan_qwen4_gdn_scan_out_tensor(
         uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim,
         float eps, ds4_gpu_tensor *snap_state, uint32_t snap_tok,
         ds4_gpu_tensor *snap2_state, uint32_t snap2_tok) {
-    if (getenv("DS4_VK_GDN_REFERENCE") || head_dim != 128u || !n_k_head || !n_v_head) return 0;
+    if (g_verify_ro || getenv("DS4_VK_GDN_REFERENCE") || head_dim != 128u || !n_k_head || !n_v_head) return 0;
     uint32_t t_spec = 0u;
     if (n_tokens == 1u && !snap_state && !snap2_state) t_spec = 1u;
     else if (n_tokens == 2u && snap_state && !snap2_state && snap_tok == 0u) t_spec = 2u;
@@ -2445,7 +2517,7 @@ int ds4_gpu_qwen4_ple_conv_tensor(
     if (history->size < (uint64_t)H * n_channels * 4) return 0;
     uint64_t rowb = type_row_bytes(weight_type, conv_kernel);
     if (!rowb) return 0;
-    if (weight_type!=0 && weight_type!=1) return 0;
+    if (weight_type!=0 && weight_type!=1 && weight_type!=30) return 0;
     VkDeviceAddress wa = model_address(model_map, model_size, weight_offset, rowb * n_channels);
     if (!wa) return 0;
     if ((snap_history && !tensor_bounds(snap_history,0,(uint64_t)H*n_channels*4)) ||
@@ -2454,7 +2526,7 @@ int ds4_gpu_qwen4_ple_conv_tensor(
         .w=wa,
         .snap=snap_history?snap_history->address:0,.snap2=snap2_history?snap2_history->address:0,
         .mode=1,.tokens=n_tokens,.channels=n_channels,.kernel=conv_kernel,.dilation=dilation,
-        .type=weight_type,.snap_tok=snap_tok,.snap2_tok=snap2_tok};
+        .type=weight_type | (g_verify_ro ? 0x100u : 0u),.snap_tok=snap_tok,.snap2_tok=snap2_tok};
     const ds4_gpu_tensor *rd[] = { R, gated, normed, history };
     const ds4_gpu_tensor *wr[] = { R, history, snap_history, snap2_history };
     return vk_dispatch_rw("qwen_ple",&pc,sizeof(pc),(n_channels+127)/128,1,1,NULL,NULL,rd,4,wr,4);
@@ -2657,6 +2729,7 @@ int ds4_gpu_qwen4_attn_decode_tensor(
     }
     const bool use_mm = n_tokens > 8u && head_dim == 256u && (n_head / n_head_kv) <= 16u &&
         g_vk.coop_mat_f16 && g_vk.subgroup.subgroupSize == 32u &&
+        vk_smem_ok(13792u) &&
         !getenv("DS4_QWEN4_NO_ATTN_MM");
     /* Split-key partials take n_head * 64 * (head_dim + 2) floats per row
      * (1.5 MiB for Qwen3.8), so a full prefill chunk would need GiBs of
@@ -3169,8 +3242,9 @@ int ds4_vulkan_repack_qwen4_moe(const void *model_map, uint64_t model_size,
         vk_moe_repack_q2k_worker(&job);
         for (uint32_t i = 0; i < started; i++) pthread_join(thrs[i], NULL);
     }
-    /* Phase 2: IQ2_XXS split-half across 6 threads (transient staging freed on return). */
-    {
+    /* Phase 2: IQ2_XXS split-half across 6 threads (transient staging freed on return).
+     * Only repack when the device can actually run the 9,344 B IQ2_BN decode shader. */
+    if (vk_smem_ok(9344u)) {
         uint32_t n_thr = n_layers < 6u ? n_layers : 6u;
         pthread_t thrs[6];
         uint32_t started = 0;
@@ -3286,8 +3360,14 @@ static int vk_moe_type(uint32_t type) {
     return type == 8u || type == 10u || type == 12u || type == 16u || type == 39u;
 }
 
-static bool vk_moe_uses_matrix(uint32_t in_dim) {
-    return g_vk.coop_mat_f16 && g_vk.subgroup.subgroupSize == 32u && in_dim % 32u == 0;
+static bool vk_moe_uses_matrix(uint32_t in_dim, uint32_t down, uint32_t weight_type,
+                               uint32_t repack_kind) {
+    if (!g_vk.coop_mat_f16 || g_vk.subgroup.subgroupSize != 32u || (in_dim % 32u) != 0u)
+        return false;
+    uint32_t need = down ? 7040u
+                         : (repack_kind == VK_REPACK_IQ2_BN ? 16128u
+                            : (weight_type == 16u ? 15872u : 11648u));
+    return vk_smem_ok(need);
 }
 
 static int vk_moe_map(const void *map, uint64_t size, uint32_t type,
@@ -3320,10 +3400,11 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
         pc->grid = g_iq2_tables->address;
         pc->signs = g_iq2_tables->address + sizeof(ds4_iq2_grid);
     }
-    if (pc->grouped == 2) {
+    if (pc->grouped == 2 || pc->grouped == 3 || pc->grouped == 5) {
         /* Compact the expert tiles on the GPU. A single indirect dispatch
          * replaces the CPU count readback and hundreds of serial dispatches. */
-        bool use_mm = vk_moe_uses_matrix(pc->in_dim);
+        bool use_mm = (pc->grouped == 2 || n_tokens > 8u) &&
+                      vk_moe_uses_matrix(pc->in_dim, pc->down, pc->weight_type, repack_kind);
         uint32_t tsz = use_mm ? 32u : 8u;
         uint32_t row_groups = use_mm ? (pc->out_dim + 63u) / 64u : pc->out_dim;
         uint64_t tiles=(uint64_t)pc->n_expert*((pc->list_cap+tsz-1ull)/tsz);
@@ -3363,7 +3444,12 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
             return vk_dispatch_rw("qwen_moe_mm_mid_bn", pc, sizeof(*pc), 1, 1, 1,
                                   g_moe_work, NULL, rd, 4, wr, 1);
         }
-        return vk_moe_launch_rw(use_mm ? (pc->down ? "qwen_moe_mm_down" : "qwen_moe_mm_mid") : "qwen_moe_tiles",
+        if (!use_mm) {
+            const uint32_t tspec[] = { pc->weight_type, pc->down, repack_kind };
+            return vk_dispatch_rw("qwen_moe_tiles", pc, sizeof(*pc), 1, 1, 1,
+                                  g_moe_work, tspec, rd, 4, wr, 1);
+        }
+        return vk_moe_launch_rw(pc->down ? "qwen_moe_mm_down" : "qwen_moe_mm_mid",
                                 pc,1,1,1,g_moe_work,rd,4,wr,1);
     }
     const ds4_gpu_tensor *rd[] = { t_x, t_sel };
@@ -3374,7 +3460,7 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
         ((pc->weight_type != 16u && pc->weight_type != 12u) || (pc->in_dim % 256u) == 0u) &&
         ((pc->shared_type != 16u && pc->shared_type != 12u) || (pc->in_dim % 256u) == 0u)) {
         uint32_t tb = (n_tokens >= 2u && n_tokens <= 4u) ? n_tokens : 1u;
-        if (!pc->down && pc->weight_type == 16u &&
+        if (!pc->down && pc->weight_type == 16u && vk_smem_ok(9344u) &&
             repack_kind == VK_REPACK_IQ2_BN && pc->in_dim <= 2560u &&
             (pc->n_out == pc->n_slots || pc->shared_type == 8u)) {
             const uint32_t bspec[3] = { pc->shared_type, 0u, 0u };
@@ -3695,7 +3781,8 @@ static int moe_mm_impl(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
                        uint64_t down_offset, uint32_t weight_type,
                        uint32_t n_expert, uint32_t n_tokens, uint32_t n_slots,
                        uint32_t n_out, uint32_t in_dim, uint32_t ff_dim,
-                       uint32_t out_dim, uint32_t list_cap, int down) {
+                       uint32_t out_dim, uint32_t list_cap, int down,
+                       uint32_t grouped_mode) {
     if (!out || !x || !lists || !counts || !n_tokens || !n_slots ||
         !n_out || !in_dim || !ff_dim || !list_cap) return 0;
     if (lists->size < (uint64_t)n_expert * list_cap * 4 ||
@@ -3720,7 +3807,7 @@ static int moe_mm_impl(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         VkMoePush pc={.gate=gate,.up=up,.x=x->address,.y=out->address,
             .in_dim=cols,.out_dim=rows,.row_bytes=(rep && rep->row_bytes)?rep->row_bytes:(uint32_t)rb,
             .weight_type=weight_type,.shared_type=UINT32_MAX,
-            .n_slots=n_slots,.n_out=n_out,.down=down,.grouped=2,.list_cap=list_cap,.n_expert=n_expert,
+            .n_slots=n_slots,.n_out=n_out,.down=down,.grouped=grouped_mode,.list_cap=list_cap,.n_expert=n_expert,
             .lists=lists->address,.counts=counts->address};
         return vk_moe_dispatch(&pc,n_tokens,x,out,NULL,lists,counts,
                                rep ? rep->kind : VK_REPACK_NONE);
@@ -3796,7 +3883,7 @@ int ds4_gpu_qwen4_moe_mm_mid_tensor(
         uint32_t ff_dim, uint32_t list_cap) {
     return moe_mm_impl(mid, x, lists, counts, model_map, model_size,
                        gate_offset, up_offset, 0, weight_type, n_expert,
-                       n_tokens, n_slots, n_out, in_dim, ff_dim, 0, list_cap, 0);
+                       n_tokens, n_slots, n_out, in_dim, ff_dim, 0, list_cap, 0, 2u);
 }
 
 int ds4_gpu_qwen4_moe_mm_down_tensor(
@@ -3808,7 +3895,33 @@ int ds4_gpu_qwen4_moe_mm_down_tensor(
         uint32_t list_cap) {
     return moe_mm_impl(part, mid, lists, counts, model_map, model_size,
                        0, 0, down_offset, weight_type, n_expert, n_tokens,
-                       n_slots, n_out, ff_dim, ff_dim, out_dim, list_cap, 1);
+                       n_slots, n_out, ff_dim, ff_dim, out_dim, list_cap, 1, 2u);
+}
+
+int ds4_gpu_qwen4_moe_mid_grouped_tensor(
+        ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset,
+        uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
+        uint32_t in_dim, uint32_t ff_dim) {
+    (void)selected;
+    uint32_t gm = (n_tokens <= 8u && weight_type != 16u) ? 5u : 2u;
+    return moe_mm_impl(mid, x, lists, counts, model_map, model_size,
+                       gate_offset, up_offset, 0, weight_type, n_total_expert,
+                       n_tokens, n_slots, n_slots, in_dim, ff_dim, 0, list_cap, 0, gm);
+}
+
+int ds4_gpu_qwen4_moe_down_grouped_tensor(
+        ds4_gpu_tensor *part, const ds4_gpu_tensor *mid, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const void *model_map, uint64_t model_size, uint64_t down_offset,
+        uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
+        uint32_t ff_dim, uint32_t out_dim) {
+    (void)selected;
+    uint32_t gm = (n_tokens <= 8u && weight_type != 16u) ? 5u : 2u;
+    return moe_mm_impl(part, mid, lists, counts, model_map, model_size,
+                       0, 0, down_offset, weight_type, n_total_expert, n_tokens,
+                       n_slots, n_slots, ff_dim, ff_dim, out_dim, list_cap, 1, gm);
 }
 
 int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *mixed,
@@ -4158,14 +4271,15 @@ int ds4_vulkan_streaming_enabled(void) { return g_stream.enabled; }
 /* A streamed projection uses the resident tile shape and accumulation order.
  * The weights cover one expert, so its token list can be dispatched directly. */
 static int vk_moe_stream_projection(VkMoePush *pc, uint32_t count, int no_barrier) {
-    const uint32_t spec[] = { pc->weight_type, pc->down, pc->shared_type };
-    if (pc->grouped == 4 && vk_moe_uses_matrix(pc->in_dim)) {
+    if (pc->grouped == 4 && vk_moe_uses_matrix(pc->in_dim, pc->down, pc->weight_type, VK_REPACK_NONE)) {
+        const uint32_t spec[] = { pc->weight_type, pc->down, pc->shared_type };
         const char *shader = pc->down ? "qwen_moe_mm_down" : "qwen_moe_mm_mid";
         return vk_dispatch_core(shader, pc, sizeof(*pc), (pc->out_dim + 63u) / 64u, (count + 31u) / 32u, 1,
                                 NULL, spec, NULL, 0, NULL, 0, no_barrier);
     }
+    const uint32_t tspec[] = { pc->weight_type, pc->down, VK_REPACK_NONE };
     return vk_dispatch_core("qwen_moe_tiles", pc, sizeof(*pc), pc->out_dim, (count + 7u) / 8u, 1,
-                            NULL, spec, NULL, 0, NULL, 0, no_barrier);
+                            NULL, tspec, NULL, 0, NULL, 0, no_barrier);
 }
 
 /* Allocate or evict an unpinned cache slot for a missing expert.
@@ -4417,4 +4531,421 @@ int ds4_vulkan_streaming_seed(uint64_t go, uint64_t uo, uint64_t dw,
     if (!entry) return 0;
     stream_start_batch(&entry, 1);
     return expert_wait_batch() && entry->valid;
+}
+
+
+/* ---- Qwen4 CAST Steering, Utilities, and DFlash2 speculative drafter ---- */
+
+int ds4_gpu_qwen4_copy_f32_tensor(
+        ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint64_t n_floats) {
+    if (n_floats == 0u) return 1;
+    if (!dst || !src) return 0;
+    return ds4_gpu_tensor_copy(dst, 0, src, 0, n_floats * sizeof(float));
+}
+
+typedef struct {
+    VkDeviceAddress y, sub_in, sub_out, sub_scale, cast_gate, cast_add, cast_params, stats;
+    uint32_t n_tokens, n_embd, preserve_norm, n_sub, n_cast, sub_off, cast_off, has_stats;
+} VkSteerPush;
+
+int ds4_gpu_qwen4_steer_stage_tensor(
+        ds4_gpu_tensor *y,
+        const ds4_gpu_tensor *sub_in,
+        const ds4_gpu_tensor *sub_out,
+        const ds4_gpu_tensor *sub_scale,
+        const ds4_gpu_tensor *cast_gate,
+        const ds4_gpu_tensor *cast_add,
+        const ds4_gpu_tensor *cast_params,
+        ds4_gpu_tensor *stats,
+        uint32_t n_tokens,
+        uint32_t n_embd,
+        uint32_t preserve_norm,
+        uint32_t n_sub,
+        uint32_t n_cast,
+        uint32_t sub_off,
+        uint32_t cast_off) {
+    if (!y || !n_tokens || !n_embd || n_embd > 4096u) return 0;
+    if (!n_sub && !n_cast) return 1;
+    if (!tensor_bounds(y, 0, (uint64_t)n_tokens * n_embd * sizeof(float))) return 0;
+    if (n_sub > 0u) {
+        uint64_t end_sub = (uint64_t)sub_off + n_sub;
+        if (!tensor_bounds(sub_in, 0, end_sub * n_embd * sizeof(float)) ||
+            !tensor_bounds(sub_out, 0, end_sub * n_embd * sizeof(float)) ||
+            !tensor_bounds(sub_scale, 0, end_sub * sizeof(float)))
+            return 0;
+    }
+    if (n_cast > 0u) {
+        uint64_t end_cast = (uint64_t)cast_off + n_cast;
+        if (!tensor_bounds(cast_gate, 0, end_cast * n_embd * sizeof(float)) ||
+            !tensor_bounds(cast_add, 0, end_cast * n_embd * sizeof(float)) ||
+            !tensor_bounds(cast_params, 0, end_cast * 4ull * sizeof(float)))
+            return 0;
+    }
+    if (stats && !tensor_bounds(stats, 0, 4ull * sizeof(uint32_t))) return 0;
+    VkSteerPush pc = {
+        .y = y->address,
+        .sub_in = n_sub ? sub_in->address : y->address,
+        .sub_out = n_sub ? sub_out->address : y->address,
+        .sub_scale = n_sub ? sub_scale->address : y->address,
+        .cast_gate = n_cast ? cast_gate->address : y->address,
+        .cast_add = n_cast ? cast_add->address : y->address,
+        .cast_params = n_cast ? cast_params->address : y->address,
+        .stats = stats ? stats->address : y->address,
+        .n_tokens = n_tokens,
+        .n_embd = n_embd,
+        .preserve_norm = preserve_norm,
+        .n_sub = n_sub,
+        .n_cast = n_cast,
+        .sub_off = sub_off,
+        .cast_off = cast_off,
+        .has_stats = stats ? 1u : 0u
+    };
+    const ds4_gpu_tensor *rd[] = {
+        y,
+        n_sub ? sub_in : NULL,
+        n_sub ? sub_out : NULL,
+        n_sub ? sub_scale : NULL,
+        n_cast ? cast_gate : NULL,
+        n_cast ? cast_add : NULL,
+        n_cast ? cast_params : NULL,
+        stats
+    };
+    const ds4_gpu_tensor *wr[] = { y, stats };
+    return vk_dispatch_rw("qwen_steer", &pc, sizeof(pc), n_tokens, 1, 1, NULL, NULL, rd, 8, wr, 2);
+}
+
+typedef struct {
+    VkDeviceAddress dst, src, a, b, c, d;
+    uint32_t mode, p0, p1, p2, p3, p4, p5;
+    float f0;
+} VkDflOpsPush;
+
+int ds4_gpu_qwen4_hist_advance_tensor(
+        ds4_gpu_tensor *hist, const ds4_gpu_tensor *rows, uint32_t n_commit, uint32_t C, uint32_t H) {
+    if (!hist || !rows || !n_commit || !C || !H || H > 16u ||
+        !tensor_bounds(hist, 0, (uint64_t)H * C * sizeof(float)) ||
+        !tensor_bounds(rows, 0, (uint64_t)n_commit * C * sizeof(float)))
+        return 0;
+    VkDflOpsPush pc = {
+        .dst = hist->address, .src = rows->address,
+        .mode = 5u, .p0 = n_commit, .p1 = C, .p2 = H
+    };
+    const ds4_gpu_tensor *rd[] = { hist, rows }, *wr[] = { hist };
+    return vk_dispatch_rw("qwen_dflash2_ops", &pc, sizeof(pc), (C + 255u) / 256u, 1, 1, NULL, NULL, rd, 2, wr, 1);
+}
+
+int ds4_gpu_dflash2_capture_tap_tensor(
+        ds4_gpu_tensor *tap_bf16, const ds4_gpu_tensor *src_f32, uint32_t slot,
+        uint32_t src_row_off, uint32_t dst_row_off, uint32_t n_rows, uint32_t hidden) {
+    if (n_rows == 0u) return 1;
+    if (!tap_bf16 || !src_f32 || slot >= 5u || !hidden ||
+        !tensor_bounds(tap_bf16, 0, (uint64_t)(dst_row_off + n_rows) * 5u * hidden * 2u) ||
+        !tensor_bounds(src_f32, 0, (uint64_t)(src_row_off + n_rows) * hidden * sizeof(float)))
+        return 0;
+    VkDflOpsPush pc = {
+        .dst = tap_bf16->address, .src = src_f32->address,
+        .mode = 0u, .p0 = slot, .p1 = src_row_off, .p2 = dst_row_off, .p3 = n_rows, .p4 = hidden
+    };
+    const ds4_gpu_tensor *rd[] = { src_f32 }, *wr[] = { tap_bf16 };
+    return vk_dispatch_rw("qwen_dflash2_ops", &pc, sizeof(pc), (hidden + 255u) / 256u, n_rows, 1, NULL, NULL, rd, 1, wr, 1);
+}
+
+int ds4_gpu_dflash2_capture_tap4_tensor(
+        ds4_gpu_tensor *tap_bf16, const ds4_gpu_tensor *src_hc_f32, uint32_t slot,
+        uint32_t src_row_off, uint32_t dst_row_off, uint32_t n_rows, uint32_t hidden, uint32_t hc) {
+    if (n_rows == 0u) return 1;
+    if (!tap_bf16 || !src_hc_f32 || slot >= 5u || !hidden || !hc ||
+        !tensor_bounds(tap_bf16, 0, (uint64_t)(dst_row_off + n_rows) * 5u * hidden * 2u) ||
+        !tensor_bounds(src_hc_f32, 0, (uint64_t)(src_row_off + n_rows) * hc * hidden * sizeof(float)))
+        return 0;
+    VkDflOpsPush pc = {
+        .dst = tap_bf16->address, .src = src_hc_f32->address,
+        .mode = 1u, .p0 = slot, .p1 = src_row_off, .p2 = dst_row_off, .p3 = n_rows, .p4 = hidden, .p5 = hc
+    };
+    const ds4_gpu_tensor *rd[] = { src_hc_f32 }, *wr[] = { tap_bf16 };
+    return vk_dispatch_rw("qwen_dflash2_ops", &pc, sizeof(pc), (hidden + 255u) / 256u, n_rows, 1, NULL, NULL, rd, 1, wr, 1);
+}
+
+typedef struct {
+    VkDeviceAddress out_data, w_a, w_b, x_data;
+    uint32_t mode, M, N, K, x_is_bf16, pad0;
+} VkDflLinearPush;
+
+int ds4_gpu_dflash2_linear_bf16_tensor(
+        ds4_gpu_tensor *y_f32, const ds4_gpu_tensor *w_bf16, const ds4_gpu_tensor *x,
+        uint32_t x_is_bf16, uint32_t M, uint32_t N, uint32_t K, uint64_t w_byte_off, uint64_t x_byte_off) {
+    if (M == 0u) return 1;
+    uint64_t x_elem = x_is_bf16 ? 2u : 4u;
+    if (!y_f32 || !w_bf16 || !x || !N || !K ||
+        !tensor_bounds(y_f32, 0, (uint64_t)M * N * sizeof(float)) ||
+        !tensor_bounds(w_bf16, w_byte_off, (uint64_t)N * K * 2u) ||
+        !tensor_bounds(x, x_byte_off, (uint64_t)M * K * x_elem))
+        return 0;
+    const ds4_gpu_tensor *rd[] = { w_bf16, x }, *wr[] = { y_f32 };
+    uint32_t gx = (N + 3u) / 4u;
+    for (uint32_t t0 = 0u; t0 < M; t0 += 8u) {
+        uint32_t mc = M - t0;
+        if (mc > 8u) mc = 8u;
+        VkDflLinearPush pc = {
+            .out_data = y_f32->address + (uint64_t)t0 * N * sizeof(float),
+            .w_a = w_bf16->address + w_byte_off,
+            .x_data = x->address + x_byte_off + (uint64_t)t0 * K * x_elem,
+            .mode = 0u, .M = mc, .N = N, .K = K, .x_is_bf16 = x_is_bf16 ? 1u : 0u
+        };
+        if (!vk_dispatch_rw("qwen_dflash2_linear", &pc, sizeof(pc), gx, 1, 1, NULL, NULL, rd, 2, wr, 1))
+            return 0;
+    }
+    return 1;
+}
+
+int ds4_gpu_dflash2_gate_up_swiglu_bf16_tensor(
+        ds4_gpu_tensor *act_f32, const ds4_gpu_tensor *w_gate_bf16, const ds4_gpu_tensor *w_up_bf16,
+        const ds4_gpu_tensor *x_f32, uint32_t M, uint32_t I, uint32_t K) {
+    if (M == 0u) return 1;
+    if (!act_f32 || !w_gate_bf16 || !w_up_bf16 || !x_f32 || !I || !K ||
+        !tensor_bounds(act_f32, 0, (uint64_t)M * I * sizeof(float)) ||
+        !tensor_bounds(w_gate_bf16, 0, (uint64_t)I * K * 2u) ||
+        !tensor_bounds(w_up_bf16, 0, (uint64_t)I * K * 2u) ||
+        !tensor_bounds(x_f32, 0, (uint64_t)M * K * sizeof(float)))
+        return 0;
+    const ds4_gpu_tensor *rd[] = { w_gate_bf16, w_up_bf16, x_f32 }, *wr[] = { act_f32 };
+    uint32_t gx = (I + 3u) / 4u;
+    for (uint32_t t0 = 0u; t0 < M; t0 += 8u) {
+        uint32_t mc = M - t0;
+        if (mc > 8u) mc = 8u;
+        VkDflLinearPush pc = {
+            .out_data = act_f32->address + (uint64_t)t0 * I * sizeof(float),
+            .w_a = w_gate_bf16->address,
+            .w_b = w_up_bf16->address,
+            .x_data = x_f32->address + (uint64_t)t0 * K * sizeof(float),
+            .mode = 1u, .M = mc, .N = I, .K = K, .x_is_bf16 = 0u
+        };
+        if (!vk_dispatch_rw("qwen_dflash2_linear", &pc, sizeof(pc), gx, 1, 1, NULL, NULL, rd, 3, wr, 1))
+            return 0;
+    }
+    return 1;
+}
+
+int ds4_gpu_dflash2_rmsnorm_bf16_tensor(
+        ds4_gpu_tensor *y_f32, const ds4_gpu_tensor *x_f32, const ds4_gpu_tensor *w_bf16,
+        uint32_t M, uint32_t H, float eps) {
+    if (M == 0u) return 1;
+    if (!y_f32 || !x_f32 || !w_bf16 || !H ||
+        !tensor_bounds(y_f32, 0, (uint64_t)M * H * sizeof(float)) ||
+        !tensor_bounds(x_f32, 0, (uint64_t)M * H * sizeof(float)) ||
+        !tensor_bounds(w_bf16, 0, (uint64_t)H * 2u))
+        return 0;
+    VkDflOpsPush pc = {
+        .dst = y_f32->address, .src = x_f32->address, .a = w_bf16->address,
+        .mode = 2u, .p0 = M, .p1 = H, .f0 = eps
+    };
+    const ds4_gpu_tensor *rd[] = { x_f32, w_bf16 }, *wr[] = { y_f32 };
+    return vk_dispatch_rw("qwen_dflash2_ops", &pc, sizeof(pc), M, 1, 1, NULL, NULL, rd, 2, wr, 1);
+}
+
+int ds4_gpu_dflash2_gconv_in_tensor(
+        ds4_gpu_tensor *x_out_f32, const ds4_gpu_tensor *x_in_f32, const ds4_gpu_tensor *dyn_f32,
+        const ds4_gpu_tensor *base_bf16, uint32_t M, uint32_t H, uint32_t group_size) {
+    if (M == 0u) return 1;
+    if (!x_out_f32 || !x_in_f32 || !dyn_f32 || !base_bf16 || !H || !group_size || (H % group_size) != 0u)
+        return 0;
+    uint32_t dyn_dim = 4u * (H / group_size);
+    if (!tensor_bounds(x_out_f32, 0, (uint64_t)M * H * sizeof(float)) ||
+        !tensor_bounds(x_in_f32, 0, (uint64_t)M * H * sizeof(float)) ||
+        !tensor_bounds(dyn_f32, 0, (uint64_t)M * dyn_dim * sizeof(float)) ||
+        !tensor_bounds(base_bf16, 0, 4ull * H * 2u))
+        return 0;
+    VkDflOpsPush pc = {
+        .dst = x_out_f32->address, .src = x_in_f32->address, .a = dyn_f32->address, .b = base_bf16->address,
+        .mode = 3u, .p0 = M, .p1 = H, .p2 = group_size
+    };
+    const ds4_gpu_tensor *rd[] = { x_in_f32, dyn_f32, base_bf16 }, *wr[] = { x_out_f32 };
+    return vk_dispatch_rw("qwen_dflash2_ops", &pc, sizeof(pc), (H + 255u) / 256u, M, 1, NULL, NULL, rd, 3, wr, 1);
+}
+
+int ds4_gpu_dflash2_gconv_res_norm_tensor(
+        ds4_gpu_tensor *h_inout_f32, ds4_gpu_tensor *x_out_f32, const ds4_gpu_tensor *y_f32,
+        const ds4_gpu_tensor *dyn_f32, const ds4_gpu_tensor *base_bf16, const ds4_gpu_tensor *next_ln_bf16,
+        uint32_t M, uint32_t H, uint32_t group_size, float eps, uint32_t is_final) {
+    if (M == 0u) return 1;
+    if (!h_inout_f32 || !x_out_f32 || !y_f32 || !dyn_f32 || !base_bf16 || !next_ln_bf16 ||
+        !H || !group_size || (H % group_size) != 0u || (is_final && M < 2u))
+        return 0;
+    uint32_t dyn_dim = 4u * (H / group_size);
+    uint32_t out_rows = is_final ? (M - 1u) : M;
+    if (!tensor_bounds(h_inout_f32, 0, (uint64_t)M * H * sizeof(float)) ||
+        !tensor_bounds(x_out_f32, 0, (uint64_t)out_rows * H * sizeof(float)) ||
+        !tensor_bounds(y_f32, 0, (uint64_t)M * H * sizeof(float)) ||
+        !tensor_bounds(dyn_f32, 0, (uint64_t)M * dyn_dim * sizeof(float)) ||
+        !tensor_bounds(base_bf16, 0, 4ull * H * 2u) ||
+        !tensor_bounds(next_ln_bf16, 0, (uint64_t)H * 2u))
+        return 0;
+    VkDflOpsPush pc = {
+        .dst = h_inout_f32->address, .src = x_out_f32->address,
+        .a = y_f32->address, .b = dyn_f32->address, .c = base_bf16->address, .d = next_ln_bf16->address,
+        .mode = 4u, .p0 = M, .p1 = H, .p2 = group_size, .p3 = is_final ? 1u : 0u, .f0 = eps
+    };
+    const ds4_gpu_tensor *rd[] = { h_inout_f32, y_f32, dyn_f32, base_bf16, next_ln_bf16 };
+    const ds4_gpu_tensor *wr[] = { h_inout_f32, x_out_f32 };
+    return vk_dispatch_rw("qwen_dflash2_ops", &pc, sizeof(pc), M, 1, 1, NULL, NULL, rd, 5, wr, 2);
+}
+
+typedef struct {
+    VkDeviceAddress out_a, b, c, d, e, f, g;
+    uint32_t mode, submode, mc_or_M, n_q_head, n_kv_head, head_dim, win;
+    int32_t pos0;
+    float eps;
+    uint32_t pad0;
+} VkDflAttnPush;
+
+int ds4_gpu_dflash2_qkv_norm_rope_tensor(
+        ds4_gpu_tensor *q_f32, ds4_gpu_tensor *k_out, ds4_gpu_tensor *v_out, const ds4_gpu_tensor *src_f32,
+        const ds4_gpu_tensor *qn_bf16, const ds4_gpu_tensor *kn_bf16, const ds4_gpu_tensor *rope_inv_f32,
+        uint32_t mode, uint32_t mc, int32_t pos0, uint32_t n_q_head, uint32_t n_kv_head,
+        uint32_t head_dim, uint32_t win, float eps) {
+    if (mc == 0u) return 1;
+    if (!k_out || !v_out || !src_f32 || !kn_bf16 || !rope_inv_f32 ||
+        head_dim < 32u || head_dim > 256u || (head_dim & (head_dim - 1u)) != 0u ||
+        (mode == 1u && (win == 0u || (win & (win - 1u)) != 0u)))
+        return 0;
+    if (mode == 0u) {
+        uint64_t qkv_dim = (uint64_t)(n_q_head + 2u * n_kv_head) * head_dim;
+        if (!q_f32 || !qn_bf16 ||
+            !tensor_bounds(q_f32, 0, (uint64_t)mc * n_q_head * head_dim * sizeof(float)) ||
+            !tensor_bounds(k_out, 0, (uint64_t)mc * n_kv_head * head_dim * sizeof(float)) ||
+            !tensor_bounds(v_out, 0, (uint64_t)mc * n_kv_head * head_dim * sizeof(float)) ||
+            !tensor_bounds(src_f32, 0, (uint64_t)mc * qkv_dim * sizeof(float)) ||
+            !tensor_bounds(qn_bf16, 0, (uint64_t)head_dim * 2u))
+            return 0;
+    } else {
+        uint64_t kv_dim = 2ull * n_kv_head * head_dim;
+        uint64_t ring_bytes = (uint64_t)n_kv_head * win * head_dim * 2u;
+        if (!tensor_bounds(k_out, 0, ring_bytes) ||
+            !tensor_bounds(v_out, 0, ring_bytes) ||
+            !tensor_bounds(src_f32, 0, (uint64_t)mc * kv_dim * sizeof(float)))
+            return 0;
+    }
+    if (!tensor_bounds(kn_bf16, 0, (uint64_t)head_dim * 2u) ||
+        !tensor_bounds(rope_inv_f32, 0, (uint64_t)(head_dim / 2u) * sizeof(float)))
+        return 0;
+    VkDflAttnPush pc = {
+        .out_a = mode == 0u ? q_f32->address : 0,
+        .b = k_out->address, .c = v_out->address, .d = src_f32->address,
+        .e = qn_bf16 ? qn_bf16->address : 0, .f = kn_bf16->address, .g = rope_inv_f32->address,
+        .mode = 0u, .submode = mode, .mc_or_M = mc,
+        .n_q_head = n_q_head, .n_kv_head = n_kv_head, .head_dim = head_dim, .win = win,
+        .pos0 = pos0, .eps = eps
+    };
+    uint32_t y_grid = (mode == 0u) ? (n_q_head + 2u * n_kv_head) : (2u * n_kv_head);
+    const ds4_gpu_tensor *rd[] = { src_f32, mode == 0u ? qn_bf16 : NULL, kn_bf16, rope_inv_f32 };
+    const ds4_gpu_tensor *wr[] = { mode == 0u ? q_f32 : NULL, k_out, v_out };
+    return vk_dispatch_rw("qwen_dflash2_attn", &pc, sizeof(pc), mc, y_grid, 1, NULL, NULL, rd, 4, wr, 3);
+}
+
+int ds4_gpu_dflash2_attn_tensor(
+        ds4_gpu_tensor *out_f32, ds4_gpu_tensor *part_f32, const ds4_gpu_tensor *q_f32,
+        const ds4_gpu_tensor *kb_f32, const ds4_gpu_tensor *vb_f32, const ds4_gpu_tensor *rk_bf16,
+        const ds4_gpu_tensor *rv_bf16, int32_t pos0, uint32_t is_causal, uint32_t M,
+        uint32_t n_q_head, uint32_t n_kv_head, uint32_t head_dim, uint32_t win) {
+    if (M == 0u) return 1;
+    if (!out_f32 || !part_f32 || !q_f32 || !kb_f32 || !vb_f32 || !rk_bf16 || !rv_bf16 ||
+        M > 8u || !n_kv_head || (n_q_head % n_kv_head) != 0u ||
+        (n_q_head / n_kv_head) > 8u || head_dim < 32u || head_dim > 128u || (head_dim % 32u) != 0u ||
+        !win || (win & (win - 1u)) != 0u)
+        return 0;
+    uint64_t part_need = 33ull * n_q_head * M * 132ull * sizeof(float);
+    uint64_t ring_bytes = (uint64_t)n_kv_head * win * head_dim * 2u;
+    if (!tensor_bounds(part_f32, 0, part_need) ||
+        !tensor_bounds(out_f32, 0, (uint64_t)M * n_q_head * head_dim * sizeof(float)) ||
+        !tensor_bounds(q_f32, 0, (uint64_t)M * n_q_head * head_dim * sizeof(float)) ||
+        !tensor_bounds(kb_f32, 0, (uint64_t)M * n_kv_head * head_dim * sizeof(float)) ||
+        !tensor_bounds(vb_f32, 0, (uint64_t)M * n_kv_head * head_dim * sizeof(float)) ||
+        !tensor_bounds(rk_bf16, 0, ring_bytes) ||
+        !tensor_bounds(rv_bf16, 0, ring_bytes))
+        return 0;
+    VkDflAttnPush pc = {
+        .out_a = part_f32->address, .b = q_f32->address, .c = kb_f32->address, .d = vb_f32->address,
+        .e = rk_bf16->address, .f = rv_bf16->address,
+        .mode = 1u, .submode = is_causal ? 1u : 0u, .mc_or_M = M,
+        .n_q_head = n_q_head, .n_kv_head = n_kv_head, .head_dim = head_dim, .win = win, .pos0 = pos0
+    };
+    const ds4_gpu_tensor *rd1[] = { q_f32, kb_f32, vb_f32, rk_bf16, rv_bf16 }, *wr1[] = { part_f32 };
+    if (!vk_dispatch_rw("qwen_dflash2_attn", &pc, sizeof(pc), n_kv_head, 33u, (M + 3u) / 4u, NULL, NULL, rd1, 5, wr1, 1))
+        return 0;
+    pc.out_a = out_f32->address;
+    pc.b = part_f32->address;
+    pc.mode = 2u;
+    const ds4_gpu_tensor *rd2[] = { part_f32 }, *wr2[] = { out_f32 };
+    return vk_dispatch_rw("qwen_dflash2_attn", &pc, sizeof(pc), n_q_head, M, 1, NULL, NULL, rd2, 1, wr2, 1);
+}
+
+typedef struct {
+    VkDeviceAddress out_a, out_b, in_a, in_b, in_c, in_d;
+    uint32_t mode, p0, p1, p2, p3, p4;
+    int32_t prev_tok;
+    float mul;
+} VkDflSelPush;
+
+int ds4_gpu_dflash2_logits_top16_tensor(
+        ds4_gpu_tensor *top_vals_f32, ds4_gpu_tensor *top_ids_i32, ds4_gpu_tensor *part_vals_f32,
+        ds4_gpu_tensor *part_ids_i32, const ds4_gpu_tensor *logits_f32, const ds4_gpu_tensor *suppress_bits_u32,
+        uint32_t suppress_words, uint32_t n_draft, uint32_t V, float output_multiplier, uint32_t top_k) {
+    if (!n_draft || !V || !top_k || top_k > 32u ||
+        !top_vals_f32 || !top_ids_i32 || !part_vals_f32 || !part_ids_i32 || !logits_f32)
+        return 0;
+    uint32_t n_groups = (V + 255u) / 256u;
+    if (n_groups == 0u) n_groups = 1u;
+    if (n_groups > 1020u) n_groups = 1020u;
+    uint32_t sw = suppress_bits_u32 ? suppress_words : 0u;
+    if (!tensor_bounds(part_vals_f32, 0, (uint64_t)n_draft * n_groups * top_k * sizeof(float)) ||
+        !tensor_bounds(part_ids_i32, 0, (uint64_t)n_draft * n_groups * top_k * sizeof(int32_t)) ||
+        !tensor_bounds(logits_f32, 0, (uint64_t)n_draft * V * sizeof(float)) ||
+        !tensor_bounds(top_vals_f32, 0, (uint64_t)n_draft * top_k * sizeof(float)) ||
+        !tensor_bounds(top_ids_i32, 0, (uint64_t)n_draft * top_k * sizeof(int32_t)) ||
+        (sw > 0u && !tensor_bounds(suppress_bits_u32, 0, (uint64_t)sw * sizeof(uint32_t))))
+        return 0;
+    VkDflSelPush pc1 = {
+        .out_a = part_vals_f32->address, .out_b = part_ids_i32->address,
+        .in_a = logits_f32->address, .in_b = sw ? suppress_bits_u32->address : 0,
+        .mode = 0u, .p0 = n_draft, .p1 = V, .p2 = n_groups, .p3 = sw, .p4 = top_k,
+        .mul = output_multiplier
+    };
+    const ds4_gpu_tensor *rd1[] = { logits_f32, sw ? suppress_bits_u32 : NULL };
+    const ds4_gpu_tensor *wr1[] = { part_vals_f32, part_ids_i32 };
+    if (!vk_dispatch_rw("qwen_dflash2_sel", &pc1, sizeof(pc1), n_groups, n_draft, 1, NULL, NULL, rd1, 2, wr1, 2))
+        return 0;
+    VkDflSelPush pc2 = {
+        .out_a = top_vals_f32->address, .out_b = top_ids_i32->address,
+        .in_a = part_vals_f32->address, .in_b = part_ids_i32->address,
+        .mode = 1u, .p0 = n_draft, .p1 = V, .p2 = n_groups, .p3 = sw, .p4 = top_k,
+        .mul = output_multiplier
+    };
+    const ds4_gpu_tensor *rd2[] = { part_vals_f32, part_ids_i32 };
+    const ds4_gpu_tensor *wr2[] = { top_vals_f32, top_ids_i32 };
+    return vk_dispatch_rw("qwen_dflash2_sel", &pc2, sizeof(pc2), n_draft, 1, 1, NULL, NULL, rd2, 2, wr2, 2);
+}
+
+int ds4_gpu_dflash2_sel_walk_tensor(
+        ds4_gpu_tensor *out_toks_i32, const ds4_gpu_tensor *hp_f32, const ds4_gpu_tensor *top_vals_f32,
+        const ds4_gpu_tensor *top_ids_i32, const ds4_gpu_tensor *pred_cb_bf16, const ds4_gpu_tensor *succ_cb_bf16,
+        int32_t prev_tok, uint32_t n_draft, uint32_t V, uint32_t rank, uint32_t top_k) {
+    if (!out_toks_i32 || !hp_f32 || !top_vals_f32 || !top_ids_i32 || !pred_cb_bf16 || !succ_cb_bf16 ||
+        !n_draft || !V || !rank || rank > 512u || !top_k || top_k > 32u)
+        return 0;
+    if (!tensor_bounds(out_toks_i32, 0, (uint64_t)n_draft * sizeof(int32_t)) ||
+        !tensor_bounds(hp_f32, 0, (uint64_t)n_draft * rank * sizeof(float)) ||
+        !tensor_bounds(top_vals_f32, 0, (uint64_t)n_draft * top_k * sizeof(float)) ||
+        !tensor_bounds(top_ids_i32, 0, (uint64_t)n_draft * top_k * sizeof(int32_t)) ||
+        !tensor_bounds(pred_cb_bf16, 0, (uint64_t)V * rank * 2u) ||
+        !tensor_bounds(succ_cb_bf16, 0, (uint64_t)V * rank * 2u))
+        return 0;
+    VkDflSelPush pc = {
+        .out_a = out_toks_i32->address, .out_b = succ_cb_bf16->address,
+        .in_a = hp_f32->address, .in_b = top_vals_f32->address,
+        .in_c = top_ids_i32->address, .in_d = pred_cb_bf16->address,
+        .mode = 2u, .p0 = n_draft, .p1 = V, .p2 = rank, .p3 = top_k, .prev_tok = prev_tok
+    };
+    const ds4_gpu_tensor *rd[] = { hp_f32, top_vals_f32, top_ids_i32, pred_cb_bf16, succ_cb_bf16 };
+    const ds4_gpu_tensor *wr[] = { out_toks_i32 };
+    return vk_dispatch_rw("qwen_dflash2_sel", &pc, sizeof(pc), 1, 1, 1, NULL, NULL, rd, 5, wr, 1);
 }

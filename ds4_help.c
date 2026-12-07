@@ -363,6 +363,10 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     title(fp, c, "HTTP API");
     opt(fp, c, "--host HOST", "Bind address. Default: 127.0.0.1");
     opt(fp, c, "--port N", "Bind port. Default: 8000");
+    opt(fp, c, "--api-key KEY", "Require Authorization: Bearer KEY on API routes (or $DS4_API_KEY).");
+    opt(fp, c, "--api-key-file FILE", "Read Bearer API key from FILE (trimmed of trailing whitespace/newlines).");
+    opt(fp, c, "--alias NAME", "Advertise model NAME in /v1/models and use it as default model ID.");
+    opt(fp, c, "--offline", "Force offline mode (sets HF_HUB_OFFLINE=1 before model load).");
     opt(fp, c, "--default-seed N", "Default 64-bit integer seed for unseeded requests (or $DS4_DEFAULT_SEED).");
     opt(fp, c, "--opencc SPEC", "Streaming OpenCC output conversion preset (e.g. s2tw), .json path, or off (or $DS4_OPENCC).");
     opt(fp, c, "--suppress-tokens FILE", "JSON array (or target_token_ids object) of output token IDs to suppress.");

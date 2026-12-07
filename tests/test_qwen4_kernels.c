@@ -3639,8 +3639,6 @@ static void test_conv_tiles(arena_t *a) {
 }
 #endif
 
-#endif
-
 #ifdef DS4_VULKAN_BUILD
 /* The subgroup scan changes thread ownership, not recurrent arithmetic.
  * Compare the old workgroup reduction, including both MTP snapshots. */
@@ -6327,7 +6325,8 @@ int main(void) {
         return 0;
     }
     if (only && !strcmp(only, "gdnsplit")) {
-        test_gdn_prefill_dispatch();
+        test_gdn_prefill_dispatch(32u, 9u);
+        test_gdn_prefill_dispatch(48u, 8192u);
         printf("Qwen GDN prefill split subset passed\n");
         return 0;
     }
@@ -6421,8 +6420,9 @@ int main(void) {
         return 0;
     }
     if (only && !strcmp(only, "ple")) {
-        test_ple(&arena, 2560, 3);
-        test_ple(&arena, 64, 12);
+        test_ple(&arena, 2560, 3, 0u);
+        test_ple(&arena, 64, 12, 0u);
+        test_ple(&arena, 64, 12, 30u);
         printf("Qwen PLE subset passed\n");
         return 0;
     }

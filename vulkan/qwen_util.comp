@@ -102,7 +102,7 @@ void main() {
             } else if (pc.stride == 1u) {
                 F x = F(xaddr); H gw = H(pc.e);
                 for (uint k = l; k < pc.dim; k += 128u) acc += float(gw.v[k]) * x.v[k];
-            } else if (pc.stride == 8u && ((pc.dim & 31u) == 0u) && ((xaddr & 15ul) == 0ul)) {
+            } else if (pc.stride == 8u && gl_SubgroupSize == 32u && ((pc.dim & 31u) == 0u) && ((xaddr & 15ul) == 0ul)) {
                 uint ix = lane >> 2u, il = lane & 3u;
                 uint nb = pc.dim >> 5u;
                 V4 x4 = V4(xaddr);
@@ -123,11 +123,15 @@ void main() {
             float r = subgroupAdd(acc);
             if (lane == 0u) ssum[sg] = r;
             barrier();
-            if (l == 0u) F(pc.c).v[t] = ssum[0] + ssum[1] + ssum[2] + ssum[3];
+            if (l == 0u) {
+                float tot = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; s++) tot += ssum[s];
+                F(pc.c).v[t] = tot;
+            }
         }
         uint64_t laddr = pc.a + uint64_t(t) * uint64_t(pc.count) * 4ul;
         F logits = F(laddr);
-        if (pc.count == 512u && pc.slots <= 32u && ((laddr & 15ul) == 0ul)) {
+        if (pc.count == 512u && pc.slots <= 32u && gl_SubgroupSize == 32u && ((laddr & 15ul) == 0ul)) {
             if (sg != 0u) return;
             V4 lv = V4(laddr);
             vec4 v0 = lv.v[0u * 32u + lane];
@@ -177,7 +181,7 @@ void main() {
             }
             return;
         }
-        if (pc.count <= 512u && pc.slots <= 32u) {
+        if (pc.count <= 512u && pc.slots <= 32u && gl_SubgroupSize == 32u) {
             if (sg != 0u) return;
             float sv[16];
             for (uint j = 0u; j < 16u; j++) {
@@ -310,44 +314,53 @@ void main() {
             rp += dim_b;
         }
     } else if (m == 5u) {
-        float v = -1e30; uint idx = 0u;
+        uint row = gl_WorkGroupID.y;
+        F src = F(pc.a + uint64_t(row) * uint64_t(pc.count) * 4ul);
+        float v = uintBitsToFloat(0xff800000u); uint idx = 0u;
         for (uint j = l; j < pc.count; j += 128u) {
-            float z = F(pc.a).v[j];
+            float z = src.v[j];
             if ((floatBitsToUint(z) & 0x7fffffffu) > 0x7f800000u) continue;
             if (z > v || (z == v && j < idx)) { v = z; idx = j; }
         }
         float bv;
         uint best = wg_argmax(v, idx, bv);
-        if (l == 0u) I(pc.out_data).v[0] = int(best);
+        if (l == 0u) I(pc.out_data).v[row] = int(best);
     } else if (m == 7u) {
-        /* Pass 1 of parallel argmax: each WG reduces 4096 elements into scratch[2*wg]. */
+        /* Pass 1 of parallel argmax: each WG reduces 4096 elements into scratch[2*(row*ng+wg)]. */
+        uint row = gl_WorkGroupID.y;
         uint wg = gl_WorkGroupID.x;
+        uint ng = pc.stride != 0u ? pc.stride : gl_NumWorkGroups.x;
         uint start = wg * 4096u;
         uint end = min(start + 4096u, pc.count);
-        float v = -1e30; uint idx = 0u;
+        F src = F(pc.a + uint64_t(row) * uint64_t(pc.count) * 4ul);
+        float v = uintBitsToFloat(0xff800000u); uint idx = 0u;
         for (uint j = start + l; j < end; j += 128u) {
-            float z = F(pc.a).v[j];
+            float z = src.v[j];
             if ((floatBitsToUint(z) & 0x7fffffffu) > 0x7f800000u) continue;
             if (z > v || (z == v && j < idx)) { v = z; idx = j; }
         }
         float bv;
         uint best = wg_argmax(v, idx, bv);
         if (l == 0u) {
-            F(pc.out_data).v[wg * 2u] = bv;
-            I(pc.out_data).v[wg * 2u + 1u] = int(best);
+            uint out_i = (row * ng + wg) * 2u;
+            F(pc.out_data).v[out_i] = bv;
+            I(pc.out_data).v[out_i + 1u] = int(best);
         }
     } else if (m == 8u) {
         /* Pass 2 of parallel argmax: reduce pc.count partial (val, idx) pairs. */
-        float v = -1e30; uint idx = 0u;
+        uint row = gl_WorkGroupID.y;
+        uint64_t raddr = pc.a + uint64_t(row) * uint64_t(pc.count) * 8ul;
+        F sf = F(raddr); I si = I(raddr);
+        float v = uintBitsToFloat(0xff800000u); uint idx = 0u;
         for (uint j = l; j < pc.count; j += 128u) {
-            float z = F(pc.a).v[j * 2u];
+            float z = sf.v[j * 2u];
             if ((floatBitsToUint(z) & 0x7fffffffu) > 0x7f800000u) continue;
-            uint id = uint(I(pc.a).v[j * 2u + 1u]);
+            uint id = uint(si.v[j * 2u + 1u]);
             if (z > v || (z == v && id < idx)) { v = z; idx = id; }
         }
         float bv;
         uint best = wg_argmax(v, idx, bv);
-        if (l == 0u) I(pc.out_data).v[0] = int(best);
+        if (l == 0u) I(pc.out_data).v[row] = int(best);
     } else if (m == 6u) {
         uint base = gl_WorkGroupID.x * pc.dim;
         float dot = 0.0;

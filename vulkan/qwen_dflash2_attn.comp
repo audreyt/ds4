@@ -1,0 +1,284 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* DFlash2 QKV norm+RoPE (mode 0) and split attention part (mode 1) + combine (mode 2).
+ * Static SMEM = 5376 B <= 8192 B (safe on Air M4 & M2 Max) and subgroup-size independent. */
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t out_a, b, c, d, e, f, g;
+    uint mode, submode, mc_or_M, n_q_head, n_kv_head, head_dim, win;
+    int pos0;
+    float eps;
+    uint pad0;
+} pc;
+
+shared uint16_t s_kv[16][128]; /* 4096 B: [0..7] K, [8..15] V */
+shared float sh_f[320];        /* 1280 B: [0..255] v_buf / vwarp red, [256..319] subgroup red */
+
+const uint DS4_DFL_DSPLITS = 32u;
+const uint DS4_DFL_DPART = 132u;
+
+uint16_t f32_to_bf16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uint16_t((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
+float bf16_to_f32(uint16_t u) {
+    return uintBitsToFloat(uint(u) << 16);
+}
+
+float wg_sum_tail(float v) {
+    float r = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sh_f[256u + gl_SubgroupID] = r;
+    barrier();
+    float tot = 0.0;
+    for (uint q = 0u; q < gl_NumSubgroups; q++) tot += sh_f[256u + q];
+    barrier();
+    return tot;
+}
+
+float vwarp_sum(float v, uint vsg, uint vlane) {
+    if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+    sh_f[vsg * 32u + vlane] = v;
+    barrier();
+    float s = 0.0;
+    for (uint i = 0u; i < 32u; i++) s += sh_f[vsg * 32u + i];
+    barrier();
+    return s;
+}
+
+float norm_rope_dim(float x, U16 w, F rope_inv, uint d, uint HD, int pm, float eps) {
+    float tot = wg_sum_tail(d < HD ? x * x : 0.0);
+    float rr = inversesqrt(tot / float(HD) + eps);
+    if (d < HD) sh_f[d] = rr * x * bf16_to_f32(w.v[d]);
+    barrier();
+    float res = 0.0;
+    if (d < HD) {
+        uint half_hd = HD >> 1u;
+        uint i = d & (half_hd - 1u);
+        float ang = float(pm) * rope_inv.v[i];
+        float cs = cos(ang);
+        float sn = sin(ang);
+        res = (d < half_hd) ? (sh_f[d] * cs - sh_f[d + half_hd] * sn)
+                            : (sh_f[d] * cs + sh_f[d - half_hd] * sn);
+    }
+    barrier();
+    return res;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        /* qkv_norm_rope: out_a=q_f32, b=k_out, c=v_out, d=src_f32, e=qn_bf16, f=kn_bf16, g=rope_inv */
+        uint m = gl_WorkGroupID.x, y = gl_WorkGroupID.y, d = tid;
+        uint HD = pc.head_dim, NH = pc.n_q_head, NKV = pc.n_kv_head;
+        if (m >= pc.mc_or_M || HD > 256u) return;
+        int pm = pc.pos0 + int(m);
+        if (pc.submode == 0u) {
+            uint qkv_dim = (NH + 2u * NKV) * HD;
+            F src = F(pc.d + uint64_t(m) * uint64_t(qkv_dim) * 4ul);
+            if (y >= NH + NKV) {
+                if (d < HD) {
+                    uint hv = y - (NH + NKV);
+                    F(pc.c).v[(m * NKV + hv) * HD + d] = src.v[(NH + NKV + hv) * HD + d];
+                }
+            } else if (y < NH) {
+                float x = d < HD ? src.v[y * HD + d] : 0.0;
+                float nv = norm_rope_dim(x, U16(pc.e), F(pc.g), d, HD, pm, pc.eps);
+                if (d < HD) F(pc.out_a).v[(m * NH + y) * HD + d] = nv;
+            } else {
+                uint hk = y - NH;
+                float x = d < HD ? src.v[(NH + hk) * HD + d] : 0.0;
+                float nv = norm_rope_dim(x, U16(pc.f), F(pc.g), d, HD, pm, pc.eps);
+                if (d < HD) F(pc.b).v[(m * NKV + hk) * HD + d] = nv;
+            }
+        } else {
+            uint kv_dim = 2u * NKV * HD;
+            uint hk = y % NKV;
+            uint slot = uint(pm) & (pc.win - 1u);
+            uint64_t dst_off = (uint64_t(hk * pc.win + slot) * uint64_t(HD) + uint64_t(d)) * 2ul;
+            F src = F(pc.d + uint64_t(m) * uint64_t(kv_dim) * 4ul);
+            if (y >= NKV) {
+                if (d < HD) {
+                    U16(pc.c + dst_off).v[0] = f32_to_bf16(src.v[(NKV + hk) * HD + d]);
+                }
+            } else {
+                float x = d < HD ? src.v[hk * HD + d] : 0.0;
+                float nv = norm_rope_dim(x, U16(pc.f), F(pc.g), d, HD, pm, pc.eps);
+                if (d < HD) U16(pc.b + dst_off).v[0] = f32_to_bf16(nv);
+            }
+        }
+    } else if (pc.mode == 1u) {
+        /* attn_part: out_a=part, b=q_buf, c=kb_buf, d=vb_buf, e=rk_bf16, f=rv_bf16 */
+        uint vsg = tid >> 5u;
+        uint vlane = tid & 31u;
+        uint g = gl_WorkGroupID.x;
+        uint s = gl_WorkGroupID.y;
+        uint m0 = gl_WorkGroupID.z * 4u;
+        uint NH = pc.n_q_head, NKV = pc.n_kv_head, HD = pc.head_dim, M = pc.mc_or_M, WIN = pc.win;
+        uint ratio = NH / NKV;
+        if (g >= NKV || m0 >= M || ratio > 8u) return;
+
+        int p = pc.pos0;
+        int k0 = p > int(WIN - 1u) ? (p - int(WIN - 1u)) : 0;
+        uint nctx = p > k0 ? uint(p - k0) : 0u;
+        uint chunk = max(32u, (nctx + DS4_DFL_DSPLITS - 1u) / DS4_DFL_DSPLITS);
+        uint j0 = s * chunk;
+        uint cnt = (s < DS4_DFL_DSPLITS && nctx > j0) ? min(chunk, nctx - j0) : 0u;
+        if (s < DS4_DFL_DSPLITS && cnt == 0u) return;
+
+        bool active_sg = vsg < ratio;
+        uint hq = active_sg ? (g * ratio + vsg) : (g * ratio);
+        uint npt = HD / 32u;
+        uint d0 = vlane * npt;
+        float scale = inversesqrt(float(HD));
+
+        float qv[4][4];
+        for (uint r = 0u; r < 4u; r++) {
+            uint m = m0 + r;
+            for (uint i = 0u; i < 4u; i++) {
+                qv[r][i] = (active_sg && m < M && i < npt)
+                    ? F(pc.b).v[((m * NH + hq) * HD) + d0 + i] * scale : 0.0;
+            }
+        }
+
+        float ninf = uintBitsToFloat(0xff800000u);
+        float mx[4] = float[4](ninf, ninf, ninf, ninf);
+        float l[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float o[4][4];
+        for (uint r = 0u; r < 4u; r++) for (uint i = 0u; i < 4u; i++) o[r][i] = 0.0;
+
+        if (s == DS4_DFL_DSPLITS) {
+            for (uint j = 0u; j < M; j++) {
+                uint64_t kv_addr = (uint64_t(j * NKV + g) * uint64_t(HD) + uint64_t(d0)) * 4ul;
+                F kb = F(pc.c + kv_addr);
+                F vb = F(pc.d + kv_addr);
+                float kf[4], vf[4];
+                for (uint i = 0u; i < 4u; i++) {
+                    kf[i] = i < npt ? kb.v[i] : 0.0;
+                    vf[i] = i < npt ? vb.v[i] : 0.0;
+                }
+                for (uint r = 0u; r < 4u; r++) {
+                    uint m = m0 + r;
+                    bool do_r = active_sg && m < M && (pc.submode == 0u || j <= m);
+                    float dsum = 0.0;
+                    if (do_r) {
+                        for (uint i = 0u; i < 4u; i++) dsum = fma(qv[r][i], kf[i], dsum);
+                    }
+                    float sc = vwarp_sum(do_r ? dsum : 0.0, vsg, vlane);
+                    if (do_r) {
+                        float mn = max(mx[r], sc);
+                        float cf = (mx[r] == ninf) ? 0.0 : exp(mx[r] - mn);
+                        float e = exp(sc - mn);
+                        l[r] = fma(l[r], cf, e);
+                        for (uint i = 0u; i < 4u; i++) o[r][i] = fma(o[r][i], cf, e * vf[i]);
+                        mx[r] = mn;
+                    }
+                }
+            }
+        } else {
+            for (uint t0 = 0u; t0 < cnt; t0 += 8u) {
+                uint tcnt = min(8u, cnt - t0);
+                for (uint idx = tid; idx < tcnt * HD; idx += 256u) {
+                    uint row = idx / HD;
+                    uint d = idx - row * HD;
+                    uint slot = uint(k0 + int(j0 + t0 + row)) & (WIN - 1u);
+                    uint64_t off = (uint64_t(g * WIN + slot) * uint64_t(HD) + uint64_t(d)) * 2ul;
+                    s_kv[row][d] = U16(pc.e + off).v[0];
+                    s_kv[8u + row][d] = U16(pc.f + off).v[0];
+                }
+                barrier();
+                for (uint j = 0u; j < tcnt; j++) {
+                    int kpos = k0 + int(j0 + t0 + j);
+                    float kf[4], vf[4];
+                    for (uint i = 0u; i < 4u; i++) {
+                        kf[i] = i < npt ? bf16_to_f32(s_kv[j][d0 + i]) : 0.0;
+                        vf[i] = i < npt ? bf16_to_f32(s_kv[8u + j][d0 + i]) : 0.0;
+                    }
+                    for (uint r = 0u; r < 4u; r++) {
+                        uint m = m0 + r;
+                        bool do_r = active_sg && m < M && (kpos >= p + int(m) - int(WIN - 1u));
+                        float dsum = 0.0;
+                        if (do_r) {
+                            for (uint i = 0u; i < 4u; i++) dsum = fma(qv[r][i], kf[i], dsum);
+                        }
+                        float sc = vwarp_sum(do_r ? dsum : 0.0, vsg, vlane);
+                        if (do_r) {
+                            float mn = max(mx[r], sc);
+                            float cf = (mx[r] == ninf) ? 0.0 : exp(mx[r] - mn);
+                            float e = exp(sc - mn);
+                            l[r] = fma(l[r], cf, e);
+                            for (uint i = 0u; i < 4u; i++) o[r][i] = fma(o[r][i], cf, e * vf[i]);
+                            mx[r] = mn;
+                        }
+                    }
+                }
+                barrier();
+            }
+        }
+
+        if (!active_sg) return;
+        for (uint r = 0u; r < 4u; r++) {
+            uint m = m0 + r;
+            if (m >= M) continue;
+            uint64_t po = ((uint64_t(s) * NH + hq) * M + m) * uint64_t(DS4_DFL_DPART) * 4ul;
+            F part = F(pc.out_a + po);
+            if (vlane == 0u) {
+                part.v[0] = mx[r];
+                part.v[1] = l[r];
+            }
+            if (mx[r] > ninf) {
+                for (uint i = 0u; i < npt; i++) part.v[4u + d0 + i] = o[r][i];
+            }
+        }
+    } else {
+        /* attn_comb: out_a=out_f32, b=part */
+        uint hq = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
+        uint NH = pc.n_q_head, M = pc.mc_or_M, HD = pc.head_dim, WIN = pc.win;
+        if (hq >= NH || m >= M) return;
+        int p = pc.pos0;
+        int k0 = p > int(WIN - 1u) ? (p - int(WIN - 1u)) : 0;
+        uint nctx = p > k0 ? uint(p - k0) : 0u;
+        uint chunk = max(32u, (nctx + DS4_DFL_DSPLITS - 1u) / DS4_DFL_DSPLITS);
+        uint n_act = nctx > 0u ? ((nctx + chunk - 1u) / chunk) : 0u;
+        uint64_t hm_off = uint64_t(hq * M + m) * uint64_t(DS4_DFL_DPART) * 4ul;
+        uint64_t s_stride = uint64_t(NH * M) * uint64_t(DS4_DFL_DPART) * 4ul;
+        float ninf = uintBitsToFloat(0xff800000u);
+
+        float mx = F(pc.b + uint64_t(DS4_DFL_DSPLITS) * s_stride + hm_off).v[0];
+        for (uint s = 0u; s < n_act; s++) mx = max(mx, F(pc.b + uint64_t(s) * s_stride + hm_off).v[0]);
+
+        F outv = F(pc.out_a);
+        for (uint d = tid; d < HD; d += 256u) {
+            float L = 0.0, O = 0.0;
+            for (uint s = 0u; s < n_act; s++) {
+                F pp = F(pc.b + uint64_t(s) * s_stride + hm_off);
+                float ms = pp.v[0];
+                if (ms == ninf) continue;
+                float cf = exp(ms - mx);
+                L = fma(pp.v[1], cf, L);
+                O = fma(pp.v[4u + d], cf, O);
+            }
+            {
+                F pp = F(pc.b + uint64_t(DS4_DFL_DSPLITS) * s_stride + hm_off);
+                float ms = pp.v[0];
+                if (ms != ninf) {
+                    float cf = exp(ms - mx);
+                    L = fma(pp.v[1], cf, L);
+                    O = fma(pp.v[4u + d], cf, O);
+                }
+            }
+            outv.v[(m * NH + hq) * HD + d] = (L > 0.0) ? (O / L) : 0.0;
+        }
+    }
+}

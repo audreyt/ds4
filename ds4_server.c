@@ -6,6 +6,7 @@
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
 #include "ds4_opencc.h"
+#include "ds4_ane.h"
 #include "ds4_tp.h"
 #include "rax.h"
 
@@ -7155,6 +7156,7 @@ static bool http_response_with_headers(int fd, bool enable_cors, int code, const
     const char *reason = code == 200 ? "OK" :
                          code == 204 ? "No Content" :
                          code == 400 ? "Bad Request" :
+                         code == 401 ? "Unauthorized" :
                          code == 404 ? "Not Found" :
                          code == 409 ? "Conflict" :
                          code == 422 ? "Unprocessable Entity" :
@@ -7193,6 +7195,13 @@ static bool http_error(int fd, bool enable_cors, int code, const char *msg) {
     bool ok = http_response(fd, enable_cors, code, "application/json", b.ptr);
     buf_free(&b);
     return ok;
+}
+
+static bool http_error_unauthorized(int fd, bool enable_cors) {
+    return http_response_with_headers(
+        fd, enable_cors, 401, "application/json",
+        "WWW-Authenticate: Bearer\r\n",
+        "{\"error\":{\"message\":\"unauthorized\",\"type\":\"authentication_error\"}}\n");
 }
 
 static const char *context_length_error_param(const request *r) {
@@ -10589,6 +10598,10 @@ struct server {
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
     bool enable_cors;
+    const char *api_key;
+    char *api_key_owned;
+    const char *model_alias;
+    bool offline;
     bool ready;
     bool has_default_seed;
     int64_t default_seed_signed;
@@ -15511,11 +15524,13 @@ static void *slot_worker_main(void *arg) {
 typedef struct {
     char method[8];
     char path[256];
+    char *authorization;
     char *body;
     size_t body_len;
 } http_request;
 
 static void http_request_free(http_request *r) {
+    free(r->authorization);
     free(r->body);
     memset(r, 0, sizeof(*r));
 }
@@ -15547,6 +15562,30 @@ static long content_length(const char *h, size_t n) {
     return 0;
 }
 
+static char *http_header_value(const char *h, size_t n, const char *name) {
+    const size_t name_len = strlen(name);
+    const char *p = h, *end = h + n;
+    /* Skip the HTTP request line before matching header names. */
+    while (p < end && *p != '\n') p++;
+    if (p < end) p++;
+    while (p < end) {
+        const char *line = p;
+        while (p < end && *p != '\n') p++;
+        size_t len = (size_t)(p - line);
+        if (len && line[len - 1] == '\r') len--;
+        if (len > name_len && strncasecmp(line, name, name_len) == 0 &&
+            line[name_len] == ':') {
+            const char *v = line + name_len + 1;
+            const char *vend = line + len;
+            while (v < vend && (*v == ' ' || *v == '\t')) v++;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            return xstrndup(v, (size_t)(vend - v));
+        }
+        if (p < end) p++;
+    }
+    return NULL;
+}
+
 static bool read_http_request(int fd, http_request *r) {
     buf b = {0};
     ssize_t hend = -1;
@@ -15576,6 +15615,7 @@ static bool read_http_request(int fd, http_request *r) {
 
     long clen = content_length(b.ptr, (size_t)hend);
     if (clen < 0 || (size_t)clen > max_body) goto fail;
+    r->authorization = http_header_value(b.ptr, (size_t)hend, "Authorization");
     while (b.len < (size_t)hend + (size_t)clen) {
         char tmp[8192];
         ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
@@ -15591,6 +15631,8 @@ static bool read_http_request(int fd, http_request *r) {
     buf_free(&b);
     return true;
 fail:
+    free(r->authorization);
+    r->authorization = NULL;
     buf_free(&b);
     return false;
 }
@@ -15643,12 +15685,38 @@ static void append_model_json_values(buf *b, const char *id, const char *name,
 }
 
 static void append_model_json(buf *b, const server *s, const char *id) {
+    const char *mname = (s && s->engine)
+        ? ds4_engine_model_name(s->engine)
+        : ((s && s->model_alias && s->model_alias[0]) ? s->model_alias : id);
+    const bool has_vision = (s && s->engine) ? ds4_engine_has_vision(s->engine) : false;
     append_model_json_values(b,
                              id,
-                             ds4_engine_model_name(s->engine),
-                             s->ctx_size,
-                             s->default_tokens,
-                             ds4_engine_has_vision(s->engine));
+                             mname,
+                             s ? s->ctx_size : 0,
+                             s ? s->default_tokens : 0,
+                             has_vision);
+}
+
+static bool server_alias_is_redundant(const server *s, const char *alias) {
+    if (!alias || !alias[0]) return true;
+    if (!s || !s->engine) return false;
+    if (ds4_engine_is_deepseek41(s->engine)) {
+        return !strcmp(alias, server_model_id_from_engine(s->engine));
+    }
+    if (ds4_engine_is_qwen4(s->engine) || ds4_engine_is_glm_dsa(s->engine)) {
+        const char *base = server_model_id_from_engine(s->engine);
+        char chat_id[64], reasoner_id[64];
+        snprintf(chat_id, sizeof(chat_id), "%s-chat", base);
+        snprintf(reasoner_id, sizeof(reasoner_id), "%s-reasoner", base);
+        return !strcmp(alias, base) || !strcmp(alias, chat_id) ||
+               !strcmp(alias, reasoner_id);
+    }
+    return !strcmp(alias, "deepseek-v4-flash") || !strcmp(alias, "deepseek-v4-pro");
+}
+
+static const char *server_model_default_id(const server *s) {
+    if (s && s->model_alias && s->model_alias[0]) return s->model_alias;
+    return (s && s->engine) ? server_model_id_from_engine(s->engine) : "";
 }
 
 static bool send_model(server *s, int fd, const char *id) {
@@ -15663,22 +15731,31 @@ static bool send_model(server *s, int fd, const char *id) {
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
-    if (ds4_engine_is_deepseek41(s->engine)) {
-        append_model_json(&b, s, server_model_id_from_engine(s->engine));
-    } else if (ds4_engine_is_qwen4(s->engine) || ds4_engine_is_glm_dsa(s->engine)) {
-        const char *base = server_model_id_from_engine(s->engine);
-        char variant[64];
-        append_model_json(&b, s, base);
-        buf_putc(&b, ',');
-        snprintf(variant, sizeof(variant), "%s-chat", base);
-        append_model_json(&b, s, variant);
-        buf_putc(&b, ',');
-        snprintf(variant, sizeof(variant), "%s-reasoner", base);
-        append_model_json(&b, s, variant);
-    } else {
-        append_model_json(&b, s, "deepseek-v4-flash");
-        buf_putc(&b, ',');
-        append_model_json(&b, s, "deepseek-v4-pro");
+    bool need_comma = false;
+    if (s->model_alias && s->model_alias[0] &&
+        !server_alias_is_redundant(s, s->model_alias)) {
+        append_model_json(&b, s, s->model_alias);
+        need_comma = true;
+    }
+    if (s->engine) {
+        if (need_comma) buf_putc(&b, ',');
+        if (ds4_engine_is_deepseek41(s->engine)) {
+            append_model_json(&b, s, server_model_id_from_engine(s->engine));
+        } else if (ds4_engine_is_qwen4(s->engine) || ds4_engine_is_glm_dsa(s->engine)) {
+            const char *base = server_model_id_from_engine(s->engine);
+            char variant[64];
+            append_model_json(&b, s, base);
+            buf_putc(&b, ',');
+            snprintf(variant, sizeof(variant), "%s-chat", base);
+            append_model_json(&b, s, variant);
+            buf_putc(&b, ',');
+            snprintf(variant, sizeof(variant), "%s-reasoner", base);
+            append_model_json(&b, s, variant);
+        } else {
+            append_model_json(&b, s, "deepseek-v4-flash");
+            buf_putc(&b, ',');
+            append_model_json(&b, s, "deepseek-v4-pro");
+        }
     }
     buf_puts(&b, "]}\n");
     bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
@@ -15864,6 +15941,45 @@ static bool server_try_handle_parity_route(server *s, int fd, const http_request
     return false;
 }
 
+static bool server_constant_time_eq(const char *a, size_t a_len, const char *b) {
+    size_t b_len = strlen(b);
+    volatile unsigned char diff = (unsigned char)(a_len != b_len);
+    for (size_t i = 0; i < b_len; i++) {
+        unsigned char ca = i < a_len ? (unsigned char)a[i] : 0u;
+        diff = (unsigned char)(diff | (ca ^ (unsigned char)b[i]));
+    }
+    return diff == 0u;
+}
+
+static bool server_request_authorized(const server *s, const http_request *hr) {
+    if (!s || !s->api_key || !s->api_key[0]) return true;
+    if (!hr || !hr->method[0]) return false;
+    if (!strcmp(hr->method, "OPTIONS")) return true;
+    if (!strcmp(hr->method, "GET") &&
+        (!strcmp(hr->path, "/health") || !strcmp(hr->path, "/ready"))) {
+        return true;
+    }
+    const char *auth = hr->authorization;
+    if (!auth) return false;
+    while (*auth == ' ' || *auth == '\t') auth++;
+    if (strncasecmp(auth, "Bearer", 6) != 0) return false;
+    auth += 6;
+    if (*auth != ' ' && *auth != '\t') return false;
+    while (*auth == ' ' || *auth == '\t') auth++;
+    size_t len = strlen(auth);
+    while (len > 0 && (auth[len - 1] == ' ' || auth[len - 1] == '\t' ||
+                       auth[len - 1] == '\r' || auth[len - 1] == '\n')) {
+        len--;
+    }
+    return server_constant_time_eq(auth, len, s->api_key);
+}
+
+static bool server_auth_enforce(server *s, int fd, const http_request *hr) {
+    if (server_request_authorized(s, hr)) return true;
+    http_error_unauthorized(fd, s ? s->enable_cors : false);
+    return false;
+}
+
 static void *client_main(void *arg) {
     client_arg *ca = arg;
     server *s = ca->srv;
@@ -15878,6 +15994,11 @@ static void *client_main(void *arg) {
 
     if (!strcmp(hr.method, "OPTIONS")) {
         http_response(fd, s->enable_cors, 204, NULL, "");
+        http_request_free(&hr);
+        goto done;
+    }
+
+    if (!server_auth_enforce(s, fd, &hr)) {
         http_request_free(&hr);
         goto done;
     }
@@ -15899,11 +16020,14 @@ static void *client_main(void *arg) {
     }
     const char *model_path_prefix = "/v1/models/";
     const size_t model_path_prefix_len = strlen(model_path_prefix);
+    const char *req_model_id = hr.path + model_path_prefix_len;
     if (!strcmp(hr.method, "GET") &&
         !strncmp(hr.path, model_path_prefix, model_path_prefix_len) &&
-        server_model_alias_known(hr.path + model_path_prefix_len))
+        ((s->model_alias && s->model_alias[0] &&
+          !strcmp(req_model_id, s->model_alias)) ||
+         server_model_alias_known(req_model_id)))
     {
-        send_model(s, fd, hr.path + model_path_prefix_len);
+        send_model(s, fd, req_model_id);
         http_request_free(&hr);
         goto done;
     }
@@ -15942,7 +16066,7 @@ static void *client_main(void *arg) {
     }
     if (!req.model_from_request) {
         free(req.model);
-        req.model = xstrdup(server_model_id_from_engine(s->engine));
+        req.model = xstrdup(server_model_default_id(s));
     }
     if (request_exceeds_context(&req, ctx_size)) {
         http_error_context_length_exceeded(fd, s->enable_cors, &req, req.prompt.len, ctx_size);
@@ -16042,6 +16166,10 @@ typedef struct {
     int64_t default_seed_signed;
     uint64_t default_seed;
     const char *opencc_spec;
+    const char *api_key;
+    const char *api_key_file;
+    const char *alias;
+    bool offline;
 } server_config;
 
 static int parse_i64_arg(const char *s, const char *opt, int64_t *out) {
@@ -16161,6 +16289,7 @@ static void server_close_resources(server *s) {
     if (s->tp_leader) ds4_tp_send_stop(s->tp_leader);
     ds4_engine_close(s->engine);
     ds4_tp_free(s->tp_leader);
+    free(s->api_key_owned);
     memset(s, 0, sizeof(*s));
 }
 
@@ -16428,6 +16557,26 @@ static server_config parse_options(int argc, char **argv) {
             c.gpu_devices_arg = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--cuda-tensor-parallel")) {
             c.engine.cuda_tensor_parallel = true;
+        } else if (!strcmp(arg, "--api-key")) {
+            c.api_key = need_arg(&i, argc, argv, arg);
+            if (!c.api_key[0]) {
+                server_log(DS4_LOG_DEFAULT, "ds4-server: --api-key must not be empty");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--api-key-file")) {
+            c.api_key_file = need_arg(&i, argc, argv, arg);
+            if (!c.api_key_file[0]) {
+                server_log(DS4_LOG_DEFAULT, "ds4-server: --api-key-file must not be empty");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--alias")) {
+            c.alias = need_arg(&i, argc, argv, arg);
+            if (!c.alias[0]) {
+                server_log(DS4_LOG_DEFAULT, "ds4-server: --alias must not be empty");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--offline")) {
+            c.offline = true;
         } else if (!strcmp(arg, "--backend")) {
             c.engine.backend = parse_backend_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--cpu")) {
@@ -16437,6 +16586,10 @@ static server_config parse_options(int argc, char **argv) {
             usage(stderr, NULL);
             exit(2);
         }
+    }
+    if (c.api_key && c.api_key_file) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: --api-key and --api-key-file are mutually exclusive");
+        exit(2);
     }
     if (c.kv_cache.cold_max_tokens > 0 &&
         c.kv_cache.cold_max_tokens < c.kv_cache.min_tokens)
@@ -16492,6 +16645,67 @@ static server_config parse_options(int argc, char **argv) {
     return c;
 }
 
+static char *server_load_api_key_file(const char *path, char *err, size_t errlen) {
+    if (!path || !path[0]) {
+        if (err && errlen) snprintf(err, errlen, "empty --api-key-file path");
+        return NULL;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        if (err && errlen) {
+            snprintf(err, errlen, "failed to open --api-key-file %s: %s",
+                     path, strerror(errno));
+        }
+        return NULL;
+    }
+    char raw[4098];
+    size_t n = fread(raw, 1u, sizeof(raw) - 1u, fp);
+    int read_err = ferror(fp);
+    fclose(fp);
+    if (read_err) {
+        if (err && errlen) snprintf(err, errlen, "failed to read --api-key-file %s", path);
+        return NULL;
+    }
+    if (n >= sizeof(raw) - 1u) {
+        if (err && errlen) snprintf(err, errlen, "--api-key-file %s exceeds 4096 bytes", path);
+        return NULL;
+    }
+    raw[n] = '\0';
+    const char *start = raw;
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') start++;
+    size_t len = strlen(start);
+    while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t' ||
+                       start[len - 1] == '\r' || start[len - 1] == '\n')) {
+        len--;
+    }
+    if (len == 0) {
+        if (err && errlen) snprintf(err, errlen, "--api-key-file %s is empty", path);
+        return NULL;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (start[i] == '\0' || start[i] == '\r' || start[i] == '\n') {
+            if (err && errlen) {
+                snprintf(err, errlen, "--api-key-file %s contains invalid control/newline bytes",
+                         path);
+            }
+            return NULL;
+        }
+    }
+    return xstrndup(start, len);
+}
+
+static const char *server_resolve_api_key(const char *cli_key, const char *file_key) {
+    if (file_key && file_key[0]) return file_key;
+    if (cli_key && cli_key[0]) return cli_key;
+    const char *env_key = getenv("DS4_API_KEY");
+    if (env_key && env_key[0]) return env_key;
+    return NULL;
+}
+
+static void server_apply_offline_env(bool offline) {
+    if (offline) setenv("HF_HUB_OFFLINE", "1", 1);
+}
+
 #ifndef DS4_SERVER_TEST
 static void server_request_worker_stop(server *s) {
     pthread_mutex_lock(&s->mu);
@@ -16520,9 +16734,28 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
 
     server_config cfg = parse_options(argc, argv);
+    server_apply_offline_env(cfg.offline);
+    char *api_key_owned = NULL;
+    if (cfg.api_key_file) {
+        char key_err[256] = {0};
+        api_key_owned = server_load_api_key_file(cfg.api_key_file, key_err, sizeof(key_err));
+        if (!api_key_owned) {
+            server_log(DS4_LOG_DEFAULT, "ds4-server: %s", key_err);
+            return 2;
+        }
+    }
+    const char *resolved_api_key = server_resolve_api_key(cfg.api_key, api_key_owned);
     if (cfg.chdir_path && chdir(cfg.chdir_path) != 0) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: failed to chdir to %s: %s",
                    cfg.chdir_path, strerror(errno));
+        free(api_key_owned);
+        return 1;
+    }
+    if (cfg.offline && access(cfg.engine.model_path, R_OK) != 0) {
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: --offline requires local readable model %s: %s",
+                   cfg.engine.model_path, strerror(errno));
+        free(api_key_owned);
         return 1;
     }
 
@@ -16540,11 +16773,15 @@ int main(int argc, char **argv) {
                                &gpu_cfg, &skip_cuda,
                                gpu_err, sizeof(gpu_err)) != 0) {
             fprintf(stderr, "ds4-server: %s\n", gpu_err);
+            free(api_key_owned);
             return 2;
         }
         cfg.engine.backend = skip_cuda ? DS4_BACKEND_CPU : DS4_BACKEND_CUDA;
         if (skip_cuda) {
-            if (ds4_engine_open(&engine, &cfg.engine) != 0) return 1;
+            if (ds4_engine_open(&engine, &cfg.engine) != 0) {
+                free(api_key_owned);
+                return 1;
+            }
         } else {
             const bool was_auto =
                 (cfg.gpu_vram_arg && !strcmp(cfg.gpu_vram_arg, "auto")) ||
@@ -16556,9 +16793,13 @@ int main(int argc, char **argv) {
                 fflush(stdout);
             }
             if (ds4_engine_create_with_gpu_config(
-                    &engine, &cfg.engine, &gpu_cfg) != 0) return 1;
+                    &engine, &cfg.engine, &gpu_cfg) != 0) {
+                free(api_key_owned);
+                return 1;
+            }
         }
     } else if (ds4_engine_open(&engine, &cfg.engine) != 0) {
+        free(api_key_owned);
         return 1;
     }
 
@@ -16568,8 +16809,11 @@ int main(int argc, char **argv) {
         };
         int rc = ds4_dist_run(engine, &cfg.engine.distributed, &gen);
         ds4_engine_close(engine);
+        free(api_key_owned);
         return rc;
     }
+
+    ds4_ane_log_status();
 
     ds4_tp *tp_leader = NULL;
     if (cfg.engine.tp.role == DS4_TP_LEADER) {
@@ -16626,6 +16870,11 @@ int main(int argc, char **argv) {
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
+    s.api_key = resolved_api_key;
+    s.api_key_owned = api_key_owned;
+    api_key_owned = NULL;
+    s.model_alias = cfg.alias;
+    s.offline = cfg.offline;
     s.has_default_seed = cfg.has_default_seed;
     s.default_seed_signed = cfg.default_seed_signed;
     s.default_seed = cfg.default_seed;
@@ -24197,6 +24446,111 @@ void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
     test_pr2_parity_features();
+    /* 8. Auth bearer enforcement, --api-key-file, --alias, and --offline env. */
+    {
+        int sv[2];
+        char key_path[128], empty_path[128];
+        snprintf(key_path, sizeof(key_path), "/tmp/ds4_test_apikey_%ld.txt", (long)getpid());
+        snprintf(empty_path, sizeof(empty_path), "/tmp/ds4_test_apikey_empty_%ld.txt", (long)getpid());
+        FILE *kfp = fopen(key_path, "wb");
+        TEST_ASSERT(kfp != NULL);
+        fputs("  omarchy-secret-token\r\n", kfp);
+        fclose(kfp);
+        kfp = fopen(empty_path, "wb");
+        TEST_ASSERT(kfp != NULL);
+        fputs("  \r\n", kfp);
+        fclose(kfp);
+
+        char kerr[256] = {0};
+        char *loaded = server_load_api_key_file(key_path, kerr, sizeof(kerr));
+        TEST_ASSERT(loaded != NULL && strcmp(loaded, "omarchy-secret-token") == 0);
+        TEST_ASSERT(server_load_api_key_file(empty_path, kerr, sizeof(kerr)) == NULL);
+        TEST_ASSERT(server_load_api_key_file("/nonexistent/ds4_key_file", kerr, sizeof(kerr)) == NULL);
+        unlink(key_path);
+        unlink(empty_path);
+
+        const char *saved_api_env = getenv("DS4_API_KEY");
+        char *saved_api_copy = saved_api_env ? xstrdup(saved_api_env) : NULL;
+        setenv("DS4_API_KEY", "env-secret-key", 1);
+        TEST_ASSERT(strcmp(server_resolve_api_key(NULL, NULL), "env-secret-key") == 0);
+        TEST_ASSERT(strcmp(server_resolve_api_key("cli-key", NULL), "cli-key") == 0);
+        TEST_ASSERT(strcmp(server_resolve_api_key("cli-key", loaded), loaded) == 0);
+        if (saved_api_copy) { setenv("DS4_API_KEY", saved_api_copy, 1); free(saved_api_copy); }
+        else unsetenv("DS4_API_KEY");
+
+        const char *saved_hf = getenv("HF_HUB_OFFLINE");
+        char *saved_hf_copy = saved_hf ? xstrdup(saved_hf) : NULL;
+        unsetenv("HF_HUB_OFFLINE");
+        server_apply_offline_env(false);
+        TEST_ASSERT(getenv("HF_HUB_OFFLINE") == NULL);
+        server_apply_offline_env(true);
+        TEST_ASSERT(getenv("HF_HUB_OFFLINE") != NULL && strcmp(getenv("HF_HUB_OFFLINE"), "1") == 0);
+        if (saved_hf_copy) { setenv("HF_HUB_OFFLINE", saved_hf_copy, 1); free(saved_hf_copy); }
+        else unsetenv("HF_HUB_OFFLINE");
+
+        server as = {0};
+        as.api_key = loaded;
+        as.model_alias = "omarchy/qwen4-35b-a3b";
+        as.ctx_size = 32768;
+        as.default_tokens = 4096;
+        TEST_ASSERT(strcmp(server_model_default_id(&as), "omarchy/qwen4-35b-a3b") == 0);
+
+        /* Parse Authorization header over socketpair and enforce Bearer auth. */
+        const char *bad_req_txt =
+            "GET /v1/models HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer wrong-token\r\n\r\n";
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        ssize_t wn = write(sv[1], bad_req_txt, strlen(bad_req_txt));
+        TEST_ASSERT(wn == (ssize_t)strlen(bad_req_txt));
+        shutdown(sv[1], SHUT_WR);
+        http_request rbad = {0};
+        TEST_ASSERT(read_http_request(sv[0], &rbad));
+        TEST_ASSERT(rbad.authorization && strcmp(rbad.authorization, "Bearer wrong-token") == 0);
+        TEST_ASSERT(!server_auth_enforce(&as, sv[0], &rbad));
+        shutdown(sv[0], SHUT_WR);
+        char *resp = read_socket_text(sv[1]);
+        TEST_ASSERT(resp && strstr(resp, "401 Unauthorized") && strstr(resp, "WWW-Authenticate: Bearer"));
+        free(resp);
+        http_request_free(&rbad);
+        close(sv[0]); close(sv[1]);
+
+        /* Missing Authorization allowed for /health, /ready, OPTIONS, blocked for /status and /v1/messages/count_tokens. */
+        http_request rprobe = {0};
+        snprintf(rprobe.method, sizeof(rprobe.method), "GET");
+        snprintf(rprobe.path, sizeof(rprobe.path), "/health");
+        TEST_ASSERT(server_request_authorized(&as, &rprobe));
+        snprintf(rprobe.path, sizeof(rprobe.path), "/ready");
+        TEST_ASSERT(server_request_authorized(&as, &rprobe));
+        snprintf(rprobe.method, sizeof(rprobe.method), "OPTIONS");
+        snprintf(rprobe.path, sizeof(rprobe.path), "/v1/chat/completions");
+        TEST_ASSERT(server_request_authorized(&as, &rprobe));
+        snprintf(rprobe.method, sizeof(rprobe.method), "GET");
+        snprintf(rprobe.path, sizeof(rprobe.path), "/status");
+        TEST_ASSERT(!server_request_authorized(&as, &rprobe));
+        snprintf(rprobe.method, sizeof(rprobe.method), "POST");
+        snprintf(rprobe.path, sizeof(rprobe.path), "/v1/messages/count_tokens");
+        TEST_ASSERT(!server_request_authorized(&as, &rprobe));
+
+        /* Valid bearer token (case-insensitive scheme, extra spacing) allowed and /v1/models lists alias. */
+        const char *good_req_txt =
+            "GET /v1/models HTTP/1.1\r\n"
+            "authorization:   bearer   omarchy-secret-token  \r\n\r\n";
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        TEST_ASSERT(write(sv[1], good_req_txt, strlen(good_req_txt)) == (ssize_t)strlen(good_req_txt));
+        shutdown(sv[1], SHUT_WR);
+        http_request rgood = {0};
+        TEST_ASSERT(read_http_request(sv[0], &rgood));
+        TEST_ASSERT(server_auth_enforce(&as, sv[0], &rgood));
+        TEST_ASSERT(send_models(&as, sv[0]));
+        shutdown(sv[0], SHUT_WR);
+        resp = read_socket_text(sv[1]);
+        TEST_ASSERT(resp && strstr(resp, "200 OK") && strstr(resp, "\"id\":\"omarchy/qwen4-35b-a3b\""));
+        free(resp);
+        http_request_free(&rgood);
+        close(sv[0]); close(sv[1]);
+        free(loaded);
+    }
     test_systemone_clairic_suite();
 }
 

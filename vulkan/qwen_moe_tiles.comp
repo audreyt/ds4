@@ -6,9 +6,55 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "float16.glsl"
 #include "qwen_moe_common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Ref { uint v[]; };
 layout(constant_id=0) const uint WEIGHT_TYPE=16u;
 layout(constant_id=1) const uint DOWN=0u;
-layout(constant_id=2) const uint SHARED_TYPE=8u;
+layout(constant_id=2) const uint REPACK_KIND=0u; /* 0 = raw, 1 = Q2_K_C224, 2 = IQ2_BN */
+
+float weight_c224(uint64_t rptr, uint i) {
+    uint ng = pc.in_dim >> 4u;
+    uint sc_off = ng * 4u;
+    uint dm_off = (ng * 5u + 3u) & ~3u;
+    uint g_abs = i >> 4u;
+    uint lane16 = i & 15u;
+    uint b = g_abs >> 4u;
+    uint qword = U32Ref(rptr + uint64_t(g_abs) * 4ul).v[0];
+    uint q = (qword >> (lane16 * 2u)) & 3u;
+    uint sc = uint(U8Ref(rptr + uint64_t(sc_off) + uint64_t(g_abs)).v[0]);
+    float d = float(F16Ref(rptr + uint64_t(dm_off) + uint64_t(b) * 4ul).v[0]);
+    float m = float(F16Ref(rptr + uint64_t(dm_off) + uint64_t(b) * 4ul + 2ul).v[0]);
+    return d * float(sc & 15u) * float(q) - m * float(sc >> 4u);
+}
+
+vec2 weight_iq2_bn_gu(uint expert, uint row, uint i) {
+    uint half_ne = pc.n_expert >> 1u;
+    bool hi = expert >= half_ne;
+    uint e_loc = hi ? (expert - half_ne) : expert;
+    uint64_t base = hi ? pc.up : pc.gate;
+    uint nk = pc.in_dim >> 5u;
+    uint nb = pc.in_dim >> 8u;
+    uint64_t half_rows = uint64_t(half_ne) * uint64_t(pc.out_dim);
+    uint64_t ridx = uint64_t(e_loc) * uint64_t(pc.out_dim) + uint64_t(row);
+    uint64_t qp = base + (ridx * uint64_t(nk) + uint64_t(i >> 5u)) * 16ul;
+    uint64_t dp = base + (half_rows * uint64_t(nk) * 4ul + ridx * uint64_t(nb) + uint64_t(i >> 8u)) * 4ul;
+    uint j = (i & 31u) >> 3u;
+    uint k = i & 7u;
+    uint ag = U32Ref(qp).v[0];
+    uint as = U32Ref(qp).v[1];
+    uint ug = U32Ref(qp).v[2];
+    uint us = U32Ref(qp).v[3];
+    uint gi = (ag >> (8u * j)) & 0xffu;
+    uint ui = (ug >> (8u * j)) & 0xffu;
+    float dg = float(F16Ref(dp).v[0]) * (0.5 + float(as >> 28u)) * 0.25;
+    float du = float(F16Ref(dp + 2ul).v[0]) * (0.5 + float(us >> 28u)) * 0.25;
+    uint gsigns = uint(U8Ref(pc.signs).v[(as >> (7u * j)) & 127u]);
+    uint usigns = uint(U8Ref(pc.signs).v[(us >> (7u * j)) & 127u]);
+    uint64_t ggrid = U64Ref(pc.grid).v[gi];
+    uint64_t ugrid = U64Ref(pc.grid).v[ui];
+    float g = dg * float((ggrid >> (8u * k)) & 255ul) * (((gsigns >> k) & 1u) != 0u ? -1.0 : 1.0);
+    float u = du * float((ugrid >> (8u * k)) & 255ul) * (((usigns >> k) & 1u) != 0u ? -1.0 : 1.0);
+    return vec2(g, u);
+}
 
 /* Expert-grouped token tiles reuse dequantized weights across eight rows. */
 layout(local_size_x=128) in;
@@ -36,15 +82,27 @@ void main() {
         output_addr[j]=pc.y+(p*pc.out_dim+row)*4ul;
         acc[j]=vec2(0.0);
     }
-    uint64_t offset=(uint64_t(pc.grouped>=3u?0u:expert)*pc.out_dim+row)*pc.row_bytes;
+    bool streamed = (pc.grouped == 3u || pc.grouped == 4u);
+    bool fp32_tile = (pc.grouped == 3u || pc.grouped >= 5u);
+    uint64_t offset=(uint64_t(streamed?0u:expert)*pc.out_dim+row)*pc.row_bytes;
     for(uint i=lane;i<pc.in_dim;i+=128u) {
-        float g=weight(pc.gate+offset,WEIGHT_TYPE,i);
-        if(pc.grouped!=3u) g=half_rte(g);
-        float u=DOWN!=0u?0.0:weight(pc.up+offset,WEIGHT_TYPE,i);
-        if(pc.grouped!=3u) u=half_rte(u);
+        float g, u;
+        if(REPACK_KIND == 1u && DOWN != 0u) {
+            g = weight_c224(pc.gate + offset, i);
+            u = 0.0;
+        } else if(REPACK_KIND == 2u && DOWN == 0u && !streamed) {
+            vec2 gu = weight_iq2_bn_gu(expert, row, i);
+            g = gu.x;
+            u = gu.y;
+        } else {
+            g = weight(pc.gate+offset,WEIGHT_TYPE,i);
+            u = DOWN!=0u?0.0:weight(pc.up+offset,WEIGHT_TYPE,i);
+        }
+        if(!fp32_tile) g=half_rte(g);
+        if(!fp32_tile) u=half_rte(u);
         for(uint j=0u;j<tile_tokens;j++) if(valid[j]) {
             float x=F32Ref(input_addr[j]).v[i];
-            if(pc.grouped!=3u) x=half_rte(x);
+            if(!fp32_tile) x=half_rte(x);
             acc[j]+=vec2(g,u)*x;
         }
     }

@@ -26,8 +26,8 @@ DS4_DSPARK_SUPPORT ?= gguf/DeepSeek-V4-Flash-DSpark-support-0731.gguf
 
 ifeq ($(UNAME_S),Darwin)
 METAL_LDLIBS := $(LDLIBS) -framework Foundation -framework Metal
-CORE_OBJS = ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_metal.o ds4_layer_pack.o ds4_engram.o ds4_steer.o ds4_opencc.o ds4_dflash2.o
-CPU_CORE_OBJS = ds4_cpu.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o ds4_steer.o ds4_opencc.o ds4_dflash2.o
+CORE_OBJS = ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_metal.o ds4_layer_pack.o ds4_engram.o ds4_steer.o ds4_opencc.o ds4_dflash2.o ds4_ane.o
+CPU_CORE_OBJS = ds4_cpu.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o ds4_steer.o ds4_opencc.o ds4_dflash2.o ds4_ane.o
 else
 CFLAGS += -D_GNU_SOURCE -fno-finite-math-only
 LDLIBS += -ldl
@@ -54,8 +54,8 @@ NVCCFLAGS ?= -O3 -g -lineinfo --use_fast_math $(NVCC_ARCH_FLAGS) -Xcompiler $(NA
 # Vendored llama.cpp mmq prefill tier (cuda/mmq/, see cuda/mmq/VENDOR.md).
 MMQ_INCLUDES := -Icuda/mmq
 MMQ_OBJS := cuda/mmq/ds4_ggml_stubs.o cuda/mmq/ds4_mmq.o cuda/mmq/ds4_mmq_d2r.o cuda/mmq/quantize.o cuda/mmq/mmid.o cuda/mmq/mmvq.o cuda/mmq/ds4_repack.o
-CORE_OBJS = ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_cuda.o ds4_layer_pack.o ds4_engram.o ds4_steer.o ds4_opencc.o ds4_dflash2.o $(MMQ_OBJS)
-CPU_CORE_OBJS = ds4_cpu.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o ds4_steer.o ds4_opencc.o ds4_dflash2.o
+CORE_OBJS = ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_cuda.o ds4_layer_pack.o ds4_engram.o ds4_steer.o ds4_opencc.o ds4_dflash2.o ds4_ane.o $(MMQ_OBJS)
+CPU_CORE_OBJS = ds4_cpu.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o ds4_steer.o ds4_opencc.o ds4_dflash2.o ds4_ane.o
 CUDA_LDLIBS ?= -lm -Xcompiler -pthread -L$(CUDA_HOME)/targets/sbsa-linux/lib -L$(CUDA_HOME)/lib64 -lcudart -lcublas -ldl
 HIPCC ?= $(shell command -v hipcc 2>/dev/null || echo /opt/rocm/bin/hipcc)
 ROCM_ARCH ?= gfx1151
@@ -73,7 +73,7 @@ endif
 ifeq ($(VULKAN),1)
 CFLAGS += -DDS4_VULKAN_BUILD
 QUALITY_CFLAGS += -DDS4_VULKAN_BUILD
-CORE_OBJS = ds4.o ds4_vulkan.o ds4_vulkan_unavailable.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o ds4_engram.o
+CORE_OBJS = ds4.o ds4_vulkan.o ds4_vulkan_unavailable.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o ds4_engram.o ds4_steer.o ds4_opencc.o ds4_dflash2.o ds4_ane.o
 DS4_LINK = $(CC)
 DS4_LINK_LIBS = $(VULKAN_LDLIBS)
 endif
@@ -456,7 +456,7 @@ cuda:
 
 strix-halo:
 	$(MAKE) -B ds4 ds4-server ds4-bench ds4-eval ds4-agent \
-		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o ds4_steer.o ds4_opencc.o ds4_dflash2.o $(ROCM_MMQ_OBJS)" \
+		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o ds4_steer.o ds4_opencc.o ds4_dflash2.o ds4_ane.o $(ROCM_MMQ_OBJS)" \
 		CFLAGS="$(CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
 		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)"
@@ -472,7 +472,7 @@ test-rocm:
 		test-session-state \
 		tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args tests/test_prompt_prefix \
 		ds4 ds4-server ds4-bench ds4-agent \
-		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o ds4_steer.o ds4_opencc.o ds4_dflash2.o $(ROCM_MMQ_OBJS)" \
+		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o ds4_steer.o ds4_opencc.o ds4_dflash2.o ds4_ane.o $(ROCM_MMQ_OBJS)" \
 		CFLAGS="$(CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
 		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)"
@@ -832,7 +832,7 @@ cpu: ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o ds4_eval_case
 
 # Vulkan uses the common engine API. DS4_TEST_QWEN4_ONLY=q2 selects Q2 parity.
 VULKAN_CFLAGS := $(filter-out -DDS4_VULKAN_BUILD,$(CFLAGS)) -DDS4_VULKAN_BUILD
-VULKAN_LDLIBS := -lvulkan -lm -pthread
+VULKAN_LDLIBS := -lvulkan -lm -pthread -ldl
 GLSLC ?= glslc
 VULKAN_SHADERS := $(wildcard vulkan/*.comp)
 VULKAN_SPV := $(VULKAN_SHADERS:.comp=.spv)
@@ -853,8 +853,8 @@ tests/test_qwen4_kernels_vulkan.o: tests/test_qwen4_kernels.c ds4.h ds4_gpu.h ds
 test-qwen4-vulkan: tests/test_qwen4_kernels_vulkan
 	./tests/test_qwen4_kernels_vulkan
 
-tests/test_qwen4_kernels_vulkan: tests/test_qwen4_kernels_vulkan.o ds4_vulkan.o | $(VULKAN_SPV)
-	$(CC) $(VULKAN_CFLAGS) -o $@ tests/test_qwen4_kernels_vulkan.o ds4_vulkan.o $(VULKAN_LDLIBS)
+tests/test_qwen4_kernels_vulkan: tests/test_qwen4_kernels_vulkan.o ds4_vulkan.o ds4_steer.o ds4_dflash2.o | $(VULKAN_SPV)
+	$(CC) $(VULKAN_CFLAGS) -o $@ tests/test_qwen4_kernels_vulkan.o ds4_vulkan.o ds4_steer.o ds4_dflash2.o $(VULKAN_LDLIBS)
 
 tests/test_vulkan_runtime: tests/test_vulkan_runtime.c ds4_vulkan.h ds4_vulkan.o | $(VULKAN_SPV)
 	$(CC) $(VULKAN_CFLAGS) -I. -o $@ $< ds4_vulkan.o $(VULKAN_LDLIBS)
@@ -951,6 +951,12 @@ ds4_steer.o: ds4_steer.c ds4_steer.h
 ds4_opencc.o: ds4_opencc.c ds4_opencc.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -c -o $@ ds4_opencc.c
 
+ds4_ane.o: ds4_ane.c ds4_ane.h
+	$(CC) $(CFLAGS) -c -o $@ ds4_ane.c
+
+tests/test_ane_h14: tests/test_ane_h14.c ds4_ane.o ds4_ane.h
+	$(CC) $(CFLAGS) -I. -o $@ $< ds4_ane.o -lm -pthread
+
 ds4_dflash2.o: ds4_dflash2.c ds4_dflash2.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -c -o $@ ds4_dflash2.c
 
@@ -972,7 +978,7 @@ ds4_prompt_prefix.o: ds4_prompt_prefix.c ds4_prompt_prefix.h ds4.h
 ds4_gpu_args.o: ds4_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_gpu_args.c
 
-ds4_server.o: ds4_server.c ds4_systemone.inc ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_steer.h ds4_opencc.h rax.h
+ds4_server.o: ds4_server.c ds4_systemone.inc ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_steer.h ds4_opencc.h ds4_ane.h rax.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_server.c
 
 ds4_bench.o: ds4_bench.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
@@ -993,7 +999,7 @@ ds4_web.o: ds4_web.c ds4_web.h
 ds4_kvstore.o: ds4_kvstore.c ds4_kvstore.h ds4.h ds4_ssd.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_kvstore.c
 
-ds4_test.o: tests/ds4_test.c ds4_server.c ds4_systemone.inc ds4.h ds4_image.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_opencc.h rax.h
+ds4_test.o: tests/ds4_test.c ds4_server.c ds4_systemone.inc ds4.h ds4_image.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_opencc.h ds4_ane.h rax.h
 	$(CC) $(CFLAGS) -Wno-unused-function -c -o $@ tests/ds4_test.c
 
 ds4_agent_test.o: tests/ds4_agent_test.c ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_tp.h ds4_help.h ds4_prompt_prefix.h ds4_kvstore.h ds4_web.h linenoise.h
@@ -1017,7 +1023,7 @@ ds4_cli_cpu.o: ds4_cli.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_prompt
 ds4_gpu_args_cpu.o: ds4_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_gpu_args.c
 
-ds4_server_cpu.o: ds4_server.c ds4_systemone.inc ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_steer.h ds4_opencc.h rax.h
+ds4_server_cpu.o: ds4_server.c ds4_systemone.inc ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_steer.h ds4_opencc.h ds4_ane.h rax.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_server.c
 
 ds4_bench_cpu.o: ds4_bench.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
@@ -1632,7 +1638,7 @@ ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o tests/test_session_state.o \
 tests/test_session_state_gpu.o: ds4_tool_text.h
 
 clean:
-	rm -f tests/test_qwen4_kernels_vulkan tests/test_vulkan_runtime tests/test_vulkan_streaming tests/test_vulkan_moe_repack tests/test_qwen4_vulkan_ssd vulkan/*.spv
+	rm -f tests/test_qwen4_kernels_vulkan tests/test_vulkan_runtime tests/test_vulkan_streaming tests/test_vulkan_moe_repack tests/test_qwen4_vulkan_ssd tests/test_ane_h14 vulkan/*.spv
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts
@@ -1759,7 +1765,7 @@ qwen4-rocm-qa-build:
 		tests/test_qwen4_ngram_state tests/test_qwen4_prefill tests/test_qwen4_vision \
 		tests/test_cuda_session_batch tests/test_cuda_mixed_batch \
 		tests/test_qwen4_rocm ds4-kernel-qwen-production \
-		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o ds4_steer.o ds4_opencc.o ds4_dflash2.o $(ROCM_MMQ_OBJS)" \
+		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o ds4_steer.o ds4_opencc.o ds4_dflash2.o ds4_ane.o $(ROCM_MMQ_OBJS)" \
 		CFLAGS="$(CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
 		QUALITY_CFLAGS="$(QUALITY_CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
 		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
