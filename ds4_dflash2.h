@@ -107,6 +107,30 @@ void ds4_dflash2_cpu_select(
         int32_t prev_tok,
         int32_t *out_toks);
 
+typedef struct {
+    uint32_t max_ngram;
+    uint32_t min_ngram;
+    uint32_t max_draft;
+    uint32_t miss_streak;
+    uint32_t cooldown_left;
+    uint64_t lookup_hits;
+    uint64_t lookup_drafted;
+    uint64_t lookup_accepted;
+} ds4_dflash2_lookup;
+
+void ds4_dflash2_lookup_init(ds4_dflash2_lookup *lk);
+void ds4_dflash2_lookup_reset(ds4_dflash2_lookup *lk);
+uint32_t ds4_dflash2_lookup_propose(
+        ds4_dflash2_lookup *lk,
+        const int *history,
+        size_t history_len,
+        int cur_token,
+        int eos_token,
+        bool ignore_eos,
+        int *out_drafts,
+        uint32_t out_cap);
+void ds4_dflash2_lookup_note_result(ds4_dflash2_lookup *lk, uint32_t accepted_drafts);
+
 #ifdef __cplusplus
 }
 #endif

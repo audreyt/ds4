@@ -5882,6 +5882,48 @@ kernel void kernel_qwen4_argmax(
     }
 }
 
+struct qwen4_argmax_batch_args { uint n, row_stride, chunks, finish; };
+kernel void kernel_qwen4_argmax_batch(
+        constant qwen4_argmax_batch_args &args,
+        device const float *logits,
+        device uint2 *partials,
+        device int *out_idx,
+        uint2 group_xy [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = group_xy.y;
+    const uint group = group_xy.x;
+    const uint begin = args.finish ? 0u : group * 4096u;
+    const uint end = args.finish ? args.chunks : min(begin + 4096u, args.n);
+    device const float *row_logits = logits + (uint64_t)row * args.row_stride;
+    device uint2 *row_part = partials + (uint64_t)row * args.chunks;
+    float best = -1.0e30f;
+    uint index = 0;
+    for (uint i = begin + tid; i < end; i += 256u) {
+        const uint2 p = args.finish ? row_part[i] : uint2(as_type<uint>(row_logits[i]), i);
+        if ((p.x & 0x7fffffffu) > 0x7f800000u) continue;
+        const float v = as_type<float>(p.x);
+        if (v > best || (v == best && p.y < index)) { best = v; index = p.y; }
+    }
+    float top = simd_max(best);
+    uint winner = simd_min(best == top ? index : 0xffffffffu);
+    threadgroup float scores[8];
+    threadgroup uint indices[8];
+    if (!lane) { scores[sg] = top; indices[sg] = winner; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg) {
+        best = lane < 8u ? scores[lane] : -1.0e30f;
+        index = lane < 8u ? indices[lane] : 0u;
+        top = simd_max(best);
+        winner = simd_min(best == top ? index : 0xffffffffu);
+        if (!lane) {
+            if (args.finish) out_idx[row] = (int)winner;
+            else row_part[group] = uint2(as_type<uint>(top), winner);
+        }
+    }
+}
+
 /* Read the old residual and injection buffer; write separate next buffers.
  * Each normalization chunk writes only its own residual slice. */
 template <typename W>
@@ -6286,6 +6328,93 @@ kernel void kernel_qwen4_dfl_linear_bf16(
     for (uint m = 0u; m < M; m++) {
         const float s = simd_sum(acc[m]);
         if (tiisg == 0u) y_f32[(uint64_t)m * args.N + row] = s;
+    }
+}
+
+/* Simdgroup MMA DFlash2 linear for M=1..8, (K & 31) == 0, arbitrary N,
+ * supporting both FP32 and BF16 input matrices (x_is_bf16 = 0 | 1). */
+kernel void kernel_qwen4_dfl_linear_bf16_m8(
+        constant ds4_metal_args_dfl_linear & args,
+        device float        *y_f32,
+        device const ushort *w_bf16,
+        device const char   *x_raw,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint M = args.M, N = args.N, K = args.K;
+    const uint row_tg0 = tgpig.x * 64u;
+    if (row_tg0 >= N || M == 0u || M > 8u || (K & 31u) != 0u) return;
+    const uint row0 = row_tg0 + (uint)sgitg * 16u;
+    threadgroup float A[4][16u * 32u];
+    threadgroup float B[8u * 32u];
+    simdgroup_float8x8 C[2];
+    C[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    C[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint local_r = tiisg >> 1u;
+    const uint half_k = tiisg & 1u;
+    const uint w_row = row0 + local_r;
+    device const packed_ushort4 *w4 = w_row < N ?
+        (device const packed_ushort4 *)(w_bf16 + (uint64_t)w_row * K) + half_k * 4u : nullptr;
+    threadgroup float4 *A_dst4 = (threadgroup float4 *)(A[sgitg] + local_r * 32u) + half_k * 4u;
+    const uint nk = K / 32u;
+
+    for (uint kb = 0u; kb < nk; kb++) {
+        if (w4) {
+            device const packed_ushort4 *wk = w4 + kb * 8u;
+#pragma unroll
+            for (uint i = 0u; i < 4u; i++) A_dst4[i] = as_type<float4>(uint4(wk[i]) << 16);
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 4u; i++) A_dst4[i] = float4(0.0f);
+        }
+        if (tid < 64u) {
+            const uint t = tid >> 3u;
+            const uint q = (tid & 7u) * 4u;
+            threadgroup float4 *B_dst4 = (threadgroup float4 *)(B + t * 32u + q);
+            if (t < M) {
+                if (args.x_is_bf16) {
+                    device const packed_ushort4 *xp =
+                        (device const packed_ushort4 *)(((device const ushort *)x_raw) + (uint64_t)t * K + kb * 32u + q);
+                    *B_dst4 = as_type<float4>(uint4(*xp) << 16);
+                } else {
+                    device const packed_float4 *xp =
+                        (device const packed_float4 *)(((device const float *)x_raw) + (uint64_t)t * K + kb * 32u + q);
+                    *B_dst4 = float4(*xp);
+                }
+            } else {
+                *B_dst4 = float4(0.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (uint ks = 0u; ks < 4u; ks++) {
+            simdgroup_float8x8 b;
+            simdgroup_load(b, B + ks * 8u, 32u, 0, true);
+#pragma unroll
+            for (uint i = 0u; i < 2u; i++) {
+                simdgroup_float8x8 a;
+                simdgroup_load(a, A[sgitg] + (i * 8u) * 32u + ks * 8u, 32u, 0, false);
+                simdgroup_multiply_accumulate(C[i], a, b, C[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *Cs = A[sgitg];
+    for (uint i = 0u; i < 2u; i++) {
+        if (row0 + i * 8u >= N) break;
+        simdgroup_store(C[i], Cs, 8u, 0, true);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tiisg; idx < 64u; idx += 32u) {
+            const uint t = idx >> 3u, r = idx & 7u;
+            const uint row = row0 + i * 8u + r;
+            if (t < M && row < N) {
+                y_f32[(uint64_t)t * N + row] = Cs[idx];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

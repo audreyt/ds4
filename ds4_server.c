@@ -1,4 +1,5 @@
 #include "ds4.h"
+#include "ds4_dflash2.h"
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
@@ -23990,7 +23991,36 @@ static void test_pr2_parity_features(void) {
 #include "ds4_systemone.inc"
 #undef DS4_SYSTEMONE_TESTS
 
+static void test_dflash2_lookup_controller(void) {
+    ds4_dflash2_lookup lk;
+    ds4_dflash2_lookup_init(&lk);
+    const int history[] = {10, 20, 30, 40, 50, 60, 70, 80, 99, 10, 20, 30, 40};
+    int drafts[DS4_DFLASH2_BLOCK_SIZE] = {0};
+    /* History ends with 10,20,30,40; cur_token=50 forms a 5-gram matching [0..4] -> proposes 60,70,80,99... */
+    uint32_t n = ds4_dflash2_lookup_propose(&lk, history, sizeof(history) / sizeof(history[0]),
+                                            50, 2, false, drafts, DS4_DFLASH2_NUM_DRAFT);
+    TEST_ASSERT(n == DS4_DFLASH2_NUM_DRAFT);
+    TEST_ASSERT(drafts[0] == 60 && drafts[1] == 70 && drafts[2] == 80 && drafts[3] == 99);
+    ds4_dflash2_lookup_note_result(&lk, 3u);
+    TEST_ASSERT(lk.miss_streak == 0u && lk.cooldown_left == 0u && lk.lookup_accepted == 3u);
+    /* Miss cooldown engages after 2 zero-accept attempts */
+    ds4_dflash2_lookup_note_result(&lk, 0u);
+    TEST_ASSERT(lk.cooldown_left == 0u);
+    ds4_dflash2_lookup_note_result(&lk, 0u);
+    TEST_ASSERT(lk.cooldown_left == 4u);
+    n = ds4_dflash2_lookup_propose(&lk, history, sizeof(history) / sizeof(history[0]),
+                                   50, 2, false, drafts, DS4_DFLASH2_NUM_DRAFT);
+    TEST_ASSERT(n == 0u && lk.cooldown_left == 3u);
+    /* EOS termination trims drafts cleanly */
+    ds4_dflash2_lookup_reset(&lk);
+    const int eos_hist[] = {11, 12, 13, 14, 2, 15, 11, 12};
+    n = ds4_dflash2_lookup_propose(&lk, eos_hist, sizeof(eos_hist) / sizeof(eos_hist[0]),
+                                   13, 2, false, drafts, DS4_DFLASH2_NUM_DRAFT);
+    TEST_ASSERT(n == 2u && drafts[0] == 14 && drafts[1] == 2);
+}
+
 void ds4_server_unit_tests_run(void) {
+    test_dflash2_lookup_controller();
     test_deepseek41_server_stream();
     test_deepseek41_server_tools();
     test_deepseek41_anthropic_results();

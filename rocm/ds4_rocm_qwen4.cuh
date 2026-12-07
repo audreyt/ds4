@@ -2184,6 +2184,42 @@ extern "C" int ds4_gpu_qwen4_argmax_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *
     return launched();
 }
 
+extern "C" int ds4_gpu_qwen4_argmax_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *scratch,
+        const ds4_gpu_tensor *logits, uint32_t n_rows, uint32_t N) {
+    using namespace qwen4_rocm;
+    if (!n_rows) return 1;
+    const uint64_t blocks = ((uint64_t)N + 4095u) / 4096u;
+    if (!N || !tensor(out, (uint64_t)n_rows * 4u) ||
+        !tensor(logits, (uint64_t)n_rows * N * 4u) ||
+        !tensor(scratch, (uint64_t)n_rows * blocks * sizeof(max_pair))) return 0;
+    for (uint32_t r = 0u; r < n_rows; r++) {
+        max_pair *sc = (max_pair *)scratch->ptr + (uint64_t)r * blocks;
+        int *oi = (int *)out->ptr + r;
+        const float *lg = (const float *)logits->ptr + (uint64_t)r * N;
+        argmax<false><<<blocks, 256, 0, 0>>>(oi, sc, lg, N);
+        argmax<true><<<1, 256, 0, 0>>>(oi, sc, NULL, (unsigned)blocks);
+    }
+    return launched();
+}
+
+extern "C" int ds4_gpu_qwen4_moe_mid_grouped_tensor(
+        ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const void *map, uint64_t size, uint64_t go, uint64_t uo,
+        uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K, uint32_t M) {
+    (void)lists; (void)counts; (void)list_cap;
+    return ds4_gpu_qwen4_moe_mid_tensor(mid, x, selected, map, size, go, uo, type, NE, T, NS, K, M, 0u, 0u, UINT32_MAX);
+}
+
+extern "C" int ds4_gpu_qwen4_moe_down_grouped_tensor(
+        ds4_gpu_tensor *part, const ds4_gpu_tensor *mid, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const void *map, uint64_t size, uint64_t off,
+        uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K, uint32_t M) {
+    (void)lists; (void)counts; (void)list_cap;
+    return ds4_gpu_qwen4_moe_down_tensor(part, mid, selected, map, size, off, type, NE, T, NS, K, M, 0u, UINT32_MAX);
+}
+
 extern "C" int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *pos_embed,
         uint32_t N, uint32_t grid_w, const void *map, uint64_t size, const ds4_qwen4_vision_weights *w) {
     using namespace qwen4_rocm;

@@ -83,7 +83,27 @@ __global__ void k_dfl_linear_bf16_rows(
     for (uint32_t m = 0u; m < ROWS; m++) acc[m] = 0.0f;
     if (x_is_bf16) {
         const uint16_t *xb = (const uint16_t *)x_raw;
-        if ((K & 3u) == 0u) {
+        if ((K & 7u) == 0u && !((uintptr_t)wr & 15u) && !((uintptr_t)xb & 15u)) {
+            for (uint32_t k = lane * 8u; k < K; k += 256u) {
+                const uint4 wb = *(const uint4 *)(wr + k);
+                const float w0 = __uint_as_float(wb.x << 16), w1 = __uint_as_float(wb.x & 0xffff0000u);
+                const float w2 = __uint_as_float(wb.y << 16), w3 = __uint_as_float(wb.y & 0xffff0000u);
+                const float w4 = __uint_as_float(wb.z << 16), w5 = __uint_as_float(wb.z & 0xffff0000u);
+                const float w6 = __uint_as_float(wb.w << 16), w7 = __uint_as_float(wb.w & 0xffff0000u);
+                #pragma unroll
+                for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
+                    const uint4 xv = *(const uint4 *)(xb + (uint64_t)m * K + k);
+                    acc[m] = __fmaf_rn(w0, __uint_as_float(xv.x << 16), acc[m]);
+                    acc[m] = __fmaf_rn(w1, __uint_as_float(xv.x & 0xffff0000u), acc[m]);
+                    acc[m] = __fmaf_rn(w2, __uint_as_float(xv.y << 16), acc[m]);
+                    acc[m] = __fmaf_rn(w3, __uint_as_float(xv.y & 0xffff0000u), acc[m]);
+                    acc[m] = __fmaf_rn(w4, __uint_as_float(xv.z << 16), acc[m]);
+                    acc[m] = __fmaf_rn(w5, __uint_as_float(xv.z & 0xffff0000u), acc[m]);
+                    acc[m] = __fmaf_rn(w6, __uint_as_float(xv.w << 16), acc[m]);
+                    acc[m] = __fmaf_rn(w7, __uint_as_float(xv.w & 0xffff0000u), acc[m]);
+                }
+            }
+        } else if ((K & 3u) == 0u) {
             for (uint32_t k = lane * 4u; k < K; k += 128u) {
                 const float w0 = dfl_bf16_to_f32(wr[k + 0u]);
                 const float w1 = dfl_bf16_to_f32(wr[k + 1u]);
@@ -109,8 +129,28 @@ __global__ void k_dfl_linear_bf16_rows(
         }
     } else {
         const float *xf = (const float *)x_raw;
-        const bool vec4 = (K & 3u) == 0u && !((uintptr_t)wr & 7u) && !((uintptr_t)xf & 15u);
-        if (vec4) {
+        if ((K & 7u) == 0u && !((uintptr_t)wr & 15u) && !((uintptr_t)xf & 15u)) {
+            for (uint32_t k = lane * 8u; k < K; k += 256u) {
+                const uint4 wb = *(const uint4 *)(wr + k);
+                const float w0 = __uint_as_float(wb.x << 16), w1 = __uint_as_float(wb.x & 0xffff0000u);
+                const float w2 = __uint_as_float(wb.y << 16), w3 = __uint_as_float(wb.y & 0xffff0000u);
+                const float w4 = __uint_as_float(wb.z << 16), w5 = __uint_as_float(wb.z & 0xffff0000u);
+                const float w6 = __uint_as_float(wb.w << 16), w7 = __uint_as_float(wb.w & 0xffff0000u);
+                #pragma unroll
+                for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
+                    const float4 x0 = *(const float4 *)(xf + (uint64_t)m * K + k);
+                    const float4 x1 = *(const float4 *)(xf + (uint64_t)m * K + k + 4u);
+                    acc[m] = __fmaf_rn(w0, x0.x, acc[m]);
+                    acc[m] = __fmaf_rn(w1, x0.y, acc[m]);
+                    acc[m] = __fmaf_rn(w2, x0.z, acc[m]);
+                    acc[m] = __fmaf_rn(w3, x0.w, acc[m]);
+                    acc[m] = __fmaf_rn(w4, x1.x, acc[m]);
+                    acc[m] = __fmaf_rn(w5, x1.y, acc[m]);
+                    acc[m] = __fmaf_rn(w6, x1.z, acc[m]);
+                    acc[m] = __fmaf_rn(w7, x1.w, acc[m]);
+                }
+            }
+        } else if ((K & 3u) == 0u && !((uintptr_t)wr & 7u) && !((uintptr_t)xf & 15u)) {
             for (uint32_t k = lane * 4u; k < K; k += 128u) {
                 const uint2 bits = *(const uint2 *)(wr + k);
                 const float w0 = __uint_as_float(bits.x << 16);
@@ -171,8 +211,32 @@ __global__ void k_dfl_gate_up_swiglu_bf16_rows(
     float ag[ROWS], au[ROWS];
     #pragma unroll
     for (uint32_t m = 0u; m < ROWS; m++) { ag[m] = 0.0f; au[m] = 0.0f; }
-    const bool vec4 = (K & 3u) == 0u && !((uintptr_t)wg & 7u) && !((uintptr_t)wu & 7u) && !((uintptr_t)x_f32 & 15u);
-    if (vec4) {
+    if ((K & 7u) == 0u && !((uintptr_t)wg & 15u) && !((uintptr_t)wu & 15u) && !((uintptr_t)x_f32 & 15u)) {
+        for (uint32_t k = lane * 8u; k < K; k += 256u) {
+            const uint4 bg = *(const uint4 *)(wg + k), bu = *(const uint4 *)(wu + k);
+            const float g0 = __uint_as_float(bg.x << 16), g1 = __uint_as_float(bg.x & 0xffff0000u);
+            const float g2 = __uint_as_float(bg.y << 16), g3 = __uint_as_float(bg.y & 0xffff0000u);
+            const float g4 = __uint_as_float(bg.z << 16), g5 = __uint_as_float(bg.z & 0xffff0000u);
+            const float g6 = __uint_as_float(bg.w << 16), g7 = __uint_as_float(bg.w & 0xffff0000u);
+            const float u0 = __uint_as_float(bu.x << 16), u1 = __uint_as_float(bu.x & 0xffff0000u);
+            const float u2 = __uint_as_float(bu.y << 16), u3 = __uint_as_float(bu.y & 0xffff0000u);
+            const float u4 = __uint_as_float(bu.z << 16), u5 = __uint_as_float(bu.z & 0xffff0000u);
+            const float u6 = __uint_as_float(bu.w << 16), u7 = __uint_as_float(bu.w & 0xffff0000u);
+            #pragma unroll
+            for (uint32_t m = 0u; m < ROWS; m++) if (m < M) {
+                const float4 x0 = *(const float4 *)(x_f32 + (uint64_t)m * K + k);
+                const float4 x1 = *(const float4 *)(x_f32 + (uint64_t)m * K + k + 4u);
+                ag[m] = __fmaf_rn(g0, x0.x, ag[m]); ag[m] = __fmaf_rn(g1, x0.y, ag[m]);
+                ag[m] = __fmaf_rn(g2, x0.z, ag[m]); ag[m] = __fmaf_rn(g3, x0.w, ag[m]);
+                ag[m] = __fmaf_rn(g4, x1.x, ag[m]); ag[m] = __fmaf_rn(g5, x1.y, ag[m]);
+                ag[m] = __fmaf_rn(g6, x1.z, ag[m]); ag[m] = __fmaf_rn(g7, x1.w, ag[m]);
+                au[m] = __fmaf_rn(u0, x0.x, au[m]); au[m] = __fmaf_rn(u1, x0.y, au[m]);
+                au[m] = __fmaf_rn(u2, x0.z, au[m]); au[m] = __fmaf_rn(u3, x0.w, au[m]);
+                au[m] = __fmaf_rn(u4, x1.x, au[m]); au[m] = __fmaf_rn(u5, x1.y, au[m]);
+                au[m] = __fmaf_rn(u6, x1.z, au[m]); au[m] = __fmaf_rn(u7, x1.w, au[m]);
+            }
+        }
+    } else if ((K & 3u) == 0u && !((uintptr_t)wg & 7u) && !((uintptr_t)wu & 7u) && !((uintptr_t)x_f32 & 15u)) {
         for (uint32_t k = lane * 4u; k < K; k += 128u) {
             const uint2 bg = *(const uint2 *)(wg + k), bu = *(const uint2 *)(wu + k);
             const float g0 = __uint_as_float(bg.x << 16), g1 = __uint_as_float(bg.x & 0xffff0000u);

@@ -5871,6 +5871,144 @@ static void test_pr6_suite(arena_t *a) {
         ds4_gpu_tensor_free(go); ds4_gpu_tensor_free(gx);
         free(ref); free(x); free(sh);
     }
+
+    /* 4. Batched GPU argmax T=8 with ties, negative scores, and NaNs */
+    {
+        const uint32_t R = 8u, V = 65537u;
+        const uint32_t chunks = (V + 4095u) / 4096u;
+        float *logits = rand_vec((uint64_t)R * V, 5.0f);
+        int32_t expected[8];
+        uint32_t nan_bits = 0x7fc00000u;
+        for (uint32_t r = 0; r < R; r++) {
+            logits[(uint64_t)r * V + 100u + r * 37u] = 99.5f;
+            logits[(uint64_t)r * V + 900u + r * 37u] = 99.5f; /* higher index tie */
+            if (r == 3u) memcpy(&logits[(uint64_t)r * V + 42u], &nan_bits, sizeof(nan_bits));
+            int best = 0;
+            float bv = -1.0e30f;
+            for (uint32_t v = 0; v < V; v++) {
+                float val = logits[(uint64_t)r * V + v];
+                uint32_t bits = 0u;
+                memcpy(&bits, &val, sizeof(bits));
+                if ((bits & 0x7fffffffu) > 0x7f800000u) continue;
+                if (val > bv) { bv = val; best = (int)v; }
+            }
+            expected[r] = best;
+        }
+        logits[(uint64_t)5u * V + 0u] = -2e30f;
+        for (uint32_t v = 1; v < V; v++) logits[(uint64_t)5u * V + v] = -2e30f;
+        expected[5] = 0;
+
+        ds4_gpu_tensor *gl = upload(logits, (uint64_t)R * V);
+        ds4_gpu_tensor *gids = ds4_gpu_tensor_alloc((uint64_t)R * sizeof(int32_t));
+        ds4_gpu_tensor *gscr = ds4_gpu_tensor_alloc((uint64_t)R * chunks * 8u);
+        require_ok(gl && gids && gscr, "pr6b argmax batch alloc");
+        require_ok(ds4_gpu_begin_commands() &&
+                   ds4_gpu_qwen4_argmax_batch_tensor(gids, gscr, gl, R, V) &&
+                   ds4_gpu_end_commands(), "pr6b argmax batch");
+        int32_t got[8] = {0};
+        require_ok(ds4_gpu_tensor_read(gids, 0, got, sizeof(got)), "pr6b argmax batch read");
+        for (uint32_t r = 0; r < R; r++) {
+            if (got[r] != expected[r]) {
+                fprintf(stderr, "pr6b argmax batch row %u FAIL got=%d expected=%d\n", r, got[r], expected[r]);
+                exit(1);
+            }
+        }
+        printf("  pr6b argmax_batch R=%u V=%u                 ok\n", R, V);
+        ds4_gpu_tensor_free(gscr); ds4_gpu_tensor_free(gids); ds4_gpu_tensor_free(gl);
+        free(logits);
+    }
+
+    /* 5. DFlash2 M=5,7,8 linear BF16 (both x_is_bf16=1 and x_is_bf16=0, non-32-aligned N) */
+    {
+        const uint32_t ms[] = {5u, 7u, 8u};
+        const uint32_t ns[] = {180u, 192u};
+        const uint32_t K = 512u;
+        for (uint32_t ni = 0; ni < 2u; ni++) {
+            const uint32_t N = ns[ni];
+            for (uint32_t mi = 0; mi < 3u; mi++) {
+                for (uint32_t xbf = 0u; xbf <= 1u; xbf++) {
+                    const uint32_t M = ms[mi];
+                    uint16_t *w_bf = dfl_rand_bf16((uint64_t)N * K, 0.5f);
+                    float *x_f = rand_vec((uint64_t)M * K, 0.5f);
+                    uint16_t *x_bf = xbf ? malloc((uint64_t)M * K * sizeof(uint16_t)) : NULL;
+                    require_ok(w_bf && (!xbf || x_bf), "pr6b dfl m8 alloc");
+                    if (xbf) {
+                        for (uint64_t i = 0; i < (uint64_t)M * K; i++) {
+                            uint32_t u;
+                            memcpy(&u, &x_f[i], sizeof(u));
+                            x_bf[i] = (uint16_t)(u >> 16);
+                        }
+                    }
+                    double *ref = malloc((uint64_t)M * N * sizeof(double));
+                    require_ok(ref != NULL, "pr6b dfl m8 ref");
+                    for (uint32_t m = 0; m < M; m++) {
+                        for (uint32_t n = 0; n < N; n++) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0; k < K; k++) {
+                                const float xv = xbf ? dfl_test_bf16_to_f32(x_bf[(uint64_t)m * K + k]) : x_f[(uint64_t)m * K + k];
+                                acc += (double)dfl_test_bf16_to_f32(w_bf[(uint64_t)n * K + k]) * (double)xv;
+                            }
+                            ref[(uint64_t)m * N + n] = acc;
+                        }
+                    }
+                    ds4_gpu_tensor *gw = dfl_upload_bytes(w_bf, (uint64_t)N * K * 2u);
+                    ds4_gpu_tensor *gx = xbf ? dfl_upload_bytes(x_bf, (uint64_t)M * K * 2u) : upload(x_f, (uint64_t)M * K);
+                    ds4_gpu_tensor *gy = upload(NULL, (uint64_t)M * N);
+                    require_ok(ds4_gpu_begin_commands() &&
+                               ds4_gpu_dflash2_linear_bf16_tensor(gy, gw, gx, xbf, M, N, K, 0u, 0u) &&
+                               ds4_gpu_end_commands(), "pr6b dfl m8 run");
+                    char label[64];
+                    snprintf(label, sizeof(label), "pr6b dfl linear_bf16 M=%u N=%u x_bf16=%u", M, N, xbf);
+                    check_tensor(label, gy, ref, (uint64_t)M * N, 1e-4);
+                    ds4_gpu_tensor_free(gy); ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(gw);
+                    free(ref); free(x_bf); free(x_f); free(w_bf);
+                }
+            }
+        }
+    }
+
+    /* 6. Small-T (T=8) Q4_K grouped MoE mid + down vs ungrouped reference */
+    {
+        const uint32_t NE = 16u, NS = 4u, T = 8u, K = 256u, FF = 256u;
+        double *sh_g = NULL, *sh_u = NULL, *sh_d = NULL;
+        const uint64_t off_g = arena_q4_K(a, (uint64_t)NE * FF, K, &sh_g, 0.25f);
+        const uint64_t off_u = arena_q4_K(a, (uint64_t)NE * FF, K, &sh_u, 0.25f);
+        const uint64_t off_d = arena_q4_K(a, (uint64_t)NE * K, FF, &sh_d, 0.25f);
+        int32_t sel[8 * 4];
+        for (uint32_t t = 0; t < T; t++) {
+            for (uint32_t s = 0; s < NS; s++) sel[t * NS + s] = (int32_t)((t * 5u + s) % NE);
+        }
+        float *x = rand_vec((uint64_t)T * K, 0.5f);
+        ds4_gpu_tensor *gx = upload(x, (uint64_t)T * K);
+        ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc(sizeof(sel));
+        ds4_gpu_tensor *glists = ds4_gpu_tensor_alloc((uint64_t)NE * T * sizeof(int32_t));
+        ds4_gpu_tensor *gcounts = ds4_gpu_tensor_alloc((uint64_t)NE * sizeof(int32_t));
+        ds4_gpu_tensor *gmid_ref = upload(NULL, (uint64_t)T * NS * FF);
+        ds4_gpu_tensor *gmid_grp = upload(NULL, (uint64_t)T * NS * FF);
+        ds4_gpu_tensor *gpart_ref = upload(NULL, (uint64_t)T * NS * K);
+        ds4_gpu_tensor *gpart_grp = upload(NULL, (uint64_t)T * NS * K);
+        require_ok(gx && gsel && glists && gcounts &&
+                   ds4_gpu_tensor_write(gsel, 0, sel, sizeof(sel)), "pr6b grouped moe setup");
+        require_ok(ds4_gpu_begin_commands() &&
+                   ds4_gpu_qwen4_moe_mid_tensor(gmid_ref, gx, gsel, a->base, a->size, off_g, off_u, 12u, NE, T, NS, K, FF, 0u, 0u, UINT32_MAX) &&
+                   ds4_gpu_qwen4_moe_down_tensor(gpart_ref, gmid_ref, gsel, a->base, a->size, off_d, 12u, NE, T, NS, FF, K, 0u, UINT32_MAX) &&
+                   ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, T, NS, NE, T) &&
+                   ds4_gpu_qwen4_moe_mid_grouped_tensor(gmid_grp, gx, gsel, glists, gcounts, T, a->base, a->size, off_g, off_u, 12u, NE, T, NS, K, FF) &&
+                   ds4_gpu_qwen4_moe_down_grouped_tensor(gpart_grp, gmid_grp, gsel, glists, gcounts, T, a->base, a->size, off_d, 12u, NE, T, NS, FF, K) &&
+                   ds4_gpu_end_commands(), "pr6b grouped moe run");
+        float *out_ref = malloc((uint64_t)T * NS * K * sizeof(float));
+        double *ref_d = malloc((uint64_t)T * NS * K * sizeof(double));
+        require_ok(out_ref && ref_d &&
+                   ds4_gpu_tensor_read(gpart_ref, 0, out_ref, (uint64_t)T * NS * K * sizeof(float)), "pr6b grouped moe ref read");
+        for (uint64_t i = 0; i < (uint64_t)T * NS * K; i++) ref_d[i] = out_ref[i];
+        check_tensor("pr6b q4_k grouped moe mid+down T=8", gpart_grp, ref_d, (uint64_t)T * NS * K, 1e-4);
+        free(ref_d); free(out_ref);
+        ds4_gpu_tensor_free(gpart_grp); ds4_gpu_tensor_free(gpart_ref);
+        ds4_gpu_tensor_free(gmid_grp); ds4_gpu_tensor_free(gmid_ref);
+        ds4_gpu_tensor_free(gcounts); ds4_gpu_tensor_free(glists);
+        ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gx);
+        free(x); free(sh_d); free(sh_u); free(sh_g);
+    }
 }
 
 int main(void) {

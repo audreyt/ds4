@@ -1266,3 +1266,90 @@ void ds4_dflash2_cpu_select(
     free(top_v);
     free(hp);
 }
+
+void ds4_dflash2_lookup_init(ds4_dflash2_lookup *lk) {
+    if (!lk) return;
+    memset(lk, 0, sizeof(*lk));
+    lk->max_ngram = 6u;
+    lk->min_ngram = 3u;
+    lk->max_draft = DS4_DFLASH2_NUM_DRAFT;
+}
+
+void ds4_dflash2_lookup_reset(ds4_dflash2_lookup *lk) {
+    if (!lk) return;
+    lk->miss_streak = 0u;
+    lk->cooldown_left = 0u;
+}
+
+uint32_t ds4_dflash2_lookup_propose(
+        ds4_dflash2_lookup *lk,
+        const int *history,
+        size_t history_len,
+        int cur_token,
+        int eos_token,
+        bool ignore_eos,
+        int *out_drafts,
+        uint32_t out_cap) {
+    if (!history || !out_drafts || out_cap == 0u) return 0u;
+    const char *no_lookup = getenv("DS4_DFLASH2_NO_LOOKUP");
+    if (no_lookup && no_lookup[0] && no_lookup[0] != '0') return 0u;
+    if (lk && lk->cooldown_left > 0u) {
+        lk->cooldown_left--;
+        return 0u;
+    }
+
+    const uint32_t min_n = (lk && lk->min_ngram >= 2u) ? lk->min_ngram : 3u;
+    uint32_t max_n = (lk && lk->max_ngram >= min_n) ? lk->max_ngram : 6u;
+    uint32_t cap = (lk && lk->max_draft > 0u && lk->max_draft < out_cap) ? lk->max_draft : out_cap;
+    if (history_len + 1u < min_n) return 0u;
+    if ((size_t)max_n > history_len) max_n = (uint32_t)history_len;
+
+    const size_t max_window = 32768u;
+    const size_t scan_lo = (history_len > max_window) ? (history_len - max_window) : 0u;
+
+    for (uint32_t n = max_n; n >= min_n; n--) {
+        const size_t prefix = (size_t)n - 1u;
+        const size_t pat_start = history_len - prefix;
+        if (history_len < (size_t)n + 1u) continue;
+        const size_t search_hi = history_len - (size_t)n - 1u;
+        if (search_hi < scan_lo) continue;
+        for (size_t i = search_hi + 1u; i-- > scan_lo; ) {
+            if (history[i + prefix] != cur_token) continue;
+            if (prefix > 0u && memcmp(history + i, history + pat_start, prefix * sizeof(int)) != 0) {
+                continue;
+            }
+            const size_t cont_pos = i + (size_t)n;
+            const size_t avail = history_len - cont_pos;
+            uint32_t take = avail < (size_t)cap ? (uint32_t)avail : cap;
+            uint32_t emitted = 0u;
+            for (uint32_t k = 0u; k < take; k++) {
+                const int tok = history[cont_pos + k];
+                out_drafts[emitted++] = tok;
+                if (!ignore_eos && tok == eos_token) break;
+            }
+            if (emitted > 0u) {
+                if (lk) {
+                    lk->lookup_hits++;
+                    lk->lookup_drafted += emitted;
+                }
+                return emitted;
+            }
+            break;
+        }
+    }
+    return 0u;
+}
+
+void ds4_dflash2_lookup_note_result(ds4_dflash2_lookup *lk, uint32_t accepted_drafts) {
+    if (!lk) return;
+    if (accepted_drafts > 0u) {
+        lk->miss_streak = 0u;
+        lk->cooldown_left = 0u;
+        lk->lookup_accepted += accepted_drafts;
+    } else {
+        lk->miss_streak++;
+        if (lk->miss_streak >= 2u) {
+            lk->cooldown_left = (lk->miss_streak >= 4u) ? 8u : 4u;
+        }
+    }
+}

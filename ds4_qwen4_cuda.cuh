@@ -621,6 +621,77 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
     if (!(threadIdx.x & 31)) out[pair * M + row] = DOWN ? a : silu(a) * b;
 }
 
+template<bool DOWN>
+__global__ void moe_q4k_grouped(float *out, const float *x, const char *w0, const char *w1,
+        const int *selected, const int *lists, const int *counts,
+        unsigned list_cap, unsigned NE, unsigned T, unsigned NS,
+        unsigned K, unsigned M, uint64_t ebytes, uint64_t rb) {
+    const unsigned row = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned slot = blockIdx.y, t = blockIdx.z;
+    if (row >= M || slot >= NS || t >= T) return;
+    const unsigned pair = t * NS + slot;
+    const int expert = selected[pair];
+    if (expert < 0 || (unsigned)expert >= NE) {
+        if (!lane) out[(uint64_t)pair * M + row] = 0.0f;
+        return;
+    }
+    const int *list = lists + (uint64_t)(unsigned)expert * list_cap;
+    const unsigned count = min((unsigned)counts[expert], list_cap);
+    if (count == 0u || (unsigned)list[0] != pair) return;
+
+    const uint64_t row_off = (uint64_t)(unsigned)expert * ebytes + (uint64_t)row * rb;
+    const char *rw0 = w0 + row_off;
+    const char *rw1 = DOWN ? NULL : (w1 + row_off);
+    const bool vec_x = !((uintptr_t)x & 15u);
+
+    for (unsigned j0 = 0u; j0 < count; j0 += 4u) {
+        const unsigned nj = min(4u, count - j0);
+        const float *xt[4] = {};
+        for (unsigned p = 0u; p < nj; p++) {
+            const unsigned pp = (unsigned)list[j0 + p];
+            xt[p] = x + (uint64_t)(DOWN ? pp : (pp / NS)) * K;
+        }
+        float ag[4] = {}, au[4] = {};
+        if (vec_x) {
+            for (unsigned i = lane * 4u; i < K; i += 128u) {
+                const float4 av = value4<12>(rw0, i, NULL, NULL);
+                const float4 bv = DOWN ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : value4<12>(rw1, i, NULL, NULL);
+                #pragma unroll
+                for (unsigned p = 0u; p < 4u; p++) if (p < nj) {
+                    const float4 xv = *(const float4 *)(xt[p] + i);
+                    ag[p] += av.x * xv.x; ag[p] += av.y * xv.y; ag[p] += av.z * xv.z; ag[p] += av.w * xv.w;
+                    if (!DOWN) {
+                        au[p] += bv.x * xv.x; au[p] += bv.y * xv.y; au[p] += bv.z * xv.z; au[p] += bv.w * xv.w;
+                    }
+                }
+            }
+        } else {
+            for (unsigned i = lane * 4u; i < K; i += 128u) {
+                const float4 av = value4<12>(rw0, i, NULL, NULL);
+                const float4 bv = DOWN ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : value4<12>(rw1, i, NULL, NULL);
+                #pragma unroll
+                for (unsigned p = 0u; p < 4u; p++) if (p < nj) {
+                    const float *xp = xt[p] + i;
+                    ag[p] += av.x * xp[0]; ag[p] += av.y * xp[1]; ag[p] += av.z * xp[2]; ag[p] += av.w * xp[3];
+                    if (!DOWN) {
+                        au[p] += bv.x * xp[0]; au[p] += bv.y * xp[1]; au[p] += bv.z * xp[2]; au[p] += bv.w * xp[3];
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (unsigned p = 0u; p < 4u; p++) if (p < nj) {
+            const float va = sum(ag[p]);
+            const float vb = DOWN ? 0.0f : sum(au[p]);
+            if (!lane) {
+                const unsigned op = (unsigned)list[j0 + p];
+                out[(uint64_t)op * M + row] = DOWN ? va : (silu(va) * vb);
+            }
+        }
+    }
+}
+
 static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         const char *w0, const char *w1, const char *s0, const char *s1,
         unsigned type, unsigned st, unsigned NE, unsigned T, unsigned NS, unsigned K, unsigned M, bool down) {
@@ -1545,6 +1616,36 @@ __global__ void argmax(int *out, max_pair *scratch, const float *logits, unsigne
     if (!tid) { if (FINISH) *out = best[0].index; else scratch[blockIdx.x] = best[0]; }
 }
 
+template<bool FINISH>
+__global__ void argmax_batch(int *out_ids, max_pair *scratch, const float *logits,
+        unsigned n, unsigned n_rows, unsigned blocks) {
+    const unsigned row = blockIdx.y;
+    if (row >= n_rows) return;
+    const unsigned tid = threadIdx.x;
+    __shared__ max_pair best[256];
+    const float *row_logits = logits + (uint64_t)row * n;
+    max_pair *row_scratch = scratch + (uint64_t)row * blocks;
+    max_pair v = {-1e30f, 0};
+    for (unsigned i = (FINISH ? 0u : blockIdx.x * 4096u) + tid;
+         i < (FINISH ? blocks : min(n, (blockIdx.x + 1u) * 4096u)); i += 256u) {
+        const max_pair p = FINISH ? row_scratch[i] : max_pair{row_logits[i], (int)i};
+        if (!isnan(p.value) && (p.value > v.value || (p.value == v.value && p.index < v.index))) v = p;
+    }
+    best[tid] = v;
+    __syncthreads();
+    for (unsigned s = 128u; s; s >>= 1) {
+        if (tid < s) {
+            const max_pair p = best[tid + s], q = best[tid];
+            if (!isnan(p.value) && (p.value > q.value || (p.value == q.value && p.index < q.index))) best[tid] = p;
+        }
+        __syncthreads();
+    }
+    if (!tid) {
+        if (FINISH) out_ids[row] = best[0].index;
+        else row_scratch[blockIdx.x] = best[0];
+    }
+}
+
 __global__ void vis_patch(float *x, const float *a, const float *b, const float *bias,
         const float *pos, unsigned N, unsigned E) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -2352,6 +2453,53 @@ extern "C" int ds4_gpu_qwen4_moe_down_tensor(ds4_gpu_tensor *part, const ds4_gpu
                            w,NULL,sw,NULL,type,st,NE,T,NS,K,M,true);
 }
 
+extern "C" int ds4_gpu_qwen4_moe_mid_grouped_tensor(
+        ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const void *map, uint64_t size, uint64_t go, uint64_t uo,
+        uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K, uint32_t M) {
+    using namespace qwen4_cuda;
+    if (type != 12u || !T || !NE || !NS || !K || !M || (K % 256u) != 0u || list_cap < T ||
+        !tensor(mid, (uint64_t)T * NS * M * sizeof(float)) ||
+        !tensor(x, (uint64_t)T * K * sizeof(float)) ||
+        !tensor(selected, (uint64_t)T * NS * sizeof(int32_t)) ||
+        !tensor(lists, (uint64_t)NE * list_cap * sizeof(int32_t)) ||
+        !tensor(counts, (uint64_t)NE * sizeof(int32_t))) return 0;
+    const uint64_t rb = expert_row_bytes(12u, K);
+    const uint64_t eb = rb * M;
+    const char *g = weight(map, size, go, eb * NE);
+    const char *u = weight(map, size, uo, eb * NE);
+    if (!g || !u) return 0;
+    moe_q4k_grouped<false><<<dim3((M + 3u) / 4u, NS, T), 128u, 0, cuda_decode_stream()>>>(
+        (float *)mid->ptr, (const float *)x->ptr, g, u,
+        (const int *)selected->ptr, (const int *)lists->ptr, (const int *)counts->ptr,
+        list_cap, NE, T, NS, K, M, eb, rb);
+    return launched();
+}
+
+extern "C" int ds4_gpu_qwen4_moe_down_grouped_tensor(
+        ds4_gpu_tensor *part, const ds4_gpu_tensor *mid, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const void *map, uint64_t size, uint64_t off,
+        uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K, uint32_t M) {
+    using namespace qwen4_cuda;
+    if (type != 12u || !T || !NE || !NS || !K || !M || (K % 256u) != 0u || list_cap < T ||
+        !tensor(part, (uint64_t)T * NS * M * sizeof(float)) ||
+        !tensor(mid, (uint64_t)T * NS * K * sizeof(float)) ||
+        !tensor(selected, (uint64_t)T * NS * sizeof(int32_t)) ||
+        !tensor(lists, (uint64_t)NE * list_cap * sizeof(int32_t)) ||
+        !tensor(counts, (uint64_t)NE * sizeof(int32_t))) return 0;
+    const uint64_t rb = expert_row_bytes(12u, K);
+    const uint64_t eb = rb * M;
+    const char *w = weight(map, size, off, eb * NE);
+    if (!w) return 0;
+    moe_q4k_grouped<true><<<dim3((M + 3u) / 4u, NS, T), 128u, 0, cuda_decode_stream()>>>(
+        (float *)part->ptr, (const float *)mid->ptr, w, NULL,
+        (const int *)selected->ptr, (const int *)lists->ptr, (const int *)counts->ptr,
+        list_cap, NE, T, NS, K, M, eb, rb);
+    return launched();
+}
+
 extern "C" int ds4_gpu_qwen4_moe_reduce_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *part,
         const ds4_gpu_tensor *weights, const ds4_gpu_tensor *sg, const ds4_gpu_tensor *sh,
         ds4_gpu_tensor *R, const ds4_gpu_tensor *inj, uint32_t T, uint32_t NS, uint32_t stride,
@@ -2421,7 +2569,7 @@ extern "C" int ds4_gpu_qwen4_gdn_front_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tenso
     if (!w || !ds4_gpu_qwen4_dense_mm_tensor(ga,mixed,map,size,ao,type,T,K,Hv) ||
               !ds4_gpu_qwen4_dense_mm_tensor(gb,mixed,map,size,bo,type,T,K,Hv)) return 0;
     return launch_conv((float *)qkv->ptr,(float *)state->ptr,(const float *)w,
-        T,C,CK,true,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2) &&
+        T,C,CK,true,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2,!g_qwen4_verify_ro) &&
         ds4_gpu_qwen4_gdn_prep_tensor(qkv,ga,gb,map,size,so,dto,T,Hk,Hv,D);
 }
 
@@ -2467,6 +2615,22 @@ extern "C" int ds4_gpu_qwen4_argmax_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *
     if (!N || !tensor(out,4) || !tensor(logits,(uint64_t)N*4) || !tensor(scratch,blocks*sizeof(max_pair))) return 0;
     argmax<false><<<blocks,256,0,cuda_decode_stream()>>>((int *)out->ptr,(max_pair *)scratch->ptr,(const float *)logits->ptr,N);
     argmax<true><<<1,256,0,cuda_decode_stream()>>>((int *)out->ptr,(max_pair *)scratch->ptr,NULL,blocks);
+    return launched();
+}
+
+extern "C" int ds4_gpu_qwen4_argmax_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *scratch,
+        const ds4_gpu_tensor *logits, uint32_t n_rows, uint32_t N) {
+    using namespace qwen4_cuda;
+    if (!n_rows) return 1;
+    const uint64_t blocks = ((uint64_t)N + 4095u) / 4096u;
+    if (!N || blocks > UINT_MAX || !tensor(out, (uint64_t)n_rows * 4u) ||
+        !tensor(logits, (uint64_t)n_rows * N * 4u) ||
+        !tensor(scratch, (uint64_t)n_rows * blocks * sizeof(max_pair))) return 0;
+    argmax_batch<false><<<dim3((unsigned)blocks, n_rows), 256u, 0, cuda_decode_stream()>>>(
+        (int *)out->ptr, (max_pair *)scratch->ptr, (const float *)logits->ptr, N, n_rows, (unsigned)blocks);
+    if (!launched()) return 0;
+    argmax_batch<true><<<dim3(1u, n_rows), 256u, 0, cuda_decode_stream()>>>(
+        (int *)out->ptr, (max_pair *)scratch->ptr, NULL, N, n_rows, (unsigned)blocks);
     return launched();
 }
 

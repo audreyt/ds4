@@ -1000,7 +1000,7 @@ static inline cublasHandle_t cuda_cublas_for_tier(int logical_tier) {
  * DS4_CUDA_DECODE_GRAPHS=0 (or off/no/false) disables everything. */
 #define CUDA_DECODE_GRAPH_LAYERS   64u
 #define CUDA_DECODE_GRAPH_ISLANDS   3u
-#define CUDA_DECODE_GRAPH_VARIANTS  4u
+#define CUDA_DECODE_GRAPH_VARIANTS  8u
 
 /* Mirrors the public `struct ds4_decode_graph_key` decl in ds4_gpu.h
  * byte-for-byte (ds4_cuda.cu does not include that header; it carries
@@ -3309,12 +3309,55 @@ extern "C" int ds4_gpu_tensor_fill_f32(ds4_gpu_tensor *tensor, float value, uint
 
 extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
     if (!tensor || !data || offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
+    if (bytes == 0u) return 1;
     int d = ds4_tensor_device_idx(tensor);
     int ok = 0;
     WITH_DEVICE(g_gpu[d].device_id) {
-        ok = cuda_ok(cudaMemcpy((char *)tensor->ptr + offset, data, (size_t)bytes,
-                                cudaMemcpyHostToDevice),
-                     "tensor write");
+        static void *pinned_stage[DS4_MAX_GPUS][4] = {{0}};
+        static cudaEvent_t pinned_ev[DS4_MAX_GPUS][4] = {{0}};
+        static uint8_t pinned_armed[DS4_MAX_GPUS][4] = {{0}};
+        static uint32_t pinned_cur[DS4_MAX_GPUS] = {0};
+        static const uint64_t STAGE_LIMIT = 1048576ull;
+        bool used_pinned = false;
+        if (!g_decode_graph_capturing && bytes <= STAGE_LIMIT && d >= 0 && d < DS4_MAX_GPUS) {
+            const uint32_t slot = pinned_cur[d] & 3u;
+            if (!pinned_stage[d][slot]) {
+                if (cudaMallocHost(&pinned_stage[d][slot], STAGE_LIMIT) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&pinned_ev[d][slot], cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    if (pinned_stage[d][slot]) {
+                        (void)cudaFreeHost(pinned_stage[d][slot]);
+                        pinned_stage[d][slot] = NULL;
+                    }
+                    if (pinned_ev[d][slot]) {
+                        (void)cudaEventDestroy(pinned_ev[d][slot]);
+                        pinned_ev[d][slot] = NULL;
+                    }
+                    pinned_armed[d][slot] = 0u;
+                }
+            }
+            if (pinned_stage[d][slot] && pinned_ev[d][slot]) {
+                if (pinned_armed[d][slot]) {
+                    (void)cudaEventSynchronize(pinned_ev[d][slot]);
+                    pinned_armed[d][slot] = 0u;
+                }
+                memcpy(pinned_stage[d][slot], data, (size_t)bytes);
+                cudaStream_t stream = cuda_decode_stream();
+                ok = cuda_ok(cudaMemcpyAsync((char *)tensor->ptr + offset, pinned_stage[d][slot],
+                                             (size_t)bytes, cudaMemcpyHostToDevice, stream),
+                             "tensor write async");
+                if (ok && cudaEventRecord(pinned_ev[d][slot], stream) == cudaSuccess) {
+                    pinned_armed[d][slot] = 1u;
+                }
+                pinned_cur[d] = (slot + 1u) & 3u;
+                used_pinned = true;
+            }
+        }
+        if (!used_pinned) {
+            ok = cuda_ok(cudaMemcpy((char *)tensor->ptr + offset, data, (size_t)bytes,
+                                    cudaMemcpyHostToDevice),
+                         "tensor write");
+        }
     }
     return ok;
 }
