@@ -7,10 +7,12 @@ GLM53_REPO="antirez/glm-5.3-flash-gguf"
 GLM53_FULL_REPO="antirez/glm-5.3-gguf"
 QWEN38_REPO="antirez/qwen3.8-flash-next-gguf"
 QWEN38_MMPROJ_REPO="ggml-org/Qwen3.8-Flash-Next-GGUF"
+QWEN4_35B_REPO="antirez/qwen4-35b-a3b-gguf"
 REPO="antirez/deepseek-v4-gguf"
 DS41_REPO="antirez/deepseek-v4.1-flash-gguf"
 DS41_Q2_FILE="DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf"
 DS41_Q4_FILE="DeepSeek-V4.1-Flash-Q4.gguf"
+DS41_MXFP4_BASE="DeepSeek-V4.1-Flash-1017-MXFP4-experts"
 DS41_VISION_FILE="DeepSeek-V4.1-Flash-Vision.gguf"
 DS41_1017_REPO="audreyt/deepseek-v4.1-flash-1017-gguf"
 DS41_1017_Q2_FILE="DeepSeek-V4.1-Flash-1017-Q2.gguf"
@@ -57,6 +59,7 @@ GLM53_VISION_FILE="GLM-5.3-Flash-Vision-Encoder.gguf"
 QWEN38_Q4_FILE="Qwen3.8-Flash-Next-Q4.gguf"
 QWEN38_Q2_FILE="Qwen3.8-Flash-Next-Q2.gguf"
 QWEN38_VISION_FILE="mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
+QWEN4_35B_Q4_FILE="Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT_DIR=${DS4_GGUF_DIR:-"$ROOT/gguf"}
@@ -88,6 +91,7 @@ Usage:
   ./download_model.sh ds41f-q1 [--token TOKEN]
   ./download_model.sh ds41f-q2 [--token TOKEN]
   ./download_model.sh ds41f-q4 [--token TOKEN]
+  ./download_model.sh ds41f-mxfp4 [--token TOKEN]
   ./download_model.sh ds41f-vision [--token TOKEN]
   ./download_model.sh ds41f-1017-q2 [--token TOKEN]
   ./download_model.sh ds41f-1017-vision [--token TOKEN]
@@ -108,6 +112,7 @@ Usage:
   ./download_model.sh qwen38-q2 [--token TOKEN]
   ./download_model.sh qwen38-q4k [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
+  ./download_model.sh qwen4-35b-q4k [--token TOKEN]
 
 Targets:
 
@@ -224,6 +229,12 @@ Targets:
        in (Heretic, attention out-projs). Metal only, SSD streaming on one
        128 GB Mac. Small measured quality cost vs stock; see the model card.
 
+  ds41f-mxfp4
+       DeepSeek V4.1 Flash 1017 MXFP4 routed experts, about 467 GiB on disk.
+       Downloads and verifies all nine GGUF shards, then restores the original
+       page-aligned GGUF for DwarfStar. Retains the shards: allow about 935 GiB
+       of disk space for shards plus output. Downloads and merging can resume.
+
   pro-q2-imatrix
        DeepSeek V4 PRO 0813 q2 imatrix quant, as a single GGUF file. About
        430 GB on disk; intended for 512 GB RAM machines.
@@ -296,6 +307,10 @@ Targets:
   qwen38-vision
        Qwen3.8-Flash-Next vision encoder, about 0.6 GB on disk. Load it
        with --vision; this target does not update ./ds4flash.gguf.
+
+  qwen4-35b-q4k
+       Qwen4-35B-A3B with Q4_K routed experts. The 60.86 GiB GGUF includes
+       the MTP layer and the BF16 n-gram table, which can stay on SSD.
 
 Options:
   --token TOKEN  Hugging Face token. Otherwise HF_TOKEN or the local HF token
@@ -406,6 +421,14 @@ case "$MODEL" in
         MODEL_FILE=$DS41_Q4_FILE
         FORCE_HF_DOWNLOAD=1
         ;;
+    ds41f-mxfp4)
+        REPO=$DS41_REPO
+        MODEL_FILE="$DS41_MXFP4_BASE.gguf"
+        for part in 00001 00002 00003 00004 00005 00006 00007 00008 00009; do
+            MODEL_FILES="$MODEL_FILES $DS41_MXFP4_BASE-${part}-of-00009.gguf"
+        done
+        FORCE_HF_DOWNLOAD=1
+        ;;
     ds41f-vision)
         REPO=$DS41_REPO
         MODEL_FILE=$DS41_VISION_FILE
@@ -503,6 +526,11 @@ case "$MODEL" in
         FORCE_HF_DOWNLOAD=1
         LINK_MODEL=0
         ;;
+    qwen4-35b-q4k)
+        REPO=$QWEN4_35B_REPO
+        MODEL_FILE=$QWEN4_35B_Q4_FILE
+        FORCE_HF_DOWNLOAD=1
+        ;;
     -h|--help|help)
         usage
         exit 0
@@ -583,6 +611,10 @@ artifact_identity() {
             expected_bytes=177280286720
             expected_sha=680944460a8cbe93ba8b6d7b6107213ffb7e22320bd913000e563ca0a0f25a8a
             ;;
+        "$QWEN4_35B_Q4_FILE")
+            expected_bytes=65350746112
+            expected_sha=53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3
+            ;;
         "$DS41_Q2_FILE")
             expected_bytes=365713686528
             expected_sha=5296e85ff64b42ecb62c8d0c0c54e1caa07e3df8e93112f2365ebbaed62ce93a
@@ -598,6 +630,46 @@ artifact_identity() {
         "$DS41_Q4_FILE.part2")
             expected_bytes=38596067328
             expected_sha=7c3e10646c918eeaffbc39305a75ec96117450262c61454ff194cef00d7617f0
+            ;;
+        "$DS41_MXFP4_BASE.gguf")
+            expected_bytes=501609136128
+            expected_sha=79608a69cd5bb919d8140c37105edc3a33419692d4e6caf4e68c901e4b359141
+            ;;
+        "$DS41_MXFP4_BASE-00001-of-00009.gguf")
+            expected_bytes=49353784544
+            expected_sha=636918b09de6253bf41af29f06aac3ceeda220e46379d8a2058ef92c4e433ed8
+            ;;
+        "$DS41_MXFP4_BASE-00002-of-00009.gguf")
+            expected_bytes=49412635712
+            expected_sha=b26d3fc1e6ae1be6c52665542f3c1fee6a33791478f26e6cd90b5a75940a9f96
+            ;;
+        "$DS41_MXFP4_BASE-00003-of-00009.gguf")
+            expected_bytes=49582960352
+            expected_sha=20c7fe7adb0578336d8a5e5f9eed521aeb88e8c119ba46e0916cdaab28931c80
+            ;;
+        "$DS41_MXFP4_BASE-00004-of-00009.gguf")
+            expected_bytes=49418206432
+            expected_sha=67592ba15870c4292a615666adcc2736b53cc345b2cccb1c36710a0a6caf15b4
+            ;;
+        "$DS41_MXFP4_BASE-00005-of-00009.gguf")
+            expected_bytes=49412829632
+            expected_sha=ecd04e0aa71bfab8cfe79ea7fef7f35b6be0b6772455139e2081d6ce1dcc18ed
+            ;;
+        "$DS41_MXFP4_BASE-00006-of-00009.gguf")
+            expected_bytes=49257603776
+            expected_sha=88214e0cc80fbae578b80c114527e6ce725199684e0b6849475c7d00b3d0f54c
+            ;;
+        "$DS41_MXFP4_BASE-00007-of-00009.gguf")
+            expected_bytes=2406482112
+            expected_sha=38939faf3e4258f3ae333f0fa1954ce89515b75ceee90d37bf4ebe5fafe285e6
+            ;;
+        "$DS41_MXFP4_BASE-00008-of-00009.gguf")
+            expected_bytes=101377628544
+            expected_sha=a9d1634da2ac57459a64b10b69ddedfadda7dcde0e71ca6e55bea7c293c4a9f0
+            ;;
+        "$DS41_MXFP4_BASE-00009-of-00009.gguf")
+            expected_bytes=101380404256
+            expected_sha=b9832b355288c005da6ef444d02424464dd27f6ebdefeadbec2244264eb65285
             ;;
         "$DS41_VISION_FILE")
             expected_bytes=970555552
@@ -933,7 +1005,57 @@ with Path(str(pending) + ".lock").open("a") as lock:
 PY
 }
 
-if [ "$MODEL" = "ds41f-q4" ]; then
+download_ds41_mxfp4() {
+    mx_out="$OUT_DIR/$MODEL_FILE"
+    if [ -e "$mx_out" ]; then
+        verify_download "$MODEL_FILE" "$mx_out"
+        echo "Already downloaded: $mx_out"
+        return
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "Merging the MXFP4 shards requires Python 3." >&2
+        exit 1
+    fi
+    if [ ! -f "$ROOT/gguf-tools/merge_deepseek41_shards.py" ]; then
+        echo "Missing gguf-tools/merge_deepseek41_shards.py; use a complete checkout." >&2
+        exit 1
+    fi
+    mkdir -p "$OUT_DIR"
+    artifact_identity "$MODEL_FILE"
+    mx_bytes=$expected_bytes
+    mx_sha=$expected_sha
+    set -- "$mx_out.assembling" "$mx_bytes"
+    for shard in $MODEL_FILES; do
+        artifact_identity "$shard"
+        set -- "$@" "$OUT_DIR/$shard" "$expected_bytes"
+    done
+    # Check peak storage before downloading hundreds of GB. Retain the input
+    # shards and account for a resumable output; HF partial caches are extra.
+    python3 - "$OUT_DIR" "$@" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+
+needed = 1 << 30
+for name, size in zip(sys.argv[2::2], sys.argv[3::2]):
+    path = Path(name)
+    needed += max(0, int(size) - (path.stat().st_size if path.exists() else 0))
+if shutil.disk_usage(sys.argv[1]).free < needed:
+    sys.exit("Not enough disk space for MXFP4 shards and merged GGUF: "
+             f"need {needed / (1 << 30):.1f} GiB free. Existing files were kept.")
+PY
+    set --
+    for shard in $MODEL_FILES; do
+        download_one_hf "$shard"
+        set -- "$@" "$OUT_DIR/$shard"
+    done
+    python3 "$ROOT/gguf-tools/merge_deepseek41_shards.py" \
+        --output "$mx_out" --expected-bytes "$mx_bytes" --sha256 "$mx_sha" "$@"
+}
+
+if [ "$MODEL" = "ds41f-mxfp4" ]; then
+    download_ds41_mxfp4
+elif [ "$MODEL" = "ds41f-q4" ]; then
     download_ds41_q4
 elif [ -n "$MODEL_FILES" ]; then
     for file in $MODEL_FILES; do

@@ -37,6 +37,7 @@ extern int cudaProfilerStop(void) __attribute__((weak));
 typedef struct {
     const char *model_path;
     const char *mtp_path;
+    const char *dflash2_path;
     const char *prompt_path;
     const char *chat_prompt_path;
     const char *system;
@@ -64,6 +65,7 @@ typedef struct {
     ds4_tp_options tp;
     bool warm_weights;
     bool quality;
+    bool ngrams_in_ram;
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -281,6 +283,8 @@ static bench_config parse_options(int argc, char **argv) {
             c.dspark = true;
             c.dspark_confidence_threshold = (float)v;
             c.dspark_confidence_threshold_set = true;
+        } else if (!strcmp(arg, "--dflash2")) {
+            c.dflash2_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--prompt-file")) {
             c.prompt_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--chat-prompt-file")) {
@@ -328,6 +332,8 @@ static bench_config parse_options(int argc, char **argv) {
             c.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
+        } else if (!strcmp(arg, "--ngrams-in-ram")) {
+            c.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
@@ -390,9 +396,12 @@ static bench_config parse_options(int argc, char **argv) {
         fprintf(stderr, "ds4-bench: --dspark requires --mtp-model FILE\n");
         exit(2);
     }
-    if (c.dspark && c.teacher_forced_decode) {
+    const char *env_dflash2 = getenv("DS4_DFLASH2");
+    const bool dflash2_enabled = (c.dflash2_path && c.dflash2_path[0]) ||
+                                 (env_dflash2 && env_dflash2[0]);
+    if ((c.dspark || dflash2_enabled) && c.teacher_forced_decode) {
         fprintf(stderr,
-                "ds4-bench: --dspark cannot be combined with "
+                "ds4-bench: speculative decoding cannot be combined with "
                 "--teacher-forced-decode\n");
         exit(2);
     }
@@ -648,6 +657,7 @@ int main(int argc, char **argv) {
     ds4_engine_options opt = {
         .model_path = cfg.model_path,
         .mtp_path = cfg.mtp_path,
+        .dflash2_path = cfg.dflash2_path,
         .backend = cfg.backend,
         .n_threads = cfg.threads,
         .context_size = cfg.ctx_alloc,
@@ -664,6 +674,7 @@ int main(int argc, char **argv) {
         .dspark_confidence_threshold = cfg.dspark_confidence_threshold,
         .dspark_confidence_threshold_set = cfg.dspark_confidence_threshold_set,
         .cuda_tensor_parallel = cfg.cuda_tensor_parallel,
+        .ngrams_in_ram = cfg.ngrams_in_ram,
         .ssd_streaming = cfg.ssd_streaming,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,
         .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,
@@ -786,9 +797,10 @@ int main(int argc, char **argv) {
     const bool distributed =
         cfg.dist.role == DS4_DISTRIBUTED_COORDINATOR ||
         cfg.tp.role == DS4_TP_LEADER;
-    const bool speculative = cfg.dspark && ds4_engine_mtp_draft_tokens(engine) > 1;
-    if (cfg.dspark && !speculative) {
-        fprintf(stderr, "ds4-bench: DSpark support model did not enable speculative decoding\n");
+    const bool spec_requested = cfg.dspark || cfg.dflash2_path != NULL || ds4_engine_has_dflash2(engine);
+    const bool speculative = spec_requested && ds4_engine_mtp_draft_tokens(engine) > 1;
+    if (spec_requested && !speculative) {
+        fprintf(stderr, "ds4-bench: speculative drafter did not enable speculative decoding\n");
         if (out != stdout) fclose(out);
         ds4_session_free(session);
         ds4_tokens_free(&prompt);
@@ -797,7 +809,8 @@ int main(int argc, char **argv) {
     }
     if (speculative) {
         fprintf(stderr,
-                "ds4-bench: DSpark enabled with draft width %d; frontier restoration uses session snapshots\n",
+                "ds4-bench: %s enabled with draft width %d\n",
+                ds4_engine_has_dflash2(engine) ? "DFlash2" : "DSpark",
                 ds4_engine_mtp_draft_tokens(engine));
     }
     ds4_session_snapshot snap = {0};
@@ -964,6 +977,25 @@ int main(int argc, char **argv) {
             }
 #endif
             const double token_t1 = bench_now_sec();
+            /* Diagnostic: DS4_BENCH_DECODE_LOGITS_HASH prints an FNV-1a hash of
+             * every decode step's full logits, to compare arms bit for bit. */
+            if (!speculative && getenv("DS4_BENCH_DECODE_LOGITS_HASH")) {
+                const int vocab = ds4_engine_vocab_size(engine);
+                float *lg = vocab > 0 ? malloc((size_t)vocab * sizeof(lg[0])) : NULL;
+                if (lg && ds4_session_copy_logits(session, lg, vocab) == vocab) {
+                    uint64_t h = 1469598103934665603ull;
+                    const unsigned char *b = (const unsigned char *)lg;
+                    for (size_t k = 0; k < (size_t)vocab * sizeof(lg[0]); k++) h = (h ^ b[k]) * 1099511628211ull;
+                    fprintf(stderr, "ds4-bench: decode-hash frontier=%d step=%d %016llx\n",
+                            frontier, gen_done, (unsigned long long)h);
+                    const char *dump = getenv("DS4_BENCH_DECODE_LOGITS_DUMP");
+                    if (dump) {
+                        FILE *fp = fopen(dump, "ab");
+                        if (fp) { fwrite(lg, sizeof(lg[0]), (size_t)vocab, fp); fclose(fp); }
+                    }
+                }
+                free(lg);
+            }
             int cycle_tokens = 0;
             for (int j = 0; j < ntok && gen_done < cfg.gen_tokens; j++) {
                 if (toks[j] == eos) {

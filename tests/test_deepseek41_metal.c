@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -363,6 +364,25 @@ static int check_engram(void) {
     CHECK(sqrt(error2 / norm2) < 1e-4);
     fprintf(stderr, "V4.1 Engram gate: %zu BF16 boundary differences, relative RMS %.8g\n",
             rounded_differently, sqrt(error2 / norm2));
+#ifdef __APPLE__
+    {   /* the decode step's gate over 8 SIMD groups (unmasked, width 5120, <= 16 rows) gives the 32-lane bits */
+        float *spread = malloc(N * sizeof(float));
+        CHECK(spread);
+        ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+        for (int off = 0; off < 2; off++) {
+            const uint64_t runs = ds4_gpu_test_kernel_runs("kernel_dsv41_engram_add_tg256");
+            ds4_gpu_test_set_v41_off(off ? DS4_GPU_V41_SPLIT_REDUCE : 0);
+            const int ok = ds4_gpu_tensor_write(xt, 0, x, N * sizeof(float)) &&
+                ds4_gpu_dsv41_engram_add(xt, kt, qwt, kwt, NULL, D, ROWS, 1e-20f);
+            ds4_gpu_test_set_v41_off(0);
+            CHECK(ok && ds4_gpu_tensor_read(xt, 0, off ? actual : spread, N * sizeof(float)));
+            CHECK(ds4_gpu_test_kernel_runs("kernel_dsv41_engram_add_tg256") == runs + !off);
+        }
+        CHECK(!memcmp(actual, spread, N * sizeof(float)));
+        free(spread);
+        fprintf(stderr, "V4.1 Engram gate over 8 SIMD groups == 32 lanes, bitwise PASS\n");
+    }
+#endif
     CHECK(!ds4_gpu_dsv41_engram_add(xt, kt, qwt, kwt, mt, D, ROWS + 1, 1e-20f));
     ds4_gpu_tensor_free(xt); ds4_gpu_tensor_free(kt); ds4_gpu_tensor_free(qwt);
     ds4_gpu_tensor_free(kwt); ds4_gpu_tensor_free(mt);
@@ -432,6 +452,96 @@ static int check_rope_quantize(void) {
 }
 #else
 static int check_rope_quantize(void) { return 1; }
+#endif
+
+#ifdef __APPLE__
+/* Single-Mac decode's deferred hyper-connection weights against the original order, bitwise, on random weights and
+ * fresh inputs per draw. Attention: the collapse, then the weights, query and KV row in one dispatch, against the
+ * block input, the roped query and the KV row's rope and store. FFN: the collapse, then the block input into scratch,
+ * against the block input. With DS4_GPU_V41_DEFERRED_HC off the collapse declines. */
+static int check_deferred_hc(void) {
+    const uint64_t qo = 0, qb = 32768ull * 40 * 34, ho = qo + qb, hb = 24ull * 20480 * 2;
+    const uint64_t so = ho + hb, bo = so + 64, no = bo + 128, wb = no + 5120 * 4;
+    char *model = NULL;
+    CHECK(posix_memalign((void **)&model, getpagesize(), wb) == 0);
+    for (uint64_t i = 0; i < qb / 34; i++) {
+        uint8_t *block = (uint8_t *)model + qo + i * 34;
+        const uint16_t d = (uint16_t)(0x1c00 + (int)(fabsf(random_value()) * 128));
+        memcpy(block, &d, 2);
+        for (int j = 0; j < 32; j++) block[2 + j] = (uint8_t)(int8_t)(random_value() * 31);
+    }
+    uint16_t *fn = (uint16_t *)(model + ho);
+    for (uint64_t i = 0; i < hb / 2; i++)
+        fn[i] = (uint16_t)((random_value() < 0 ? 0x8000 : 0) | (0x2000 + (int)(fabsf(random_value()) * 1536)));
+    float *scale = (float *)(model + so), *base = (float *)(model + bo), *nw = (float *)(model + no);
+    scale[0] = 0.04f; scale[1] = 0.03f; scale[2] = 0.02f;
+    for (int i = 0; i < 24; i++) base[i] = random_value() / 32;
+    for (int i = 0; i < 5120; i++) nw[i] = 1.0f + random_value() / 32;
+    CHECK(ds4_gpu_set_model_map(model, wb));
+    ds4_gpu_tensor *res = upload(NULL, 20480 * 4), *pre = upload(NULL, 16), *qr = upload(NULL, 1280 * 4);
+    ds4_gpu_tensor *kv = upload(NULL, 512 * 4), *scratch = upload(NULL, 5120 * 4);
+    enum { X, NORM, MIX, SPLIT, Q, KV_ROW, OUTS };
+    const uint32_t widths[OUTS] = {5120, 5120, 24, 24, 32768, 512};
+    ds4_gpu_tensor *out[2][OUTS];
+    CHECK(res && pre && qr && kv && scratch);
+    for (int a = 0; a < 2; a++)
+        for (int i = 0; i < OUTS; i++) CHECK((out[a][i] = upload(NULL, widths[i] * 4)) != NULL);
+    float *r = ds4_gpu_tensor_contents(res), *p = ds4_gpu_tensor_contents(pre);
+    float *x = ds4_gpu_tensor_contents(qr), *k = ds4_gpu_tensor_contents(kv);
+    const float eps = 1e-6f;
+    ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+    for (uint32_t draw = 0; draw < 6; draw++) {
+        const int ffn = draw & 1;
+        const uint32_t pos = draw * 104729u % 1048576u;
+        const bool compressed = (draw >> 1) & 1;
+        for (int i = 0; i < 20480; i++) r[i] = random_value() * (draw % 3 == 2 ? 16.0f : 1.0f);
+        for (int i = 0; i < 4; i++) p[i] = random_value() / 4;
+        for (int i = 0; i < 1280; i++) x[i] = random_value();
+        for (int i = 0; i < 512; i++) k[i] = random_value();
+        for (int a = 0; a < 2; a++)
+            for (int i = 0; i < OUTS; i++) memset(ds4_gpu_tensor_contents(out[a][i]), 0xff, widths[i] * 4);
+        ds4_gpu_tensor **o = out[0], **d = out[1];
+        CHECK(ds4_gpu_begin_commands());
+        CHECK(ds4_gpu_dsv41_hc_block_input_rows(o[MIX], o[X], o[NORM], o[SPLIT], res, pre, model, wb, ho, so, bo, no,
+                                                20480, 24, 5120, 4, 20, eps, eps, 1, 4));
+        if (!ffn) {
+            CHECK(ds4_gpu_dsv41_project_q(o[Q], model, wb, qo, 1280, 32768, qr, pos, compressed));
+            CHECK(ds4_gpu_dsv41_rope_quantize(kv, o[KV_ROW], 0, 512, pos, compressed, DS4_V41_FP8_E8M0));
+        }
+        CHECK(ds4_gpu_end_commands() && ds4_gpu_synchronize());
+        const uint64_t collapses = ds4_gpu_test_kernel_runs("kernel_dsv41_deferred_collapse");
+        const uint64_t queries = ds4_gpu_test_kernel_runs("kernel_dsv41_query_deferred_hc");
+        CHECK(ds4_gpu_begin_commands());
+        CHECK(ds4_gpu_dsv41_deferred_collapse(d[X], d[NORM], res, pre, model, wb, no, eps));
+        if (ffn) {
+            CHECK(ds4_gpu_dsv41_hc_block_input_rows(d[MIX], d[X], scratch, d[SPLIT], res, pre, model, wb, ho, so, bo,
+                                                    no, 20480, 24, 5120, 4, 20, eps, eps, 1, 4));
+        } else {
+            CHECK(ds4_gpu_dsv41_query_deferred_hc(d[Q], d[MIX], d[SPLIT], qr, res, model, wb, qo, ho, so, bo, pos,
+                                                  compressed, 20, eps, eps, d[X], d[NORM], pre, no, kv, d[KV_ROW], 0));
+        }
+        CHECK(ds4_gpu_end_commands() && ds4_gpu_synchronize());
+        CHECK(ds4_gpu_test_kernel_runs("kernel_dsv41_deferred_collapse") == collapses + 1);
+        CHECK(ds4_gpu_test_kernel_runs("kernel_dsv41_query_deferred_hc") == queries + !ffn);
+        for (int i = 0; i < (ffn ? Q : OUTS); i++)
+            CHECK(!memcmp(ds4_gpu_tensor_contents(o[i]), ds4_gpu_tensor_contents(d[i]), widths[i] * 4));
+        if (ffn) CHECK(!memcmp(ds4_gpu_tensor_contents(o[NORM]), ds4_gpu_tensor_contents(scratch), 5120 * 4));
+    }
+    ds4_gpu_test_set_v41_off(DS4_GPU_V41_DEFERRED_HC);
+    const int declined = !ds4_gpu_dsv41_deferred_collapse(out[1][X], out[1][NORM], res, pre, model, wb, no, eps);
+    ds4_gpu_test_set_v41_off(0);
+    ds4_gpu_test_set_flags(0);
+    CHECK(declined);
+    for (int a = 0; a < 2; a++)
+        for (int i = 0; i < OUTS; i++) ds4_gpu_tensor_free(out[a][i]);
+    ds4_gpu_tensor_free(scratch); ds4_gpu_tensor_free(kv); ds4_gpu_tensor_free(qr);
+    ds4_gpu_tensor_free(pre); ds4_gpu_tensor_free(res);
+    free(model);
+    fprintf(stderr, "V4.1 deferred HC weights (attention and FFN) == original order, bitwise PASS\n");
+    return 1;
+}
+#else
+static int check_deferred_hc(void) { return 1; }
 #endif
 
 static int check_pool(void) {
@@ -643,6 +753,216 @@ static int check_sparse_gather(void) {
     return 1;
 }
 
+#ifdef __APPLE__
+/* Random Q8_0 weights [rows][cols] at page-aligned memory (scales around 2^-8). */
+static void *q8_weights(uint32_t rows, uint32_t cols, uint64_t *bytes) {
+    typedef struct { uint16_t d; int8_t qs[32]; } q8_block;
+    *bytes = (uint64_t)rows * cols / 32 * sizeof(q8_block);
+    void *model = NULL;
+    if (posix_memalign(&model, getpagesize(), *bytes) != 0) return NULL;
+    q8_block *w = model;
+    for (uint64_t i = 0; i < *bytes / sizeof(*w); i++) {
+        w[i].d = (uint16_t)(0x1c00 + (int)(random_value() * 8192) % 1024);
+        for (int j = 0; j < 32; j++) w[i].qs[j] = (int8_t)((int)(random_value() * 8192) % 127);
+    }
+    return model;
+}
+
+/* Run one call as built, where kernel must run once, then with the V4.1 paths in off; the outputs must match. */
+#define LITERAL_PAIR(off, kernel, out, bytes, call) do { \
+        const uint64_t runs_ = ds4_gpu_test_kernel_runs(kernel); \
+        CHECK(ds4_gpu_begin_commands() && (call) && ds4_gpu_end_commands() && ds4_gpu_synchronize()); \
+        CHECK(ds4_gpu_test_kernel_runs(kernel) == runs_ + 1); \
+        void *lit_ = malloc(bytes); \
+        CHECK(lit_); \
+        memcpy(lit_, ds4_gpu_tensor_contents(out), bytes); \
+        ds4_gpu_test_set_v41_off(off); \
+        const int gen_ok_ = ds4_gpu_begin_commands() && (call) && ds4_gpu_end_commands() && ds4_gpu_synchronize(); \
+        ds4_gpu_test_set_v41_off(0); \
+        CHECK(gen_ok_ && ds4_gpu_test_kernel_runs(kernel) == runs_ + 1); \
+        CHECK(!memcmp(lit_, ds4_gpu_tensor_contents(out), bytes)); \
+        free(lit_); \
+    } while (0)
+
+/* One RoPE table per decode token. From the same attention partials: the reduce that writes the heads inverse-roped
+ * and bf16-rounded, then the plain low (literal and generic), gives the plain reduce and inline-rope low's bits; the
+ * indexer query's one-dispatch rope + quantize gives rope then quantize. Raw and compressed, up to the 1M limit. */
+static int check_rope_tab(void) {
+    enum { GROUP = 4096, RANK = 1024, GROUPS = 8, NROWS = 64, DV = 512, NWG = 32, QN = 32 * 128 };
+    const uint64_t hb = (uint64_t)NROWS * DV * 4, lb = (uint64_t)GROUPS * RANK * 4;
+    const uint64_t tn = (uint64_t)NROWS * (DV * NWG + 2u * NWG);
+    uint64_t wb = 0;
+    void *model = q8_weights(GROUPS * RANK, GROUP, &wb);
+    float *t = malloc(tn * 4), *qref = malloc(QN * 4);
+    CHECK(model && t && qref && ds4_gpu_set_model_map(model, wb));
+    for (uint64_t i = 0; i < (uint64_t)NROWS * DV * NWG; i++) t[i] = random_value();
+    for (uint64_t i = (uint64_t)NROWS * DV * NWG; i < tn; i += 2) {
+        t[i] = fabsf(random_value()) + 0.25f;   /* S */
+        t[i + 1] = random_value();              /* M */
+    }
+    ds4_gpu_tensor *tmp = upload(t, tn * 4), *plain = upload(NULL, hb), *once = upload(NULL, hb);
+    ds4_gpu_tensor *q = upload(NULL, QN * 4), *tab = upload(NULL, 512);
+    ds4_gpu_tensor *low[3] = {upload(NULL, lb), upload(NULL, lb), upload(NULL, lb)};
+    CHECK(tmp && plain && once && q && tab && low[0] && low[1] && low[2]);
+    ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+    const uint32_t positions[] = {0, 1, 8191, 1048575};
+    for (size_t pi = 0; pi < sizeof(positions) / sizeof(*positions); pi++) for (int compressed = 0; compressed < 2; compressed++) {
+        const uint32_t pos = positions[pi];
+        const uint64_t reduce = ds4_gpu_test_kernel_runs("kernel_dsv41_flash_attn_vec_reduce_heads");
+        const uint64_t literal = ds4_gpu_test_kernel_runs("kernel_dsv4_attn_out_low_q8_0_f32_static");
+        CHECK(ds4_gpu_begin_commands() && ds4_gpu_dsv41_rope_coeff_table(tab, pos));
+        CHECK(ds4_gpu_dsv41_flash_attn_reduce_check(plain, tmp, NROWS, 0, NULL, false));
+        CHECK(ds4_gpu_dsv41_flash_attn_reduce_check(once, tmp, NROWS, 1, tab, compressed));
+        CHECK(ds4_gpu_dsv41_attention_low_plain(low[1], model, wb, 0, GROUP, RANK, GROUPS, once));
+        CHECK(ds4_gpu_end_commands() && ds4_gpu_synchronize());
+        /* the indexer query from the plain heads */
+        CHECK(ds4_gpu_tensor_write(q, 0, ds4_gpu_tensor_contents(plain), QN * 4) && ds4_gpu_begin_commands());
+        CHECK(ds4_gpu_dsv41_rope(q, 128, 32, 1, pos, compressed, false));
+        CHECK(ds4_gpu_dsv41_quantize(q, 128, 32, DS4_V41_FP4_E8M0));
+        CHECK(ds4_gpu_end_commands() && ds4_gpu_tensor_read(q, 0, qref, QN * 4));
+        CHECK(ds4_gpu_tensor_write(q, 0, ds4_gpu_tensor_contents(plain), QN * 4) && ds4_gpu_begin_commands());
+        CHECK(ds4_gpu_dsv41_rope_quantize_heads_tab(q, 128, 32, pos, compressed, DS4_V41_FP4_E8M0, tab));
+        CHECK(ds4_gpu_end_commands() && ds4_gpu_synchronize() && !memcmp(qref, ds4_gpu_tensor_contents(q), QN * 4));
+        /* the inline-rope low on the plain heads, and the generic plain low on the transformed ones */
+        CHECK(ds4_gpu_begin_commands());
+        CHECK(ds4_gpu_dsv41_attention_low(low[0], model, wb, 0, GROUP, RANK, GROUPS, plain, pos, compressed));
+        ds4_gpu_test_set_v41_off(DS4_GPU_V41_LITERAL_SHAPES);
+        const int ok = ds4_gpu_dsv41_attention_low_plain(low[2], model, wb, 0, GROUP, RANK, GROUPS, once);
+        ds4_gpu_test_set_v41_off(0);
+        CHECK(ok && ds4_gpu_end_commands() && ds4_gpu_synchronize());
+        CHECK(!memcmp(ds4_gpu_tensor_contents(low[0]), ds4_gpu_tensor_contents(low[1]), lb));
+        CHECK(!memcmp(ds4_gpu_tensor_contents(low[0]), ds4_gpu_tensor_contents(low[2]), lb));
+        CHECK(ds4_gpu_test_kernel_runs("kernel_dsv41_flash_attn_vec_reduce_heads") == reduce + 1);
+        CHECK(ds4_gpu_test_kernel_runs("kernel_dsv4_attn_out_low_q8_0_f32_static") == literal + 1);
+    }
+    ds4_gpu_tensor *tensors[] = {tmp, plain, once, q, tab, low[0], low[1], low[2]};
+    for (size_t i = 0; i < sizeof(tensors) / sizeof(*tensors); i++) ds4_gpu_tensor_free(tensors[i]);
+    free(t); free(qref); free(model);
+    fprintf(stderr, "V4.1 RoPE table: transformed heads + plain low == inline rope low; indexer query rope + quantize "
+            "in one dispatch == two PASS\n");
+    return 1;
+}
+
+/* The V4.1 decode calls that take literal-shape kernels give the generic kernels' bits. */
+static int check_literal_shapes(void) {
+    ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+    {   /* attention output-B into the HC streams: 8192 -> 5120, one row, no add */
+        uint64_t wb = 0;
+        void *model = q8_weights(5120, 8192, &wb);
+        CHECK(model && ds4_gpu_set_model_map(model, wb));
+        ds4_gpu_tensor *x = upload(NULL, 8192 * 4), *res = upload(NULL, 4 * 5120 * 4), *split = upload(NULL, 24 * 4);
+        ds4_gpu_tensor *out = upload(NULL, 4 * 5120 * 4);
+        CHECK(x && res && split && out);
+        float *h = ds4_gpu_tensor_contents(x), *r = ds4_gpu_tensor_contents(res), *sp = ds4_gpu_tensor_contents(split);
+        for (int i = 0; i < 8192; i++) h[i] = random_value();
+        for (int i = 0; i < 4 * 5120; i++) r[i] = random_value();
+        for (int i = 0; i < 24; i++) sp[i] = random_value() / 4.0f;
+        LITERAL_PAIR(DS4_GPU_V41_LITERAL_SHAPES, "kernel_mul_mv_q8_0_f32_bf16io_hc_expand4_static", out, 4 * 5120 * 4,
+                     ds4_gpu_dsv41_matmul_expand_rows(out, model, wb, 0, 8192, 5120, x, NULL, res, split, 4, 1));
+        ds4_gpu_tensor_free(x); ds4_gpu_tensor_free(res); ds4_gpu_tensor_free(split); ds4_gpu_tensor_free(out);
+        free(model);
+    }
+    {   /* the serial FFN join: shared + routed into the HC streams, one token, bf16 rounding */
+        ds4_gpu_tensor *blk = upload(NULL, 5120 * 4), *add = upload(NULL, 5120 * 4), *res = upload(NULL, 4 * 5120 * 4);
+        ds4_gpu_tensor *split = upload(NULL, 24 * 4), *out = upload(NULL, 4 * 5120 * 4);
+        CHECK(blk && add && res && split && out);
+        float *b = ds4_gpu_tensor_contents(blk), *a = ds4_gpu_tensor_contents(add);
+        float *r = ds4_gpu_tensor_contents(res), *sp = ds4_gpu_tensor_contents(split);
+        for (int i = 0; i < 5120; i++) { b[i] = random_value(); a[i] = random_value(); }
+        for (int i = 0; i < 4 * 5120; i++) r[i] = random_value();
+        for (int i = 0; i < 24; i++) sp[i] = random_value() / 4.0f;
+        LITERAL_PAIR(DS4_GPU_V41_LITERAL_SHAPES, "kernel_dsv4_hc_expand4_serial_add_bf16", out, 4 * 5120 * 4,
+                     ds4_gpu_hc_expand_split_add_bf16_tensor(out, blk, add, res, split, 5120, 4));
+        ds4_gpu_tensor_free(blk); ds4_gpu_tensor_free(add); ds4_gpu_tensor_free(res);
+        ds4_gpu_tensor_free(split); ds4_gpu_tensor_free(out);
+    }
+    {   /* the attention q_a/kv pair: 5120 -> 1280 and 5120 -> 512, one row, bf16 outputs */
+        uint64_t wb = 0;
+        void *model = q8_weights(1280 + 512, 5120, &wb);
+        CHECK(model && ds4_gpu_set_model_map(model, wb));
+        const uint64_t off_b = 1280ull * (5120 / 32) * 34;
+        ds4_gpu_tensor *x = upload(NULL, 5120 * 4), *qa = upload(NULL, 1280 * 4), *kv = upload(NULL, 512 * 4);
+        CHECK(x && qa && kv);
+        float *h = ds4_gpu_tensor_contents(x);
+        for (int i = 0; i < 5120; i++) h[i] = random_value();
+        for (int i = 0; i < 2; i++)
+            LITERAL_PAIR(DS4_GPU_V41_LITERAL_SHAPES, "kernel_mul_mv_q8_0_f32_bf16_pair_qa_kv", i ? kv : qa,
+                         i ? 512 * 4 : 1280 * 4, ds4_gpu_dsv41_project_pair_q8(qa, kv, model, wb, 0, off_b, 5120, 1280, 512, x));
+        ds4_gpu_tensor_free(x); ds4_gpu_tensor_free(qa); ds4_gpu_tensor_free(kv);
+        free(model);
+    }
+    if (ds4_gpu_device_is_pre_m5_apple_silicon()) {
+        /* MoE gate/up of one token, 6 of 384 MXFP4 experts (5120 -> 2304), into the down projection. Only the routed
+         * experts are written: up reads the gate experts one row on, down (5120 x 1224 bytes) from byte 0. */
+        const uint64_t row = 2720, expert = 2304 * row, page = (uint64_t)getpagesize();
+        const uint64_t map_bytes = (384 * expert + row + page - 1) / page * page;
+        unsigned char *map = mmap(NULL, map_bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK(map != MAP_FAILED && ds4_gpu_set_model_map(map, map_bytes));
+        const int32_t sel[6] = {3, 77, 150, 200, 301, 383};
+        const float weights[6] = {0.3f, 0.25f, 0.2f, 0.12f, 0.08f, 0.05f};
+        for (int e = 0; e < 6; e++)
+            for (uint64_t i = (uint64_t)sel[e] * expert; i < (uint64_t)(sel[e] + 1) * expert + row; i++) {
+                (void)random_value();
+                map[i] = i % 17 ? (unsigned char)(seed >> 5) : (unsigned char)(118 + seed % 8);   /* e8m0 scales */
+            }
+        ds4_gpu_tensor *x = upload(NULL, 5120 * 4), *st = upload(sel, sizeof(sel)), *wt = upload(weights, sizeof(weights));
+        ds4_gpu_tensor *t[5];
+        for (int i = 0; i < 5; i++) t[i] = upload(NULL, 6 * 5120 * 4);
+        CHECK(x && st && wt && t[0] && t[1] && t[2] && t[3] && t[4]);
+        float *h = ds4_gpu_tensor_contents(x);
+        for (int i = 0; i < 5120; i++) h[i] = random_value();
+        LITERAL_PAIR(DS4_GPU_V41_LITERAL_SHAPES, "kernel_mul_mv_id_mxfp4_pair_swiglu_fixed_route_static_v41_f32",
+                     t[2], 6 * 2304 * 4, ds4_gpu_routed_moe_one_tensor(t[4], t[0], t[1], t[2], t[3], map, map_bytes,
+                     0, row, 0, 39, 39, expert, row, expert, 1224, 5120, 2304, 5120, st, wt, 384, 6, 10.0f, x, NULL,
+                     0, true));
+        for (int i = 0; i < 5; i++) ds4_gpu_tensor_free(t[i]);
+        ds4_gpu_tensor_free(x); ds4_gpu_tensor_free(st); ds4_gpu_tensor_free(wt);
+        /* map stays: the model views may wrap it */
+    }
+    fprintf(stderr, "V4.1 literal shapes (output-B HC, serial HC join, q_a/kv pair, MoE gate/up) == generic PASS\n");
+    return 1;
+}
+
+/* The HC collapse over 32 + 10 groups against one group, bitwise, fresh inputs on every call: the collapsed row and
+ * its RMS norm. */
+static int check_split_collapse(void) {
+    const uint64_t wb = 65536;
+    void *model = NULL;
+    CHECK(posix_memalign(&model, getpagesize(), wb) == 0);
+    ds4_gpu_tensor *res = upload(NULL, 4 * 5120 * 4), *pre = upload(NULL, 16);
+    ds4_gpu_tensor *x[2] = {upload(NULL, 5120 * 4), upload(NULL, 5120 * 4)};
+    ds4_gpu_tensor *n[2] = {upload(NULL, 5120 * 4), upload(NULL, 5120 * 4)};
+    CHECK(res && pre && x[0] && x[1] && n[0] && n[1] && ds4_gpu_set_model_map(model, wb));
+    float *w = model, *r = ds4_gpu_tensor_contents(res), *p = ds4_gpu_tensor_contents(pre);
+    ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+    for (int call = 0; call < 8; call++) {
+        for (int i = 0; i < 5120; i++) w[i] = 1.0f + random_value() / 8.0f;
+        for (int i = 0; i < 4 * 5120; i++) r[i] = random_value() * (call % 4 == 3 ? 64.0f : 1.0f);
+        for (int i = 0; i < 4; i++) p[i] = random_value();
+        const uint64_t runs = ds4_gpu_test_kernel_runs("kernel_dsv41_deferred_collapse_part");
+        for (int off = 0; off < 2; off++) {
+            ds4_gpu_test_set_v41_off(off ? DS4_GPU_V41_SPLIT_REDUCE : 0);
+            const int ok = ds4_gpu_begin_commands() && ds4_gpu_dsv41_deferred_collapse(x[off], n[off], res, pre,
+                model, wb, 0, 1e-6f) && ds4_gpu_end_commands() && ds4_gpu_synchronize();
+            ds4_gpu_test_set_v41_off(0);
+            CHECK(ok);
+        }
+        CHECK(ds4_gpu_test_kernel_runs("kernel_dsv41_deferred_collapse_part") == runs + 1);
+        CHECK(!memcmp(ds4_gpu_tensor_contents(x[0]), ds4_gpu_tensor_contents(x[1]), 5120 * 4));
+        CHECK(!memcmp(ds4_gpu_tensor_contents(n[0]), ds4_gpu_tensor_contents(n[1]), 5120 * 4));
+    }
+    ds4_gpu_tensor_free(res); ds4_gpu_tensor_free(pre);
+    for (int i = 0; i < 2; i++) { ds4_gpu_tensor_free(x[i]); ds4_gpu_tensor_free(n[i]); }
+    free(model);
+    fprintf(stderr, "V4.1 split HC collapse == one group, bitwise PASS\n");
+    return 1;
+}
+#else
+static int check_rope_tab(void) { return 1; }
+static int check_literal_shapes(void) { return 1; }
+static int check_split_collapse(void) { return 1; }
+#endif
+
 static int check_attention_output(bool large) {
     enum { GROUP = 4096, RANK = 1024, GROUPS = 8, OUT = 5120 };
     const uint32_t ROWS = large ? 8192u : 513u;
@@ -797,6 +1117,39 @@ static int check_attention_output(bool large) {
     return 1;
 }
 
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+static int check_indexer_grouped_keys(const ds4_gpu_tensor *q, const ds4_gpu_tensor *weights) {
+    enum { KEYS = 8197, BLOCKS = (KEYS + 7) / 8, DIM = 128 };
+    ds4_gpu_tensor *keys = upload(NULL, KEYS * DIM * sizeof(float));
+    ds4_gpu_tensor *out = upload(NULL, (KEYS + 1) * sizeof(float));
+    ds4_gpu_tensor *reference = upload(NULL, KEYS * sizeof(float));
+    ds4_gpu_tensor *mask = upload(NULL, BLOCKS * sizeof(float));
+    CHECK(keys && out && reference && mask);
+    float *k = ds4_gpu_tensor_contents(keys), *m = ds4_gpu_tensor_contents(mask);
+    float *s = ds4_gpu_tensor_contents(out), *ref = ds4_gpu_tensor_contents(reference);
+    for (size_t i = 0; i < (size_t)KEYS * DIM; i++) k[i] = random_value();
+    CHECK(ds4_gpu_dsv41_quantize(keys, DIM, KEYS, DS4_V41_FP4_E8M0));
+    ds4_gpu_set_quality(true);
+    CHECK(ds4_gpu_glm_indexer_score_one_tensor(reference, q, weights, keys, KEYS, 32, DIM,
+                                               1.0f / 64.0f, false));
+    CHECK(ds4_gpu_synchronize());
+    ds4_gpu_set_quality(false);
+    s[KEYS] = 12345;
+    CHECK(ds4_gpu_dsv41_indexer_scores_batch(out, q, weights, keys, KEYS, 1, 2 * KEYS - 1, 2));
+    CHECK(ds4_gpu_synchronize() && s[KEYS] == 12345 && !memcmp(s, ref, KEYS * sizeof(float)));
+    for (unsigned phase = 0; phase < 2; phase++) {
+        for (unsigned i = 0; i < BLOCKS; i++) m[i] = (i + phase) % 2u ? -INFINITY : 0.0f;
+        CHECK(ds4_gpu_dsv41_indexer_scores_masked_one(out, q, weights, keys, mask, KEYS));
+        CHECK(ds4_gpu_synchronize() && s[KEYS] == 12345);
+        for (unsigned i = 0; i < KEYS; i++)
+            CHECK(m[i / 8] ? s[i] == -INFINITY : !memcmp(s + i, ref + i, sizeof(float)));
+    }
+    ds4_gpu_tensor_free(mask); ds4_gpu_tensor_free(reference);
+    ds4_gpu_tensor_free(out); ds4_gpu_tensor_free(keys);
+    return 1;
+}
+#endif
+
 static int check_indexer_batch(void) {
     enum { KEYS = 1025, ROWS = 33, HEADS = 32, DIM = 128 };
     ds4_gpu_tensor *qt = upload(NULL, (size_t)ROWS * HEADS * DIM * sizeof(float));
@@ -823,6 +1176,21 @@ static int check_indexer_batch(void) {
         CHECK(ds4_gpu_dsv41_quantize(qt, DIM, ROWS * HEADS, DS4_V41_FP4_E8M0));
         CHECK(ds4_gpu_dsv41_quantize(kt, DIM, KEYS, DS4_V41_FP4_E8M0));
         if (range == 2) { q[0] = 1.0001f; k[67u * DIM] = 1.0003f; }
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        /* The fused rejection must leave the same original score slots,
+         * including a partial final block whether retained or rejected. */
+        float mask[(KEYS + 7u) / 8u];
+        for (size_t i = 0; i < sizeof(mask) / sizeof(mask[0]); i++)
+            mask[i] = (i + range) % 3u ? -INFINITY : 0.0f;
+        ds4_gpu_tensor *mt = upload(mask, sizeof(mask));
+        CHECK(mt && ds4_gpu_dsv41_indexer_scores_batch(reference, qt, wt, kt, KEYS, 1, KEYS - 1, 1));
+        CHECK(ds4_gpu_dsv41_candidate_filter(reference, mt, KEYS, 1, KEYS - 1, 1, 0));
+        s[KEYS] = 12345;
+        CHECK(ds4_gpu_dsv41_indexer_scores_masked_one(st, qt, wt, kt, mt, KEYS));
+        CHECK(ds4_gpu_synchronize() && s[KEYS] == 12345);
+        CHECK(!memcmp(s, ds4_gpu_tensor_contents(reference), KEYS * sizeof(float)));
+        ds4_gpu_tensor_free(mt);
+#endif
         uint32_t *packed_guard = (uint32_t *)((char *)ds4_gpu_tensor_contents(pt) + packed_bytes);
         *packed_guard = 0xabcdef01;
         if (packed_available) CHECK(ds4_gpu_dsv41_indexer_pack(pt, qt, kt, KEYS, ROWS));
@@ -897,6 +1265,9 @@ static int check_indexer_batch(void) {
             }
         }
     }
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (ds4_gpu_device_is_spark()) CHECK(check_indexer_grouped_keys(qt, wt));
+#endif
     CHECK(!ds4_gpu_dsv41_indexer_scores_batch(st, qt, wt, kt, KEYS, ROWS, 0, 0));
     CHECK(!ds4_gpu_dsv41_indexer_scores_batch(st, qt, wt, kt, KEYS, ROWS, 0, 4));
     CHECK(!ds4_gpu_dsv41_indexer_scores_batch(st, qt, wt, kt, KEYS, ROWS, UINT32_MAX, 1));
@@ -1117,10 +1488,14 @@ static int check_general_topk(void) {
 }
 
 /* The radix-select path against the merge ladder: same values by rank, same
- * ids and order when the selected values are unique, ties by ascending id. */
+ * ids and order when the selected values are unique, ties by ascending id.
+ * For k <= 512 the winners' 512-wide sort gives the 2048-wide sort's ids. */
 static int check_topk_select(void) {
     const uint32_t widths[] = {16384, 65536, 131072, 262144};
     const uint32_t counts[] = {1, 512, 2048};
+#ifdef __APPLE__
+    ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+#endif
     for (size_t wi = 0; wi < sizeof(widths) / sizeof(*widths); wi++) {
         const uint32_t width = widths[wi], rows = 2;
         ds4_gpu_tensor *scores = upload(NULL, (size_t)width * rows * 4);
@@ -1147,7 +1522,20 @@ static int check_topk_select(void) {
                 const uint32_t k = counts[ki];
                 const uint32_t n = ki == 1 ? 1u : rows;   /* the scratch changes row layout between calls */
                 CHECK(unsetenv("DS4_METAL_DISABLE_V41_TOPK_SELECT") == 0);
+#ifdef __APPLE__
+                const uint64_t sort512 = ds4_gpu_test_kernel_runs("kernel_topk_select_sort512");
+#endif
                 CHECK(ds4_gpu_dsv41_indexer_topk_tensor(fast, scores, width, n, k));
+#ifdef __APPLE__
+                CHECK(ds4_gpu_synchronize() && ds4_gpu_test_kernel_runs("kernel_topk_select_sort512") == sort512 + (k <= 512));
+                if (k <= 512) {
+                    ds4_gpu_test_set_v41_off(DS4_GPU_V41_DECODE_TOPK);
+                    const int ok = ds4_gpu_dsv41_indexer_topk_tensor(slow, scores, width, n, k) && ds4_gpu_synchronize();
+                    ds4_gpu_test_set_v41_off(0);
+                    CHECK(ok && ds4_gpu_test_kernel_runs("kernel_topk_select_sort512") == sort512 + 1);
+                    CHECK(!memcmp(ds4_gpu_tensor_contents(fast), ds4_gpu_tensor_contents(slow), (size_t)n * k * 4));
+                }
+#endif
                 CHECK(setenv("DS4_METAL_DISABLE_V41_TOPK_SELECT", "1", 1) == 0);
                 CHECK(ds4_gpu_indexer_topk_tensor(slow, scores, width, n, k));
                 CHECK(unsetenv("DS4_METAL_DISABLE_V41_TOPK_SELECT") == 0);
@@ -1247,6 +1635,57 @@ static int check_causal_topk(void) {
     return 1;
 }
 
+
+#ifdef __APPLE__
+/* The V4.1 decode top-512 of one row (shuffle block sort, staged then fused merge) against itself without the fused
+ * merge on random, tied with +inf, -inf-tailed, signed-zero and NaN rows, and that against the plain ladder (V4 Flash's
+ * call) where no NaN is present: the same ids in the same order. */
+static int check_decode_topk(void) {
+    const uint32_t widths[] = {513, 1024, 1025, 10240, 10241, 16383, 65536};
+    ds4_gpu_tensor *scores = upload(NULL, 65536u * sizeof(float)), *ids[3];
+    for (int i = 0; i < 3; i++) ids[i] = upload(NULL, 513u * sizeof(int32_t));
+    CHECK(scores && ids[0] && ids[1] && ids[2]);
+    float *s = ds4_gpu_tensor_contents(scores);
+    int32_t *a = ds4_gpu_tensor_contents(ids[0]), *b = ds4_gpu_tensor_contents(ids[1]);
+    int32_t *c = ds4_gpu_tensor_contents(ids[2]);
+    ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+    CHECK(setenv("DS4_METAL_DISABLE_V41_TOPK_SELECT", "1", 1) == 0);   /* 65536 stays off the radix path */
+    for (size_t wi = 0; wi < sizeof(widths) / sizeof(*widths); wi++) {
+        const uint32_t width = widths[wi];
+        for (uint32_t pattern = 0; pattern < 5; pattern++) {
+            for (uint32_t i = 0; i < width; i++)
+                s[i] = pattern == 0 ? random_value() : pattern == 1 ? (i % 17 == 0 ? INFINITY : (float)(i % 7)) :
+                       pattern == 2 ? (i % 3 ? -INFINITY : random_value()) : pattern == 3 ? (i & 1 ? -0.0f : 0.0f) :
+                       (i % 5 == 0 ? NAN : random_value());
+            a[512] = b[512] = c[512] = 0x5eed;
+            const uint64_t shuffle = ds4_gpu_test_kernel_runs("kernel_argsort_f32_i32_desc");
+            const uint64_t fused = ds4_gpu_test_kernel_runs("kernel_argsort_merge_f32_i32_desc_prefix_fused");
+            CHECK(ds4_gpu_dsv41_indexer_topk_tensor(ids[0], scores, width, 1, 512) && ds4_gpu_synchronize());
+            ds4_gpu_test_set_v41_off(DS4_GPU_V41_UNFUSED_TOPK);
+            const int ok = ds4_gpu_dsv41_indexer_topk_tensor(ids[1], scores, width, 1, 512) && ds4_gpu_synchronize();
+            ds4_gpu_test_set_v41_off(0);
+            CHECK(ok && ds4_gpu_indexer_topk_tensor(ids[2], scores, width, 1, 512) && ds4_gpu_synchronize());
+            CHECK(ds4_gpu_test_kernel_runs("kernel_argsort_f32_i32_desc") == shuffle + 3);
+            CHECK(ds4_gpu_test_kernel_runs("kernel_argsort_merge_f32_i32_desc_prefix_fused") == fused + (width > 1024));
+            CHECK(a[512] == 0x5eed && b[512] == 0x5eed && c[512] == 0x5eed);
+            for (uint32_t k = 0; k < 512u; k++) {
+                if (a[k] != b[k] || (pattern != 4 && b[k] != c[k])) {
+                    fprintf(stderr, "decode top-k width=%u pattern=%u rank=%u: %d, unfused %d, ladder %d\n",
+                            width, pattern, k, a[k], b[k], c[k]);
+                    CHECK(0);
+                }
+            }
+        }
+    }
+    CHECK(unsetenv("DS4_METAL_DISABLE_V41_TOPK_SELECT") == 0);
+    ds4_gpu_tensor_free(scores);
+    for (int i = 0; i < 3; i++) ds4_gpu_tensor_free(ids[i]);
+    fprintf(stderr, "V4.1 decode top-512: fused == staged == plain ladder ids, ties included PASS\n");
+    return 1;
+}
+#else
+static int check_decode_topk(void) { return 1; }
+#endif
 
 /* Rows with at most 512 visible keys select every key; other slots stay. */
 static int check_indexer_all(void) {
@@ -1420,13 +1859,18 @@ static int check_index_candidates(void) {
             CHECK(ds4_gpu_dsv4_topk_mask_tensor(mask, picked, blocks, 1, 2048));
             CHECK(ds4_gpu_dsv41_indexer_score_one_tensor(plain, qt, wt, kt, n, HEADS, DIM, 1.0f / 64.0f, false));
             CHECK(ds4_gpu_end_commands());
+            ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
             for (int round = 0; round < ROUNDS; round++) {
-                for (int path = 0; path < 2; path++) {
+                /* path 1 builds a zeroed list, 2 reuses it, 3 rebuilds it with the decode top-k off */
+                for (int path = 0; path < 4; path++) {
+                    const uint64_t reused = ds4_gpu_test_kernel_runs("candidate list reused");
+                    if (path == 1 || path == 3) memset(ds4_gpu_tensor_contents(list), 0, 2048 * 4);
+                    if (path == 3) ds4_gpu_test_set_v41_off(DS4_GPU_V41_DECODE_TOPK);
                     const double t0 = monotonic_seconds();
                     CHECK(ds4_gpu_begin_commands());
                     if (path) {
                         CHECK(ds4_gpu_dsv41_indexer_candidates_tensor(new_sel, cand, list, qt, wt, kt, mask,
-                            n, 1.0f / 64.0f, TOP));
+                            n, 1.0f / 64.0f, TOP, path >= 2));
                     } else {
                         CHECK(ds4_gpu_dsv41_indexer_score_one_tensor(full, qt, wt, kt, n, HEADS, DIM,
                             1.0f / 64.0f, false));
@@ -1434,9 +1878,11 @@ static int check_index_candidates(void) {
                         CHECK(ds4_gpu_dsv41_indexer_topk_tensor(old_sel, full, n, 1, TOP));
                     }
                     CHECK(ds4_gpu_end_commands() && ds4_gpu_synchronize());
-                    if (round) seconds[path] += monotonic_seconds() - t0;
+                    ds4_gpu_test_set_v41_off(0);
+                    if (round && path < 2) seconds[path] += monotonic_seconds() - t0;
+                    CHECK(ds4_gpu_test_kernel_runs("candidate list reused") == reused + (path == 2));
+                    if (path) CHECK(!memcmp(a, b, TOP * sizeof(*a)));
                 }
-                CHECK(!memcmp(a, b, TOP * sizeof(*a)));
             }
             /* the list is the mask's candidates in order; each score is the wide one */
             uint32_t at = 0;
@@ -1452,16 +1898,208 @@ static int check_index_candidates(void) {
                 "identical (%u tied neighbours) us per row full=%.0f candidates=%.0f\n",
                 n, count, ties, seconds[0] / (4 * (ROUNDS - 1)) * 1e6, seconds[1] / (4 * (ROUNDS - 1)) * 1e6);
     }
+    {   /* the engine's record (the list was built on this mask): a row with another mask rebuilds the list */
+        const uint32_t n = max_keys, blocks = max_blocks;
+        ds4_gpu_tensor *masks[2] = {mask, upload(NULL, (size_t)max_blocks * 4)};
+        CHECK(masks[1]);
+        int32_t ref[2][TOP];
+        for (int i = 0; i < 2; i++) {
+            for (uint32_t j = 0; j < n; j++) s[j] = (float)((j * (7919u + 104u * (uint32_t)i) + (uint32_t)i) % 1048573u);
+            CHECK(ds4_gpu_begin_commands());
+            CHECK(ds4_gpu_dsv41_candidate_blocks(blocks_t, source, n, 1, n - 1, 1));
+            CHECK(ds4_gpu_dsv41_indexer_topk_tensor(picked, blocks_t, blocks, 1, 2048));
+            CHECK(ds4_gpu_dsv4_topk_mask_tensor(masks[i], picked, blocks, 1, 2048));
+            CHECK(ds4_gpu_dsv41_indexer_score_one_tensor(full, qt, wt, kt, n, HEADS, DIM, 1.0f / 64.0f, false));
+            CHECK(ds4_gpu_dsv41_candidate_filter(full, masks[i], n, 1, n - 1, 1, 0));
+            CHECK(ds4_gpu_dsv41_indexer_topk_tensor(old_sel, full, n, 1, TOP));
+            CHECK(ds4_gpu_end_commands() && ds4_gpu_synchronize());
+            memcpy(ref[i], a, sizeof(ref[i]));
+        }
+        CHECK(memcmp(ref[0], ref[1], sizeof(ref[0])));
+        const ds4_gpu_tensor *record = NULL;
+        const int steps[] = {0, 0, 1, 1, 0};
+        for (size_t i = 0; i < sizeof(steps) / sizeof(*steps); i++) {
+            const ds4_gpu_tensor *m_i = masks[steps[i]];
+            const uint64_t reused = ds4_gpu_test_kernel_runs("candidate list reused");
+            CHECK(ds4_gpu_begin_commands());
+            CHECK(ds4_gpu_dsv41_indexer_candidates_tensor(new_sel, cand, list, qt, wt, kt, m_i, n, 1.0f / 64.0f, TOP,
+                record == m_i));
+            CHECK(ds4_gpu_end_commands() && ds4_gpu_synchronize());
+            CHECK(ds4_gpu_test_kernel_runs("candidate list reused") == reused + (record == m_i));
+            CHECK(!memcmp(b, ref[steps[i]], sizeof(ref[0])));
+            record = m_i;
+        }
+        ds4_gpu_tensor_free(masks[1]);
+    }
     CHECK(!ds4_gpu_dsv41_indexer_candidates_tensor(new_sel, cand, list, qt, wt, kt, mask,
-        16384, 1.0f / 64.0f, TOP));
+        16384, 1.0f / 64.0f, TOP, 0));
     ds4_gpu_tensor *tensors[] = {qt, wt, kt, full, plain, source, cand, list, blocks_t, picked, mask,
                                  old_sel, new_sel};
     for (size_t i = 0; i < sizeof(tensors) / sizeof(*tensors); i++) ds4_gpu_tensor_free(tensors[i]);
     return 1;
 }
+
+/* The bf16 key view and its scorers against the wide scorer on the f32 cache: the same bits for every key. Keys pass
+ * the FP4_E8M0 quantizer with block scales spread over 41 exponents and over 12 (where summation order shows in the
+ * bits); the view converts in two pieces at an odd boundary. The decode row entry reads the view where the wide
+ * scorer runs and scores the f32 keys without it. */
+static int check_index_score_bf16(void) {
+    enum { HEADS = 32, DIM = 128 };
+    const uint32_t counts[] = {8200, 65535, 65536, 98303, 131077};
+    const uint32_t max_keys = 131077;
+    const char *kernels[] = {"kernel_dsv41_indexer_score_rows_split4_bf16", "kernel_dsv41_indexer_score_rows_split2_bf16",
+                             "kernel_dsv41_indexer_score_bf16"};
+    ds4_gpu_tensor *qt = upload(NULL, (size_t)HEADS * DIM * sizeof(float));
+    ds4_gpu_tensor *wt = upload(NULL, (size_t)HEADS * sizeof(float));
+    ds4_gpu_tensor *kt = upload(NULL, (size_t)max_keys * DIM * sizeof(float));
+    ds4_gpu_tensor *vt = upload(NULL, (size_t)max_keys * DIM * sizeof(uint16_t));
+    ds4_gpu_tensor *sw = upload(NULL, ((size_t)max_keys + 1) * sizeof(float));
+    ds4_gpu_tensor *sb = upload(NULL, ((size_t)max_keys + 1) * sizeof(float));
+    ds4_gpu_tensor *ft = upload(NULL, sizeof(uint32_t));
+    CHECK(qt && wt && kt && vt && sw && sb && ft);
+    float *q = ds4_gpu_tensor_contents(qt), *w = ds4_gpu_tensor_contents(wt);
+    float *k = ds4_gpu_tensor_contents(kt);
+    float *wide = ds4_gpu_tensor_contents(sw), *fast = ds4_gpu_tensor_contents(sb);
+    uint32_t *flag = ds4_gpu_tensor_contents(ft);
+    for (int spread = 0; spread < 2; spread++) {
+        for (size_t i = 0; i < (size_t)HEADS * DIM; i++)
+            q[i] = spread == 0 ? ldexpf(random_value(), (int)((i / 32) % 41) - 20) :
+                                 ldexpf(random_value(), (int)((i / 32 * 7) % 13) - 6);
+        for (size_t i = 0; i < HEADS; i++) w[i] = bf16(random_value());
+        for (size_t i = 0; i < (size_t)max_keys * DIM; i++)
+            k[i] = spread == 0 ? ldexpf(random_value(), (int)((i / 32) % 41) - 20) :
+                                 ldexpf(random_value(), (int)((i / 32 * 5 + i / DIM) % 13) - 6);
+        CHECK(ds4_gpu_dsv41_quantize(qt, DIM, HEADS, DS4_V41_FP4_E8M0));
+        CHECK(ds4_gpu_dsv41_quantize(kt, DIM, max_keys, DS4_V41_FP4_E8M0));
+        *flag = 0;
+        CHECK(ds4_gpu_dsv41_index_keys_bf16(vt, kt, 0, 77777, ft));
+        CHECK(ds4_gpu_dsv41_index_keys_bf16(vt, kt, 77777, max_keys - 77777, ft));
+        CHECK(ds4_gpu_synchronize() && *flag == 0);
+        for (size_t ci = 0; ci < sizeof(counts) / sizeof(*counts); ci++) {
+            const uint32_t keys = counts[ci];
+            const char *kernel = kernels[keys < 10240u ? 0 : keys < 65536u ? 1 : 2];
+            wide[keys] = fast[keys] = 12345;
+            ds4_gpu_test_set_flags(DS4_GPU_TEST_INDEX_SCORE_WIDE);
+            CHECK(ds4_gpu_glm_indexer_score_one_tensor(sw, qt, wt, kt, keys, HEADS, DIM, 1.0f / 64.0f, false));
+            ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+            for (int view = 1; view >= 0; view--) {
+                const uint64_t runs = ds4_gpu_test_kernel_runs(kernel);
+                memset(fast, 0xff, (size_t)keys * sizeof(float));
+                CHECK(ds4_gpu_dsv41_indexer_score_row(sb, qt, wt, kt, view ? vt : NULL, keys) && ds4_gpu_synchronize());
+                CHECK(ds4_gpu_test_kernel_runs(kernel) == runs + (uint64_t)view);
+                CHECK(!memcmp(wide, fast, (size_t)keys * sizeof(float)) && fast[keys] == 12345);
+            }
+            uint32_t positive = 0, rounded = 0;
+            for (uint32_t j = 0; j < keys; j++) positive += wide[j] > 0;
+            /* sensitivity: keys whose f32 score is not the exact sum, so order shows */
+            for (uint32_t j = 0; ci == 0 && j < 2048; j++) {
+                double expected = 0;
+                for (uint32_t h = 0; h < HEADS; h++) {
+                    double dot = 0;
+                    for (uint32_t d = 0; d < DIM; d++)
+                        dot += (double)q[(size_t)h * DIM + d] * k[(size_t)j * DIM + d];
+                    expected += fmax(dot / 64.0, 0) * w[h];
+                }
+                rounded += (double)wide[j] != expected;
+            }
+            CHECK(wide[keys] == 12345 && positive > keys / 16 && (ci != 0 || rounded > 0));
+        }
+    }
+    /* a key that is not bf16-exact raises the flag */
+    uint32_t bits;
+    memcpy(&bits, &k[(size_t)123456 * DIM + 77], 4);
+    bits |= 1u;
+    memcpy(&k[(size_t)123456 * DIM + 77], &bits, 4);
+    CHECK(ds4_gpu_dsv41_index_keys_bf16(vt, kt, 123456, 1, ft) && ds4_gpu_synchronize() && *flag != 0);
+    ds4_gpu_tensor_free(ft); ds4_gpu_tensor_free(sb); ds4_gpu_tensor_free(sw);
+    ds4_gpu_tensor_free(vt); ds4_gpu_tensor_free(kt); ds4_gpu_tensor_free(wt); ds4_gpu_tensor_free(qt);
+    fprintf(stderr, "V4.1 bf16 index score (split4, split2, full) == wide scorer bits PASS\n");
+    return 1;
+}
+
+/* The FP8 copy reader (ds4_gpu_matmul_e4m3_bf16_tensor), with its blend kernels and with the narrow readers, gives
+ * the BF16-rounded F16 projection's bits at the Engram (6144 -> 256, two-row blend) and indexer q_b (1280 -> 4096,
+ * block-owner blend) shapes: power-of-two 32x32 block scales 2^-15..2^-8 (every weight exact in F16), normal and
+ * small codes. The BF16 router's blend reader (5120 -> 384) gives the narrow reader's bits. */
+static int check_e4m3_copies(void) {
+    const uint32_t ins[2] = {6144, 1280}, outs[2] = {256, 4096};
+    ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+    for (int which = 0; which < 2; which++) {
+        const uint32_t IN = ins[which], OUT = outs[which];
+        const char *blend = which ? "kernel_e4m3_blend_owner_r2_bf16" : "kernel_e4m3_blend_r2_bf16";
+        const size_t f16_bytes = (size_t)IN * OUT * 2, code_bytes = (size_t)IN * OUT;
+        const size_t nscale = (size_t)(IN / 32) * (OUT / 32), page = (size_t)getpagesize();
+        const size_t map_bytes = (f16_bytes + page - 1) / page * page;
+        unsigned char *map = NULL, *codes = malloc(code_bytes);
+        float *scales = malloc(nscale * sizeof(float)), *x = malloc((size_t)IN * sizeof(float));
+        CHECK(posix_memalign((void **)&map, page, map_bytes) == 0 && codes && scales && x);
+        memset(map, 0, map_bytes);
+        _Float16 *w16 = (_Float16 *)map;
+        CHECK(ds4_gpu_set_model_map(map, map_bytes));
+        for (uint32_t i = 0; i < IN; i++) x[i] = random_value() / 4;
+        ds4_gpu_tensor *xt = upload(x, (size_t)IN * sizeof(float));
+        ds4_gpu_tensor *o16 = upload(NULL, OUT * 4), *o8 = upload(NULL, OUT * 4), *o8n = upload(NULL, OUT * 4);
+        CHECK(xt && o16 && o8 && o8n);
+        for (int pass = 0; pass < 2; pass++) {
+            for (size_t i = 0; i < nscale; i++) { (void)random_value(); scales[i] = ldexpf(1.0f, -15 + (int)(seed % 8u)); }
+            for (size_t i = 0; i < code_bytes; i++) {
+                (void)random_value();
+                unsigned char c = (unsigned char)(seed >> 3);
+                if ((c & 0x7f) == 0x7f) c ^= 1;   /* no NaN codes */
+                if (pass) c = (unsigned char)(c & 0x87);   /* subnormal and small codes */
+                codes[i] = c;
+            }
+            for (size_t r = 0; r < OUT; r++)
+                for (size_t k = 0; k < IN; k++) {
+                    const unsigned char c = codes[r * IN + k], a = c & 0x7f;
+                    const uint32_t ex = (a >> 3) & 15u, m = a & 7u;
+                    float v = a == 0 ? 0.0f : ex == 0 ? ldexpf((float)m, -9) : ldexpf(1.0f + m / 8.0f, (int)ex - 7);
+                    if (c & 0x80) v = -v;
+                    w16[r * IN + k] = (_Float16)(v * scales[(r / 32) * (IN / 32) + k / 32]);
+                }
+            ds4_gpu_tensor *ct = upload(codes, code_bytes), *st = upload(scales, nscale * sizeof(float));
+            CHECK(ct && st);
+            const uint64_t runs = ds4_gpu_test_kernel_runs(blend);
+            CHECK(ds4_gpu_begin_commands());
+            CHECK(ds4_gpu_dsv41_project_f16_bf16(o16, map, map_bytes, 0, IN, OUT, xt));
+            CHECK(ds4_gpu_matmul_e4m3_bf16_tensor(o8, ct, st, IN, OUT, xt));
+            ds4_gpu_test_set_v41_off(DS4_GPU_V41_PLAIN_READERS);
+            const int ok = ds4_gpu_matmul_e4m3_bf16_tensor(o8n, ct, st, IN, OUT, xt);
+            ds4_gpu_test_set_v41_off(0);
+            CHECK(ok && ds4_gpu_end_commands() && ds4_gpu_synchronize());
+            CHECK(ds4_gpu_test_kernel_runs(blend) == runs + 1);
+            CHECK(!memcmp(ds4_gpu_tensor_contents(o16), ds4_gpu_tensor_contents(o8), OUT * sizeof(float)));
+            CHECK(!memcmp(ds4_gpu_tensor_contents(o16), ds4_gpu_tensor_contents(o8n), OUT * sizeof(float)));
+            ds4_gpu_tensor_free(ct); ds4_gpu_tensor_free(st);
+        }
+        ds4_gpu_tensor_free(xt); ds4_gpu_tensor_free(o16); ds4_gpu_tensor_free(o8); ds4_gpu_tensor_free(o8n);
+        free(codes); free(scales); free(x);   /* map stays: the model views may wrap it */
+    }
+    {   /* BF16 router 5120 -> 384 */
+        const uint32_t in = 5120, out = 384;
+        ds4_gpu_tensor *wt = upload(NULL, (size_t)in * out * 2), *xt = upload(NULL, (size_t)in * 4), *o = upload(NULL, out * 4);
+        CHECK(wt && xt && o);
+        uint16_t *w = ds4_gpu_tensor_contents(wt);
+        float *x = ds4_gpu_tensor_contents(xt);
+        for (size_t i = 0; i < (size_t)in * out; i++) {
+            const float v = random_value() / 64;
+            uint32_t bits;
+            memcpy(&bits, &v, 4);
+            w[i] = (uint16_t)(bits >> 16);
+        }
+        for (uint32_t i = 0; i < in; i++) x[i] = random_value();
+        LITERAL_PAIR(DS4_GPU_V41_PLAIN_READERS, "kernel_router_blend_r1", o, out * 4,
+                     ds4_gpu_matmul_bf16_weights_tensor(o, wt, in, out, xt));
+        ds4_gpu_tensor_free(wt); ds4_gpu_tensor_free(xt); ds4_gpu_tensor_free(o);
+    }
+    fprintf(stderr, "V4.1 FP8 copy reader (blend and narrow) == F16 projection; router blend == narrow PASS\n");
+    return 1;
+}
 #else
 static int check_index_score_wide(void) { return 1; }
 static int check_index_candidates(void) { return 1; }
+static int check_index_score_bf16(void) { return 1; }
+static int check_e4m3_copies(void) { return 1; }
 #endif
 
 static int check_compact_carry(void) {
@@ -1675,6 +2313,11 @@ int main(int argc, char **argv) {
         ds4_gpu_cleanup();
         return ok ? 0 : 1;
     }
+    if (argc == 2 && !strcmp(argv[1], "--deferred-hc")) {
+        const int ok = ds4_gpu_init() && check_deferred_hc();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
     if (argc == 2 && !strcmp(argv[1], "--index-scores")) {
         const int ok = ds4_gpu_init() && check_indexer_batch();
         ds4_gpu_cleanup();
@@ -1710,13 +2353,54 @@ int main(int argc, char **argv) {
         ds4_gpu_cleanup();
         return ok ? 0 : 1;
     }
+    if (argc == 2 && !strcmp(argv[1], "--index-score-bf16")) {
+        const int ok = ds4_gpu_init() && check_index_score_bf16();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--e4m3-copies")) {
+        const int ok = ds4_gpu_init() && check_e4m3_copies();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--engram")) {
+        const int ok = ds4_gpu_init() && check_engram();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--rope-tab")) {
+        const int ok = ds4_gpu_init() && check_rope_tab();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--literal-shapes")) {
+        const int ok = ds4_gpu_init() && check_literal_shapes();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--decode-topk")) {
+        const int ok = ds4_gpu_init() && check_decode_topk();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--split-collapse")) {
+        const int ok = ds4_gpu_init() && check_split_collapse();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
     if (argc != 1) return 2;
     int ok = ds4_gpu_init() && check_router() && check_quantization() && check_engram() && check_rope_stride() &&
-             check_rope_quantize() && check_pool() && check_candidates() && check_candidates_batch(16449, 17, 16400) &&
+             check_rope_quantize() && check_deferred_hc() && check_pool() && check_candidates() && check_candidates_batch(16449, 17, 16400) &&
              check_candidates_batch(17017, 17, 17000) && check_sparse_gather() && check_indexer_batch() &&
              check_index_score_wide() && check_index_candidates() && check_embedding() && check_index_projection() && check_general_topk() &&
              check_topk_select() && check_causal_topk() && check_indexer_all() && check_compact_carry() &&
              check_attention_output(false) && check_tp_attention();
+    ok = ok && check_literal_shapes();
+    ok = ok && check_e4m3_copies();
+    ok = ok && check_rope_tab();
+    ok = ok && check_split_collapse();
+    ok = ok && check_index_score_bf16();
+    ok = ok && check_decode_topk();
     ds4_gpu_cleanup();
     return ok ? 0 : 1;
 }

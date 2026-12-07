@@ -7,8 +7,9 @@ SSD streaming keeps a bounded cache of routed experts and reads missing
 experts from the GGUF. It trades speed for capacity; it does not remove the
 memory needed for other weights, activations, scratch, and the context.
 
-Metal supports streaming for DeepSeek and GLM. CUDA has streaming paths too,
-and ROCm supports GLM 5.2/5.3 streaming. Do not infer support for every model
+Metal supports streaming for DeepSeek, GLM and [Qwen3.8](QWEN38_FLASH_NEXT.md).
+CUDA has streaming paths too, and ROCm supports GLM 5.2/5.3 streaming.
+Do not infer support for every model
 and tensor layout from the existence of the flag.
 
 ## Start with the automatic budget
@@ -72,6 +73,39 @@ a remedy for insufficient RAM.
 Leave expert preloading enabled for normal use. `--ssd-streaming-cold` and
 `--ssd-streaming-preload-experts N` are mainly useful for controlled measurements.
 See [benchmarking](PERFORMANCE.md) and the [release QA guide](../QA_BEFORE_RELEASES.md).
+
+## V4.1 Flash decode on Metal
+
+During single-GPU text generation, the runtime measures how much data the
+process reads from storage per token. When those reads are substantial, it
+runs the next layer's router early and asks macOS to read ahead for up to four
+likely experts. The real router still selects and weights every expert using
+the completed layer output. For the mixed-Q2 checkpoint, reads for confirmed
+cache misses start as soon as that choice is ready, while Metal runs the
+shared expert. As the file warms in the OS cache, the runtime stops making
+predictions to save the extra GPU work.
+
+For comparisons, set `DS4_METAL_V41_SSD_LOOKAHEAD=0` to disable prediction
+or `DS4_METAL_V41_SSD_LOOKAHEAD=1` to force it during streamed decode.
+
+## CUDA expert reads
+
+DeepSeek V4.1 CUDA prefill reads selected experts in file order and combines
+adjacent reads by default, instead of prefetching every expert in the next
+layer. Single-token decode retains its original read order, which avoids a
+slowdown with small expert caches. The weight formats, routing, and cache
+budget are unchanged; no extra flags are needed.
+
+For comparisons on other storage or workloads,
+`DS4_CUDA_ENABLE_SSD_PREFETCH=1` restores whole-next-layer prefetch.
+`DS4_CUDA_DISABLE_SSD_SORT_SELECTED_READS=1` restores the original selected-read
+order. Set both to reproduce the previous policy.
+`DS4_CUDA_DISABLE_SSD_PREFETCH=1` still overrides prefetch enablement.
+For experiments, `DS4_CUDA_SSD_SORT_SELECTED_READS=1` also orders single-token
+loads; the explicit sort-disable switch takes precedence.
+Unset that old experimental sort flag to use the new prefill-only default.
+These switches use presence semantics: unset them to return to the default;
+setting a switch to `0` still enables it.
 
 ## M5 Max measurements
 

@@ -14,6 +14,9 @@
  * no-copy MTLBuffers.
  */
 
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <float.h>
@@ -35,6 +38,8 @@
 #include <sys/stat.h>
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
+#include <libproc.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
 #endif
 #include <stdarg.h>
@@ -47,10 +52,12 @@
 #include "ds4_image.h"
 #include "ds4_engram.h"
 #include "ds4_tp.h"
+#include "ds4_steer.h"
+#include "ds4_dflash2.h"
 #if !defined(DS4_NO_GPU)
 #define DS4_HAS_DEEPSEEK41_GPU 1
 #endif
-#if !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
+#if !defined(DS4_NO_GPU)
 #define DS4_HAS_QWEN4_GPU 1
 #ifdef __APPLE__
 #define DS4_HAS_QWEN4_METAL 1
@@ -405,6 +412,7 @@ int         g_gpu_peer_ok[DS4_MAX_GPUS][DS4_MAX_GPUS];
 #endif
 
 #define DS4_NEG_INF (-1.0e30f)
+#define DS4_SUPPRESS_LOGIT (-1.0e35f)
 #define DS4_POS_INF ( 1.0e30f)
 #define DS4_DEFAULT_RMS_EPS ( 1.0e-6f)
 #define DS4_DEFAULT_HC_EPS  ( 1.0e-6f)
@@ -537,6 +545,7 @@ typedef enum {
     DS4_VARIANT_FLASH41 = 4,
     DS4_VARIANT_QWEN4_EXP = 5,
     DS4_VARIANT_QWEN4_MINI = 6,
+    DS4_VARIANT_QWEN4_35B = 7,
 } ds4_variant;
 
 typedef struct {
@@ -838,6 +847,44 @@ static const ds4_shape DS4_SHAPE_QWEN4_EXP = {
     .rope_orig_ctx = 262144,
 };
 
+static const ds4_shape DS4_SHAPE_QWEN4_35B = {
+    .name = "Qwen4-35B-A3B",
+    .family = DS4_MODEL_FAMILY_QWEN4_EXP,
+    .variant = DS4_VARIANT_QWEN4_35B,
+    .n_layer = 41,
+    .n_embd = 2048,
+    .n_vocab = 248320,
+    .n_head = 16,
+    .n_head_kv = 2,
+    .n_head_dim = 256,
+    .n_value_dim = 256,
+    .n_rot = 64,
+    .n_expert = 256,
+    .n_expert_used = 8,
+    .n_expert_shared = 1,
+    .n_ff_exp = 512,
+    .n_indexer_head = 4,
+    .n_indexer_head_dim = 128,
+    .n_indexer_top_k = 2048,
+    .n_hc = 4,
+    .n_hc_lowrank = 256,
+    .n_nextn_predict = 1,
+    .n_lin_k_head = 16,
+    .n_lin_v_head = 32,
+    .n_lin_head_dim = 128,
+    .n_lin_conv = 4,
+    .n_full_attn_interval = 4,
+    .n_ple_layer = 1,
+    .n_ple_ngram = 3,
+    .n_ple_heads_per_ngram = 8,
+    .n_ple_conv = 4,
+    .n_ple_head_dim = 128,
+    .ple_eos_id = 248044,
+    .rms_eps = 1.0e-6f,
+    .rope_freq_base = 10000000.0f,
+    .rope_orig_ctx = 1048576,
+};
+
 /* Synthetic test model: same structure at toy widths, real tokenizer. */
 static const ds4_shape DS4_SHAPE_QWEN4_MINI = {
     .name = "Qwen3.8 Flash Next mini",
@@ -1026,13 +1073,112 @@ static bool ds4_qwen4_layer_is_nextn(uint32_t il) {
            il + DS4_N_NEXTN_PREDICT >= DS4_N_LAYER;
 }
 
-static int g_ds4_lock_fd = -1;
-
 #if defined(__GNUC__) || defined(__clang__)
 #define DS4_MAYBE_UNUSED __attribute__((unused))
 #else
 #define DS4_MAYBE_UNUSED
 #endif
+
+/* A query needs sparse selection only after its complete four-token blocks
+ * exceed the budget. Share this boundary between query preparation and its
+ * consumer so a chunk crossing it cannot omit an indexer query. */
+static uint32_t qwen4_attention_dense_rows(uint32_t pos0, uint32_t n_tokens, uint32_t k_blocks) {
+    const uint64_t sparse_pos = ((uint64_t)k_blocks + 1u) * 4u - 1u;
+    if ((uint64_t)pos0 >= sparse_pos) return 0;
+    const uint64_t n_dense = sparse_pos - pos0;
+    return n_dense < n_tokens ? (uint32_t)n_dense : n_tokens;
+}
+
+static DS4_MAYBE_UNUSED bool qwen4_attention_needs_index_query(uint32_t pos0, uint32_t n_tokens,
+                                             uint32_t k_blocks, bool mtp, bool cache_only) {
+    return !cache_only && n_tokens != 0u &&
+           (mtp || qwen4_attention_dense_rows(pos0, n_tokens, k_blocks) < n_tokens);
+}
+
+/* The one-shot graph, sessions and memory admission must use the same shape:
+ * changing chunk boundaries also changes floating-point reduction order.
+ * An explicit chunk always wins over the environment, even when it reaches
+ * or exceeds the context; clamp it rather than falling back to a default. */
+static uint32_t qwen4_prefill_chunk_resolve(uint32_t ctx, uint32_t requested) {
+    uint32_t chunk = requested;
+    if (!chunk) {
+        const char *env = getenv("DS4_QWEN4_PREFILL_CHUNK");
+        const unsigned long v = env && env[0] ? strtoul(env, NULL, 10) : 8192ul;
+        chunk = v == 0 || v > 65536ul ? 8192u : (uint32_t)v;
+    }
+    return chunk > ctx ? ctx : chunk;
+}
+
+static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t prefill_chunk) {
+    ds4_context_memory m = {0};
+    /* Match the bounded graph workspace, including CPU staging. This API
+     * has no MTP flag, so an embedded predictor reserves its primary and
+     * both lazy verifier snapshots as well as the live recurrent state. */
+    const uint64_t T = qwen4_prefill_chunk_resolve(ctx, prefill_chunk);
+    const uint64_t blocks = ctx / 4u + 1u, E = DS4_N_EMBD, hc_dim = E * DS4_N_HC;
+    const uint64_t kv_row = 2ull * DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
+    const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
+    const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const uint64_t iq_dim = (uint64_t)DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM;
+    const uint64_t k_blocks = DS4_N_INDEXER_TOP_K / 4u;
+    const uint64_t hc = DS4_N_HC, F = DS4_N_FF_EXP, used = DS4_N_EXPERT_USED;
+    const bool mtp = DS4_N_NEXTN_PREDICT != 0;
+    uint32_t n_attn = 0, n_linear = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (ds4_qwen4_layer_is_linear(il)) n_linear++;
+        else n_attn++;
+    }
+    m.prefill_cap = (uint32_t)T;
+    m.raw_cap = ctx;
+    m.comp_cap = (uint32_t)blocks;
+    m.raw_bytes = (uint64_t)n_attn * ctx * kv_row + (uint64_t)ctx * 16u;
+    m.compressed_bytes = (uint64_t)n_attn * ((uint64_t)ctx * DS4_N_INDEXER_HEAD_DIM * 4u + blocks * DS4_N_INDEXER_HEAD_DIM * 2u);
+    const uint64_t old_row = 12u * hc_dim + 24u * E + (used + 1u) * (E + 2u * F) + 2u * blocks;
+    /* qwen4_graph_alloc: eight HC chunks; decode attention has 64 splits.
+     * Keep these constants available to the CPU-only memory estimator. */
+    const uint64_t gpu_row = 6u * hc_dim + 2u * DS4_N_HC_LOWRANK + 16u * hc * hc +
+        5u * E + conv_dim + 2u * v_dim + 2u * DS4_N_LIN_V_HEAD + 5u * q_dim +
+        2u * kv_dim + 2u * iq_dim + DS4_N_INDEXER_HEAD_DIM + blocks + blocks / 8u +
+        5u * k_blocks + 7u + 2u * DS4_N_EXPERT + 2u * used + (used + 1u) * (F + E) + 3u * F;
+    const uint64_t state = (uint64_t)n_linear *
+        (v_dim * DS4_N_LIN_HEAD_DIM + (DS4_N_LIN_CONV - 1u) * conv_dim) +
+        (uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * hc_dim;
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    const uint64_t attn_part = (uint64_t)DS4_DFLASH2_BLOCK_SIZE * (uint64_t)DS4_N_HEAD * 64u * (2u + DS4_N_HEAD_DIM);
+#else
+    const uint64_t attn_part = 3u * (uint64_t)DS4_N_HEAD * 64u * (2u + DS4_N_HEAD_DIM);
+#endif
+    /* GPU + host logits, session logits/probabilities, and four verify
+     * rows. Predictor vocabulary subsets and optional steering are extra
+     * model allocations, not graph workspace. */
+    uint64_t fixed = (mtp ? 4u : 1u) * state + attn_part + DS4_N_EXPERT +
+        (uint64_t)(mtp ? 12u : 4u) * DS4_N_VOCAB;
+    if (mtp) fixed += 12u * (hc + 1u) * E + 4u * hc_dim + 1u +
+        2u * (((uint64_t)DS4_N_VOCAB + 4095u) / 4096u);
+    /* Reserve optional half copies of x and the routed MoE intermediate.
+     * Units here are float words; the legacy conservative estimate already
+     * covers these copies for the supported Qwen shapes. */
+    const uint64_t gpu_reserved_row = gpu_row + (E + used * F + 1u) / 2u;
+    m.scratch_bytes = (T * ((gpu_reserved_row > old_row ? gpu_reserved_row : old_row) + hc_dim + 4u) + fixed) * 4u;
+    m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
+    return m;
+}
+
+static int g_ds4_lock_fd = -1;
+
+
+/* Preparing the draft history costs prefill time. With streamed experts,
+ * a better draft can also save disk reads during generation. */
+static DS4_MAYBE_UNUSED int qwen4_mtp_prefill_resolve(bool mtp_enabled, bool streaming,
+                                                    const char *value) {
+    if (!mtp_enabled) return 0;
+    if (!value || !value[0] || !strcmp(value, "auto")) return streaming;
+    if (!strcmp(value, "on") || !strcmp(value, "1")) return 1;
+    if (!strcmp(value, "off") || !strcmp(value, "0")) return 0;
+    return -1;
+}
 
 /* =========================================================================
  * GGUF Quant Block Formats.
@@ -2919,6 +3065,7 @@ typedef struct ds4_model {
     const uint8_t *map;
     uint64_t size;       /* Addressable weights, excluding disk-only n-grams. */
     uint64_t file_size;
+    bool non_routed_weights_locked;
 
     uint32_t version;
     uint64_t n_kv;
@@ -2932,6 +3079,8 @@ typedef struct ds4_model {
 
     int ngram_fd;
     const ds4_tensor *ngram_tensor;
+    uint8_t *ngram_memory;
+    uint64_t ngram_file_offset;
 } ds4_model;
 
 static uint64_t scalar_value_size(uint32_t type) {
@@ -3156,6 +3305,7 @@ static bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *
 static void model_close(ds4_model *m) {
     if (!m) return;
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
+    free(m->ngram_memory);
     free(m->kv);
     free(m->tensors);
     if (m->map) munmap((void *)m->map, (size_t)m->size);
@@ -3270,8 +3420,9 @@ static void parse_tensors(ds4_model *m, ds4_cursor *c) {
             ds4_die("tensor offset overflow");
         }
         t->abs_offset = m->tensor_data_pos + t->rel_offset;
+        const uint64_t file_end = m->file_size ? m->file_size : m->size;
         if (t->bytes != 0 &&
-            (t->abs_offset > m->size || t->bytes > m->size - t->abs_offset))
+            (t->abs_offset > file_end || t->bytes > file_end - t->abs_offset))
         {
             ds4_die("tensor points outside GGUF file");
         }
@@ -3325,6 +3476,21 @@ static void model_unmap_engram(ds4_model *m) {
     m->size = cut;
 }
 
+static bool qwen4_ngram_type_ok(uint32_t type, uint64_t dim0) {
+    if (type == DS4_TENSOR_BF16) return dim0 > 0 && dim0 <= 160u;
+    if (type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_Q4_0) {
+        return dim0 > 0 && dim0 <= 160u && (dim0 % 32u) == 0u;
+    }
+    return false;
+}
+
+static uint32_t qwen4_ngram_row_bytes(uint32_t type, uint64_t dim0) {
+    if (type == DS4_TENSOR_BF16) return (uint32_t)dim0 * 2u;
+    if (type == DS4_TENSOR_Q8_0) return (uint32_t)(dim0 / 32u) * 34u;
+    if (type == DS4_TENSOR_Q4_0) return (uint32_t)(dim0 / 32u) * 18u;
+    return 0u;
+}
+
 /* Like V4.1 Engram, the n-gram table must trail the resident weights. This
  * prevents warming or a future whole-model GPU view from faulting it in. */
 static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
@@ -3337,9 +3503,9 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         const ds4_tensor *t = &m->tensors[i];
         if (ds4_streq(t->name, "per_layer_token_embd.weight")) {
-            if (table || t->type != DS4_TENSOR_BF16 || t->ndim != 2 ||
-                !t->dim[0] || t->dim[0] > 160 || !t->dim[1] || t->dim[1] > UINT32_MAX)
-                ds4_die("Qwen requires original BF16 n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
+            if (table || t->ndim != 2 || !qwen4_ngram_type_ok(t->type, t->dim[0]) ||
+                !t->dim[1] || t->dim[1] > UINT32_MAX)
+                ds4_die("Qwen n-grams must be BF16, Q8_0, or Q4_0; repack with gguf-tools/repack_qwen4.py");
             table = t;
         } else {
             if (!t->bytes) ds4_die("unsupported Qwen resident tensor type");
@@ -3375,7 +3541,141 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
         ds4_die_errno("cannot unmap disk-only n-grams", path);
     m->size = table->abs_offset;
     m->ngram_fd = fd;
+    m->ngram_file_offset = table->abs_offset;
     m->ngram_tensor = table;
+}
+
+/* Allocate independent host storage so GPU weight caching cannot pull the table
+ * onto the device. Disk and resident gathers share the exact BF16 decoder. */
+static bool model_preload_ngrams(ds4_model *m) {
+    if (!m->ngram_tensor || m->ngram_fd < 0) return false;
+    const size_t size = m->ngram_tensor->bytes;
+    m->ngram_memory = malloc(size);
+    if (!m->ngram_memory) return false;
+    for (size_t pos = 0; pos < size;) {
+        const size_t chunk = 16u << 20;
+        ssize_t n = pread(m->ngram_fd, m->ngram_memory + pos,
+                          size - pos < chunk ? size - pos : chunk,
+                          (off_t)(m->ngram_file_offset + pos));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        pos += (size_t)n;
+    }
+    return true;
+}
+
+static void model_parse_directory(ds4_model *m) {
+    ds4_cursor c = cursor_at(m, 0);
+    uint32_t magic;
+    if (!cursor_u32(&c, &magic)) ds4_die(c.error);
+    if (magic != DS4_GGUF_MAGIC) ds4_die("model is not a GGUF file");
+    if (!cursor_u32(&c, &m->version)) ds4_die(c.error);
+    if (!cursor_u64(&c, &m->n_tensors)) ds4_die(c.error);
+    if (!cursor_u64(&c, &m->n_kv)) ds4_die(c.error);
+
+    if (m->version != 3) ds4_die("only GGUF v3 is supported");
+
+    parse_metadata(m, &c);
+    parse_tensors(m, &c);
+}
+
+/* The BF16 distribution puts the network in two shards and the n-gram table
+ * in a third. Map both network files into one reserved address range, so all
+ * existing GPU kernels can keep using offsets from a single base address. */
+static uint16_t gguf_split_field(const ds4_model *m, const char *key) {
+    ds4_kv *kv = model_find_kv(m, key);
+    uint16_t value;
+    if (!kv || kv->type != GGUF_VALUE_UINT16) ds4_die("invalid GGUF split metadata");
+    ds4_cursor c = cursor_at(m, kv->value_pos);
+    if (!cursor_read(&c, &value, sizeof(value))) ds4_die(c.error);
+    return value;
+}
+
+static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
+    const char suffix[] = "-00001-of-00003.gguf";
+    size_t plen = strlen(path), slen = sizeof(suffix) - 1;
+    ds4_str arch = {0};
+    if (!model_get_string(m, "general.architecture", &arch) || !ds4_streq(arch, "qwen4exp") ||
+        gguf_split_field(m, "split.count") != 3 || gguf_split_field(m, "split.no") != 0 ||
+        plen < slen || strcmp(path + plen - slen, suffix))
+        ds4_die("open the first shard of the three-part Qwen BF16 GGUF");
+
+    char *name = strdup(path);
+    if (!name) ds4_die("out of memory for Qwen shard path");
+    int fd[3] = {m->fd, -1, -1};
+    uint64_t sizes[3] = {m->size}, base[3] = {0};
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) ds4_die("unknown page size");
+    for (int i = 1; i < 3; i++) {
+        name[plen - slen + 5] = (char)('1' + i);
+        fd[i] = open(name, O_RDONLY | O_CLOEXEC);
+        struct stat st;
+        if (fd[i] < 0 || fstat(fd[i], &st)) ds4_die_errno("cannot open Qwen shard", name);
+        if (st.st_size < 32) ds4_die("Qwen shard is truncated");
+        sizes[i] = (uint64_t)st.st_size;
+        if (sizes[i-1] > SIZE_MAX - base[i-1] - (uint64_t)page) ds4_die("Qwen shard size overflow");
+        base[i] = base[i-1] + align_up(sizes[i-1], (uint64_t)page);
+    }
+    free(name);
+    if (sizes[2] > SIZE_MAX - base[2]) ds4_die("Qwen model size overflow");
+    /* mmap only the last shard header. Its tensor descriptor is checked against
+     * the true file length, and its payload is read through the separate fd. */
+    uint64_t last_header = sizes[2] < (uint64_t)page ? sizes[2] : (uint64_t)page;
+    uint64_t total = base[2] + last_header;
+    uint8_t *map = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (map == MAP_FAILED) ds4_die_errno("cannot reserve model address space", path);
+    free(m->kv);
+    free(m->tensors);
+    munmap((void *)m->map, m->size);
+    int expected = 0;
+    for (int i = 0; i < 3; i++) {
+        uint64_t length = i == 2 ? last_header : sizes[i];
+        if (mmap(map + base[i], length, PROT_READ, flags | MAP_FIXED, fd[i], 0) == MAP_FAILED)
+            ds4_die_errno("cannot map Qwen shard", path);
+        ds4_model part = {.fd = fd[i], .ngram_fd = -1, .map = map + base[i], .size = length};
+        if (i == 2) {
+            /* The last directory contains just one 2-D table. Bound all header
+             * reads by the mapped page, while validating payloads against EOF. */
+            part.file_size = sizes[i];
+        }
+        model_parse_directory(&part);
+        int nt = 0;
+        if (gguf_split_field(&part, "split.no") != i || gguf_split_field(&part, "split.count") != 3 ||
+            !model_get_token_id(&part, "split.tensors.count", &nt) || nt <= 0 ||
+            (i && nt != expected)) ds4_die("inconsistent Qwen shard headers");
+        expected = nt;
+        if (!i) {
+            *m = part;
+            continue;
+        }
+        if (m->n_tensors > (uint64_t)expected || part.n_tensors > (uint64_t)expected - m->n_tensors)
+            ds4_die("incorrect number of tensors in Qwen shards");
+        ds4_tensor *all = realloc(m->tensors, (m->n_tensors + part.n_tensors) * sizeof(*all));
+        if (!all) ds4_die("out of memory for Qwen shard directory");
+        m->tensors = all;
+        for (uint64_t j = 0; j < part.n_tensors; j++) {
+            ds4_tensor t = part.tensors[j];
+            if (i == 2) {
+                if (part.n_tensors != 1 || !ds4_streq(t.name, "per_layer_token_embd.weight") ||
+                    t.type != DS4_TENSOR_BF16 || t.ndim != 2 || t.dim[0] != 128 ||
+                    t.dim[1] > UINT32_MAX || !t.dim[1]) ds4_die("invalid Qwen n-gram shard");
+                m->ngram_file_offset = t.abs_offset;
+            }
+            t.abs_offset += base[i];
+            all[m->n_tensors++] = t;
+        }
+        if (i == 1 && part.max_tensor_bytes > m->max_tensor_bytes) m->max_tensor_bytes = part.max_tensor_bytes;
+        free(part.kv);
+        free(part.tensors);
+    }
+    if (m->n_tensors != (uint64_t)expected) ds4_die("incomplete Qwen shard directory");
+    m->ngram_tensor = &m->tensors[m->n_tensors-1];
+    m->ngram_fd = fd[2];
+    close(fd[0]);
+    close(fd[1]);
+    m->fd = -1; /* No single backing fd describes this virtual model. */
+    m->size = total;
+    m->file_size = base[2] + sizes[2];
 }
 
 /* Open and map the GGUF once.  Metal needs a shared mapping for no-copy
@@ -3416,20 +3716,10 @@ static void model_open(ds4_model *m, const char *path, bool metal_mapping,
     m->size = (uint64_t)st.st_size;
     m->file_size = m->size;
 
-    ds4_cursor c = cursor_at(m, 0);
-    uint32_t magic;
-    if (!cursor_u32(&c, &magic)) ds4_die(c.error);
-    if (magic != DS4_GGUF_MAGIC) ds4_die("model is not a GGUF file");
-    if (!cursor_u32(&c, &m->version)) ds4_die(c.error);
-    if (!cursor_u64(&c, &m->n_tensors)) ds4_die(c.error);
-    if (!cursor_u64(&c, &m->n_kv)) ds4_die(c.error);
-
-    if (m->version != 3) ds4_die("only GGUF v3 is supported");
-
-    parse_metadata(m, &c);
-    parse_tensors(m, &c);
+    model_parse_directory(m);
+    if (model_find_kv(m, "split.count")) model_open_qwen_split(m, path, mmap_flags);
     model_unmap_engram(m);
-    model_unmap_qwen_ngrams(m, path);
+    if (!m->ngram_tensor) model_unmap_qwen_ngrams(m, path);
 
     if (!metal_mapping && prefetch_cpu) model_prefetch_cpu_mapping(m);
 }
@@ -5261,6 +5551,7 @@ typedef struct {
     ds4_tensor *indexer_q_proj;
     ds4_tensor *indexer_k_proj;
     ds4_tensor *indexer_q_norm;
+    ds4_tensor qwen_packed_views[4][2];
     ds4_tensor *lin_qkv;
     ds4_tensor *lin_gate;
     ds4_tensor *lin_conv;
@@ -6074,7 +6365,7 @@ static void tensor_expect_qwen4_expert_layout(
     if (!t) ds4_die("internal error: missing tensor while validating layout");
     if (!tensor_is_routed_expert_type(t->type) &&
         t->type != DS4_TENSOR_F16 && t->type != DS4_TENSOR_F32 &&
-        t->type != DS4_TENSOR_Q4_0) {
+        t->type != DS4_TENSOR_Q4_0 && t->type != DS4_TENSOR_BF16) {
         fprintf(stderr, "ds4: routed expert tensor %.*s has unsupported type %u\n",
                 (int)t->name.len, t->name.ptr, t->type);
         exit(1);
@@ -6110,8 +6401,8 @@ static void weights_validate_qwen4_layout(
         ds4_die("Qwen GGUF lacks its n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
     if (w->ple_embd) {
         const uint32_t t = w->ple_embd->type;
-        if (t != DS4_TENSOR_BF16) {
-            fprintf(stderr, "ds4: n-gram embeddings must use original BF16, got type %u\n", t);
+        if (!qwen4_ngram_type_ok(t, w->ple_embd->dim[0])) {
+            fprintf(stderr, "ds4: n-gram embeddings must use BF16, Q8_0, or Q4_0 (dim0=160), got type %u\n", t);
             exit(1);
         }
         if (w->ple_embd->ndim != 2 || w->ple_embd->dim[0] != DS4_N_PLE_HEAD_DIM ||
@@ -6177,7 +6468,8 @@ static void weights_validate_qwen4_layout(
             tensor_expect_layout(l->ple_norm_key, DS4_TENSOR_F32, 1, hc_dim, 0, 0);
             tensor_expect_layout(l->ple_norm_query, DS4_TENSOR_F32, 1, hc_dim, 0, 0);
             tensor_expect_layout(l->ple_norm_conv, DS4_TENSOR_F32, 1, hc_dim, 0, 0);
-            tensor_expect_layout(l->ple_conv, l->ple_conv->type == DS4_TENSOR_F16 ? DS4_TENSOR_F16 : DS4_TENSOR_F32,
+            tensor_expect_layout(l->ple_conv, l->ple_conv->type == DS4_TENSOR_BF16 ? DS4_TENSOR_BF16 :
+                                 l->ple_conv->type == DS4_TENSOR_F16 ? DS4_TENSOR_F16 : DS4_TENSOR_F32,
                                  2, DS4_N_PLE_CONV, hc_dim, 0);
         }
         tensor_expect_layout(l->ffn_gate_inp, DS4_TENSOR_F32, 2, DS4_N_EMBD, DS4_N_EXPERT, 0);
@@ -7611,6 +7903,8 @@ static void config_validate_qwen4_model(const ds4_model *m) {
     const uint32_t n_embd = required_u32(m, "qwen4exp.embedding_length");
     if (n_embd == DS4_SHAPE_QWEN4_EXP.n_embd) {
         g_ds4_shape = DS4_SHAPE_QWEN4_EXP;
+    } else if (n_embd == DS4_SHAPE_QWEN4_35B.n_embd) {
+        g_ds4_shape = DS4_SHAPE_QWEN4_35B;
     } else if (n_embd == DS4_SHAPE_QWEN4_MINI.n_embd) {
         g_ds4_shape = DS4_SHAPE_QWEN4_MINI;
     } else {
@@ -8077,16 +8371,17 @@ static void deepseek4_vision_weights_bind(
 }
 
 /* Qwen3.8 vision: llama.cpp's Qwen3-VL mmproj (clip / qwen3vl_merger).
- * Matmul weights may be f32, f16 or q8_0; everything else is f32. */
+ * Matmul weights may be f32, f16, bf16 or q8_0; everything else is f32. */
 static uint64_t qwen4_vision_dense(const ds4_model *m, const char *name, uint64_t in_dim, uint64_t out_dim,
                                    uint32_t *type) {
     const ds4_tensor *t = required_tensor(m, name);
     uint64_t in = 1;
     for (uint32_t d = 0; d + 1 < t->ndim; d++) in *= t->dim[d];
-    if ((t->type != DS4_TENSOR_F32 && t->type != DS4_TENSOR_F16 && t->type != DS4_TENSOR_Q8_0) ||
+    if ((t->type != DS4_TENSOR_F32 && t->type != DS4_TENSOR_F16 &&
+         t->type != DS4_TENSOR_BF16 && t->type != DS4_TENSOR_Q8_0) ||
         t->ndim < 2 || in != in_dim || t->dim[t->ndim - 1] != out_dim) {
         fprintf(stderr, "ds4: vision tensor %s has type %s/shape [%" PRIu64 " x %" PRIu64 "], expected "
-                "f32|f16|q8_0 [%" PRIu64 " x %" PRIu64 "]\n", name, tensor_type_name(t->type),
+                "f32|f16|bf16|q8_0 [%" PRIu64 " x %" PRIu64 "]\n", name, tensor_type_name(t->type),
                 in, t->ndim ? t->dim[t->ndim - 1] : 0, in_dim, out_dim);
         exit(1);
     }
@@ -8129,7 +8424,7 @@ static void qwen4_vision_weights_bind(ds4_qwen4_vision_weights *w, const ds4_mod
     uint32_t patch_type1 = 0;
     w->patch_w0 = qwen4_vision_dense(m, "v.patch_embd.weight", 3u * P * P, E, &w->patch_type);
     w->patch_w1 = qwen4_vision_dense(m, "v.patch_embd.weight.1", 3u * P * P, E, &patch_type1);
-    if (patch_type1 != w->patch_type || w->patch_type == DS4_TENSOR_Q8_0) ds4_die("vision patch weights must both be f32 or f16");
+    if (patch_type1 != w->patch_type || w->patch_type == DS4_TENSOR_Q8_0) ds4_die("vision patch weights must both be f32, f16 or bf16");
     w->patch_b = deepseek4_vision_required_offset(m, "v.patch_embd.bias", DS4_TENSOR_F32, 1, d_e);
     w->post_ln_w = deepseek4_vision_required_offset(m, "v.post_ln.weight", DS4_TENSOR_F32, 1, d_e);
     w->post_ln_b = deepseek4_vision_required_offset(m, "v.post_ln.bias", DS4_TENSOR_F32, 1, d_e);
@@ -8347,23 +8642,54 @@ static void weights_bind_glm_dsa_layer(ds4_layer_weights *l, const ds4_model *m,
     }
 }
 
+/* Upstream GGUF also packs projections that share an input as successive
+ * matrix rows. Bind views of those rows to the same graph as split weights. */
+static void qwen4_bind_pair(ds4_tensor **left, ds4_tensor **right, ds4_tensor views[2],
+                            const ds4_model *m, uint32_t il, const char *packed_name,
+                            const char *left_name, const char *right_name, uint32_t left_rows) {
+    ds4_tensor *packed = tensor_by_namef(m, packed_name, il);
+    if (!packed) {
+        *left = required_tensorf(m, left_name, il);
+        *right = required_tensorf(m, right_name, il);
+        return;
+    }
+    if (packed->ndim != 2 || !packed->dim[0] || packed->dim[1] <= left_rows ||
+        !packed->bytes || packed->bytes % packed->dim[1]) ds4_die("invalid packed Qwen matrix");
+    uint64_t row_bytes = packed->bytes / packed->dim[1];
+    views[0] = views[1] = *packed;
+    views[0].dim[1] = left_rows;
+    views[1].dim[1] -= left_rows;
+    for (int i = 0; i < 2; i++) {
+        views[i].elements = views[i].dim[0] * views[i].dim[1];
+        views[i].bytes = row_bytes * views[i].dim[1];
+    }
+    views[1].abs_offset += views[0].bytes;
+    views[1].rel_offset += views[0].bytes;
+    *left = &views[0];
+    *right = &views[1];
+}
+
 static void weights_bind_qwen4_layer(ds4_layer_weights *l, const ds4_model *m, uint32_t il) {
     l->hc_attn_norm   = required_tensorf(m, "blk.%u.hc_attn_norm.weight", il);
-    l->hc_attn_down   = required_tensorf(m, "blk.%u.hc_attn_down.weight", il);
+    qwen4_bind_pair(&l->hc_attn_down, &l->hc_attn_inject, l->qwen_packed_views[0], m, il,
+                    "blk.%u.hc_attn_down_inject.weight", "blk.%u.hc_attn_down.weight",
+                    "blk.%u.hc_attn_inject.weight", DS4_N_HC_LOWRANK);
     l->hc_attn_up     = required_tensorf(m, "blk.%u.hc_attn_up.weight", il);
-    l->hc_attn_inject = required_tensorf(m, "blk.%u.hc_attn_inject.weight", il);
     l->hc_ffn_norm    = required_tensorf(m, "blk.%u.hc_ffn_norm.weight", il);
-    l->hc_ffn_down    = required_tensorf(m, "blk.%u.hc_ffn_down.weight", il);
+    qwen4_bind_pair(&l->hc_ffn_down, &l->hc_ffn_inject, l->qwen_packed_views[1], m, il,
+                    "blk.%u.hc_ffn_down_inject.weight", "blk.%u.hc_ffn_down.weight",
+                    "blk.%u.hc_ffn_inject.weight", DS4_N_HC_LOWRANK);
     l->hc_ffn_up      = required_tensorf(m, "blk.%u.hc_ffn_up.weight", il);
-    l->hc_ffn_inject  = required_tensorf(m, "blk.%u.hc_ffn_inject.weight", il);
     if (ds4_qwen4_layer_is_linear(il)) {
-        l->lin_qkv     = required_tensorf(m, "blk.%u.attn_qkv.weight", il);
-        l->lin_gate    = required_tensorf(m, "blk.%u.attn_gate.weight", il);
+        qwen4_bind_pair(&l->lin_qkv, &l->lin_gate, l->qwen_packed_views[2], m, il,
+                        "blk.%u.attn_qkv_gate.weight", "blk.%u.attn_qkv.weight",
+                        "blk.%u.attn_gate.weight", (2u * DS4_N_LIN_K_HEAD + DS4_N_LIN_V_HEAD) * DS4_N_LIN_HEAD_DIM);
         l->lin_conv    = required_tensorf(m, "blk.%u.ssm_conv1d.weight", il);
         l->lin_dt_bias = required_tensorf(m, "blk.%u.ssm_dt.bias", il);
         l->lin_a       = required_tensorf(m, "blk.%u.ssm_a", il);
-        l->lin_beta    = required_tensorf(m, "blk.%u.ssm_beta.weight", il);
-        l->lin_alpha   = required_tensorf(m, "blk.%u.ssm_alpha.weight", il);
+        qwen4_bind_pair(&l->lin_beta, &l->lin_alpha, l->qwen_packed_views[3], m, il,
+                        "blk.%u.ssm_beta_alpha.weight", "blk.%u.ssm_beta.weight",
+                        "blk.%u.ssm_alpha.weight", DS4_N_LIN_V_HEAD);
         l->lin_norm    = required_tensorf(m, "blk.%u.ssm_norm.weight", il);
         l->lin_out     = required_tensorf(m, "blk.%u.ssm_out.weight", il);
     } else {
@@ -22173,11 +22499,21 @@ static bool metal_graph_stream_prefill_layer_pagein_start(
 
     const uint32_t n_threads =
         metal_graph_stream_prefill_layer_pagein_threads();
-    ds4_model_map_span_vec spans;
-    const bool spans_ok = decode_only ?
-        weights_model_map_decode_layer_spans(weights, il, &spans) :
-        weights_model_map_spans(weights, il, il, false, &spans);
-    if (!spans_ok) return false;
+    ds4_model_map_span_vec spans = {0};
+    if (model->non_routed_weights_locked && pread_only && !decode_only &&
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
+        /* The engine has already wired the static tensors of every layer.
+         * Only the routed matrices can incur a page fault during this sweep. */
+        const ds4_layer_weights *l = &weights->layer[il];
+        model_map_span_vec_include_one(&spans, l->ffn_gate_exps);
+        model_map_span_vec_include_one(&spans, l->ffn_up_exps);
+        model_map_span_vec_include_one(&spans, l->ffn_down_exps);
+        if (!spans.len) return true;
+        if (!model_map_span_vec_finish(&spans)) { free(spans.v); return false; }
+    } else if (!(decode_only ? weights_model_map_decode_layer_spans(weights, il, &spans) :
+                               weights_model_map_spans(weights, il, il, false, &spans))) {
+        return false;
+    }
     metal_graph_stream_pagein_range *ranges =
         xmalloc((size_t)spans.len * n_threads * sizeof(ranges[0]));
     uint32_t n_ranges = 0;
@@ -39060,6 +39396,25 @@ static bool metal_graph_prefill_layer_major(
         glm_graph_env_present("DS4_ROCM_GRAPH_PREFILL_PROFILE",
                               "DS4_METAL_GRAPH_PREFILL_PROFILE") ||
         split_profile;
+#ifdef __APPLE__
+    /* A flush leaves the next command batch open. Limit retained work to two
+     * layers. Larger chunks did not benefit from overlapping submissions. */
+    const char *disable_layer_overlap = getenv("DS4_METAL_DISABLE_PREFILL_LAYER_OVERLAP");
+    const bool layer_overlap = callback_split && n_tokens <= 512 && !g->ssd_streaming &&
+        !profile && !throttle && !imatrix && !g->placement &&
+        g->tp_world <= 1 && !g->prefill_has_visual &&
+        (!disable_layer_overlap || strcmp(disable_layer_overlap, "0") == 0) &&
+        !glm_graph_env_present("DS4_ROCM_LAYER_STAGE_PROFILE",
+                               "DS4_METAL_LAYER_STAGE_PROFILE") &&
+        !glm_graph_env_present("DS4_ROCM_Q_STAGE_PROFILE",
+                               "DS4_METAL_Q_STAGE_PROFILE") &&
+        !glm_graph_env_present("DS4_ROCM_INDEXER_STAGE_PROFILE",
+                               "DS4_METAL_INDEXER_STAGE_PROFILE") &&
+        getenv("DS4_METAL_FLASH_ATTN_STAGE_PROFILE") == NULL &&
+        getenv("DS4_METAL_ATTN_OUT_STAGE_PROFILE") == NULL;
+#else
+    const bool layer_overlap = false;
+#endif
     const double t0 = profile ? now_sec() : 0.0;
     double encode_s = 0.0;
     double execute_s = 0.0;
@@ -39279,6 +39634,7 @@ static bool metal_graph_prefill_layer_major(
         return false;
     }
 
+    uint32_t completed_layers = 0;
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         double layer_elapsed = 0.0;
         const bool layer_selected_addr =
@@ -39481,7 +39837,9 @@ static bool metal_graph_prefill_layer_major(
                     (t_ffn_done - t_ffn_encoded) * 1000.0);
         } else {
             const double t_chunk0 = (profile || throttle) ? now_sec() : 0.0;
-            ok = ds4_gpu_begin_commands() != 0;
+            ok = layer_overlap && (il & 1u) ?
+                ds4_gpu_commands_active() != 0 :
+                ds4_gpu_begin_commands() != 0;
             if (ok) ok = metal_graph_encode_layer_batch(g,
                                                         model,
                                                         &weights->layer[il],
@@ -39508,7 +39866,11 @@ static bool metal_graph_prefill_layer_major(
             }
 #endif
             const double t_encoded = (profile || throttle) ? now_sec() : 0.0;
-            if (ok) ok = ds4_gpu_end_commands() != 0;
+            if (ok) {
+                ok = layer_overlap && (il & 1u) == 0 && il + 1 < DS4_N_LAYER ?
+                    ds4_gpu_flush_commands() != 0 :
+                    ds4_gpu_end_commands() != 0;
+            }
             const double t_done = (profile || throttle) ? now_sec() : 0.0;
 #ifdef DS4_ROCM_BUILD
             if (ok) {
@@ -39579,16 +39941,21 @@ static bool metal_graph_prefill_layer_major(
             }
             return false;
         }
-        graph_power_note_prefill_layer(g, il, layer_elapsed);
-        gpu_graph_report_prefill_display_progress(display_progress,
-                                                  display_progress_ud,
-                                                  start,
-                                                  n_tokens,
-                                                  il + 1,
-                                                  prompt->len);
-        if (show_progress) {
-            fprintf(stderr, "ds4: gpu prefill layer %u/%u\r", il + 1, (uint32_t)DS4_N_LAYER);
-            fflush(stderr);
+        if (!layer_overlap || (il & 1u) || il + 1 == DS4_N_LAYER) {
+            for (uint32_t done = completed_layers; done <= il; done++) {
+                graph_power_note_prefill_layer(g, done, layer_elapsed);
+                gpu_graph_report_prefill_display_progress(display_progress,
+                                                          display_progress_ud,
+                                                          start,
+                                                          n_tokens,
+                                                          done + 1,
+                                                          prompt->len);
+                if (show_progress) {
+                    fprintf(stderr, "ds4: gpu prefill layer %u/%u\r", done + 1, (uint32_t)DS4_N_LAYER);
+                    fflush(stderr);
+                }
+            }
+            completed_layers = il + 1;
         }
     }
     if (!ok) {
@@ -41363,12 +41730,6 @@ static ds4_context_memory glm_graph_context_memory_estimate_for_compact_cap(
 #ifdef DS4_HAS_DEEPSEEK41_GPU
 static ds4_context_memory ds41_graph_memory(uint32_t ctx);
 #endif
-static uint32_t qwen4_prefill_chunk_tokens(uint32_t ctx) {
-    const char *env = getenv("DS4_QWEN4_PREFILL_CHUNK");
-    const unsigned long v = env && env[0] ? strtoul(env, NULL, 10) : 8192ul;
-    uint32_t chunk = v == 0 || v > 65536ul ? 8192u : (uint32_t)v;
-    return chunk > ctx ? ctx : chunk;
-}
 
 ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         ds4_backend backend,
@@ -41377,29 +41738,8 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         bool        ssd_streaming) {
     ds4_context_memory m = {0};
     uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
-    if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen4()) {
-        /* per-token f16 K/V and raw indexer keys per attention layer, pooled
-         * block keys, rope positions; transients scale with the prefill chunk */
-        const uint64_t T = prefill_chunk ? prefill_chunk : qwen4_prefill_chunk_tokens(ctx);
-        const uint64_t blocks = ctx / 4u + 1u, E = DS4_N_EMBD, hc_dim = E * DS4_N_HC;
-        const uint64_t kv_row = 2ull * DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
-        uint32_t n_attn = 0;
-        for (uint32_t il = 0; il < DS4_N_LAYER; il++) n_attn += !ds4_qwen4_layer_is_linear(il);
-        m.prefill_cap = (uint32_t)T;
-        m.raw_cap = ctx;
-        m.comp_cap = (uint32_t)blocks;
-        m.raw_bytes = (uint64_t)n_attn * ctx * kv_row + (uint64_t)ctx * 16u;
-        m.compressed_bytes = (uint64_t)n_attn * (ctx * DS4_N_INDEXER_HEAD_DIM * 4u + blocks * DS4_N_INDEXER_HEAD_DIM * 2u);
-        m.scratch_bytes = T * (12u * hc_dim + 24u * E + (uint64_t)(DS4_N_EXPERT_USED + 1u) * (E + 2u * DS4_N_FF_EXP) +
-                               2u * blocks) * 4u;
-        /* Recurrent layers have fixed state even at a tiny context. Reserve
-         * both MTP snapshots as well as live state for conservative admission. */
-        m.scratch_bytes += 3ull * (DS4_N_LAYER - n_attn) *
-            ((uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM * DS4_N_LIN_HEAD_DIM +
-             (uint64_t)(DS4_N_LIN_CONV - 1u) * DS4_N_LIN_CONV_DIM) * sizeof(float);
-        m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
-        return m;
-    }
+    if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen4())
+        return qwen4_graph_memory_estimate(ctx, prefill_chunk);
 
     if (ds4_backend_uses_graph(backend)) {
 #ifdef DS4_HAS_DEEPSEEK41_GPU
@@ -41921,16 +42261,34 @@ static uint32_t ds41_carry_cap(uint32_t ctx) {
     X(shared_gate, DS4_N_FF_EXP) X(shared_up, DS4_N_FF_EXP) \
     X(shared_mid, DS4_N_FF_EXP) X(shared, DS4_N_EMBD) \
     X(engram_rows, DS4_ENGRAM_COLS * DS4_ENGRAM_DIM) \
-    X(engram_rows_b, DS4_ENGRAM_COLS * DS4_ENGRAM_DIM) \
+    X(engram_rows_b, DS4_TP_BATCH_MAX_ROWS * DS4_ENGRAM_COLS * DS4_ENGRAM_DIM) \
     X(engram_prefetch, (g->carry_cap ? g->carry_cap : g->prefill_cap) * DS4_ENGRAM_COLS * DS4_ENGRAM_DIM) \
     X(engram_kv, (DS4_N_HC + 1u) * DS4_N_EMBD) X(logits, DS4_N_VOCAB)
 
 typedef struct {
     uint32_t ctx, pos, prefill_cap, carry_cap;
+#ifdef __APPLE__
+    ds4_gpu_tensor *forecast_ids;
+    uint64_t forecast_last_read, forecast_read_avg;
+    uint32_t forecast_pos;
+    bool forecast_enabled;
+#endif
+    /* Rows the unpruned sweep would run here; batched kernels that pick by
+     * row count pick for these, so pruned rows match it. 0: the batch's own. */
+    uint32_t plan_rows;
     uint64_t allocation_bytes;
     bool valid, streaming, encoder_resident, compact_carry, prefill_alias, quality;
     uint32_t tp_world, tp_rank;
-    bool tp_gate_fused, shared_done;
+    bool tp_balanced_route;
+    bool tp_gate_fused, shared_done, hc_attn_deferred, hc_ffn_deferred, scalar_decode, kv_stored;
+    bool low_unrounded;   /* TP: low's BF16 rounding is left to its kslice consumer */
+    /* Metal: one decode step's RoPE coefficient table, valid for position rope_tab_pos - 1 while that step runs
+     * (0: none). */
+    ds4_gpu_tensor *rope_tab;
+    uint32_t rope_tab_pos;
+    /* the mask whose candidates block_list holds (cleared when layer 20 writes a mask); prefill and verify rows are
+     * graph copies that read their own mask views and share the list */
+    const ds4_gpu_tensor *block_list_mask;
     ds4_gpu_tensor *tp_logits_half, *selected_half, *route_weights_half;
     ds4_gpu_tensor **tp_out, **tp_in;
     ds4_gpu_tensor **tp_batch_out, **tp_batch_in;
@@ -41946,9 +42304,14 @@ typedef struct {
     float rows[2][DS4_ENGRAM_COLS * DS4_ENGRAM_DIM];
     ds4_gpu_tensor *window[40];
     ds4_gpu_tensor *compressed[4], *index_cache[4];
+    /* Metal: index_cache's bf16 view for the decode scorer, valid unless a restore brought keys that are not
+     * bf16-exact (then the f32 cache is scored) */
+    ds4_gpu_tensor *index_bf16[4], *index_bf16_flag;
+    bool index_bf16_ok;
     ds4_gpu_tensor *previous_kv[4], *previous_score[4];
     ds4_gpu_tensor *verify_previous_kv[4], *verify_previous_score[4];
     bool verify_prefix;
+    bool score_selected_blocks;
     ds4_gpu_tensor *engram_q_norm[2], *engram_k_norm[2];
     ds41_prefill_row batch, *rows_view;
     ds41_prefill_row carry;
@@ -41969,8 +42332,15 @@ static bool ds41_read_array(const ds4_model *m, const char *key, uint32_t type,
     return cursor_read(&c, out, bytes);
 }
 
+#ifdef __APPLE__
+static bool ds41_index_bf16_on(void) { return !(ds4_gpu_v41_off() & DS4_GPU_V41_INDEX_BF16); }
+#endif
+
 static void ds41_graph_free(ds41_gpu_graph *g) {
     if (!g) return;
+#ifdef __APPLE__
+    ds4_gpu_tensor_free(g->forecast_ids);
+#endif
     ds41_dspark_free(g->dspark);
     ds4_engram_reader_free(g->engram_reader);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
@@ -41979,6 +42349,7 @@ static void ds41_graph_free(ds41_gpu_graph *g) {
     ds4_gpu_tensor_free(g->tp_logits_half);
     ds4_gpu_tensor_free(g->selected_half);
     ds4_gpu_tensor_free(g->route_weights_half);
+    ds4_gpu_tensor_free(g->rope_tab);
     for (uint32_t i = 0; g->rows_view && i < g->prefill_cap; i++) {
 #define DS41_ROW_FREE(name, count) ds4_gpu_tensor_free(g->rows_view[i].name);
         DS41_PREFILL_ROWS(DS41_ROW_FREE)
@@ -41999,9 +42370,11 @@ static void ds41_graph_free(ds41_gpu_graph *g) {
     for (uint32_t i = 0; i < 4; i++) {
         ds4_gpu_tensor_free(g->compressed[i]);
         ds4_gpu_tensor_free(g->index_cache[i]);
+        ds4_gpu_tensor_free(g->index_bf16[i]);
         ds4_gpu_tensor_free(g->previous_kv[i]);
         ds4_gpu_tensor_free(g->previous_score[i]);
     }
+    ds4_gpu_tensor_free(g->index_bf16_flag);
 #define DS41_FREE(name, count) ds4_gpu_tensor_free(g->name);
     DS41_SCRATCH(DS41_FREE)
 #undef DS41_FREE
@@ -42077,8 +42450,13 @@ static uint64_t ds41_graph_bytes(uint32_t ctx) {
         .prefill_alias = !getenv("DS4_METAL_DISABLE_V41_PREFILL_ALIAS"),
         .compact_carry = !getenv("DS4_METAL_DISABLE_V41_COMPACT_CARRY")}, *g = &shape;
     uint64_t floats = (uint64_t)40 * 128 * 512;
+#ifdef __APPLE__
+    const uint32_t view = ds41_index_bf16_on() ? 64u : 0u;   /* the index keys' bf16 view */
+#else
+    const uint32_t view = 0;
+#endif
     for (uint32_t i = 0; i < 4; i++)
-        floats += ((uint64_t)ctx / (i < 3 ? 2u : 1u) + 1u) * (512u + 128u) + 2u * 512u;
+        floats += ((uint64_t)ctx / (i < 3 ? 2u : 1u) + 1u) * (512u + 128u + view) + 2u * 512u;
     floats += (uint64_t)2 * 2 * DS4_N_EMBD * DS4_N_HC;
 #define DS41_COUNT(name, count) floats += (count);
     DS41_SCRATCH(DS41_COUNT)
@@ -42134,10 +42512,54 @@ static ds4_context_memory ds41_graph_memory(uint32_t ctx) {
 static void ds41_graph_reset(ds41_gpu_graph *g) {
     g->pos = 0;
     g->valid = true;
+    g->index_bf16_ok = true;   /* every row is rewritten through its producer */
     ds4_engram_history_reset(&g->history);
     ds41_dspark_reset(g->dspark);
     /* Valid lengths, not zeroed storage, determine cache visibility. Each
      * partial pair is overwritten by its even-position token before use. */
+}
+
+static ds4_gpu_tensor *ds41_router_bf16(const ds4_model *m, const ds4_layer_weights *l, uint32_t il);
+static bool ds41_engram_e4m3(const ds4_model *m, const ds4_layer_weights *l, uint32_t table,
+                             ds4_gpu_tensor **codes_out, ds4_gpu_tensor **scales_out);
+static bool ds41_indexer_e4m3(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
+                              ds4_gpu_tensor **codes_out, ds4_gpu_tensor **scales_out);
+static void ds41_narrow_resident(const ds4_model *m, const ds4_weights *w);
+
+/* Prefill reads 2 x 24 Engram rows per token spread over 189 GiB, a random
+ * pattern that external SSDs serve at a few thousand rows/s (~12 s per 2K
+ * prompt over USB). When the tables fit beside the resident model, stream
+ * them once into the page cache in the background; the uncached row readers
+ * then hit memory. Same bytes either way, so logits do not change. One
+ * warmer per process; it outlives graphs because the page cache does too.
+ * DS4_DISABLE_V41_ENGRAM_WARM=1 skips it; DS4_V41_ENGRAM_WARM_WAIT=1 blocks
+ * until it finishes (benchmarks). */
+static void ds41_engram_warm(const ds4_model *m, const char *path, uint64_t graph_bytes) {
+    static ds4_engram_warm *warm;
+    static bool tried;
+    if (tried || getenv("DS4_DISABLE_V41_ENGRAM_WARM")) return;
+    tried = true;
+    const ds4_tensor *first = required_tensorf(m, "blk.%u.engram_embd.weight", 1u);
+    const ds4_tensor *last = required_tensorf(m, "blk.%u.engram_embd.weight", 14u);
+    const uint64_t begin = first->abs_offset < last->abs_offset ? first->abs_offset : last->abs_offset;
+    const uint64_t end = first->abs_offset + first->bytes > last->abs_offset + last->bytes ?
+        first->abs_offset + first->bytes : last->abs_offset + last->bytes;
+    /* The reserve keeps Q4 (278 GiB resident) out on a 512 GiB Mac: its
+     * internal-SSD rows are fast enough, and the cache would crowd the rest. */
+    const uint64_t span = end - begin, reserve = UINT64_C(64) << 30;
+    const uint64_t phys = ds4_engram_physical_memory();
+    const uint64_t need = ds4_add_sat_u64(ds4_add_sat_u64(m->size, graph_bytes),
+                                          ds4_add_sat_u64(span, reserve));
+    if (!phys || need > phys) return;
+    warm = ds4_engram_warm_start(path, begin, span);
+    if (!warm) return;
+    fprintf(stderr, "ds4: V4.1 Engram %.2f GiB fits in memory; warming the page cache in the background\n",
+            (double)span / 1073741824.0);
+    if (getenv("DS4_V41_ENGRAM_WARM_WAIT")) {
+        double s = 0;
+        const bool ok = ds4_engram_warm_wait(warm, &s);
+        fprintf(stderr, "ds4: V4.1 Engram warming %s in %.1f s\n", ok ? "finished" : "stopped", s);
+    }
 }
 
 static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model *m,
@@ -42188,6 +42610,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
             !ds4_gpu_tensor_write(g->engram_q_norm[i], 0, tensor_data(m, w->layer[il].engram_q_norm), bytes) ||
             !ds4_gpu_tensor_write(g->engram_k_norm[i], 0, tensor_data(m, w->layer[il].engram_k_norm), bytes)) goto fail;
     }
+    if (!streaming) ds41_engram_warm(m, path, g->allocation_bytes);
     for (uint32_t i = 0; i < 40; i++) {
         g->window[i] = ds4_gpu_tensor_alloc(128u * 512u * sizeof(float));
         if (!g->window[i]) goto fail;
@@ -42199,7 +42622,14 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
         g->previous_kv[i] = ds4_gpu_tensor_alloc(512u * sizeof(float));
         g->previous_score[i] = ds4_gpu_tensor_alloc(512u * sizeof(float));
         if (!g->compressed[i] || !g->index_cache[i] || !g->previous_kv[i] || !g->previous_score[i]) goto fail;
+#ifdef __APPLE__
+        if (ds41_index_bf16_on() && !(g->index_bf16[i] = ds4_gpu_tensor_alloc(cap * 128u * sizeof(uint16_t))))
+            goto fail;
+#endif
     }
+#ifdef __APPLE__
+    if (ds41_index_bf16_on() && !(g->index_bf16_flag = ds4_gpu_tensor_alloc(sizeof(uint32_t)))) goto fail;
+#endif
 #define DS41_ALLOC(name, count) \
     if (!(g->name = (!strcmp(#name, "engram_prefetch") || !strcmp(#name, "image_text_mask") ? \
             ds4_gpu_tensor_alloc_managed : ds4_gpu_tensor_alloc)( \
@@ -42252,6 +42682,22 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
     g->engram_reader = ds4_engram_reader_create();
 #endif
     ds41_graph_reset(g);
+    /* Narrow decode copies of the router, Engram and indexer q_b projections
+     * are model-wide and built once here, not on the first token. */
+    if (!streaming) {
+        ds4_gpu_tensor *codes, *scales;
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            (void)ds41_router_bf16(m, &w->layer[il], il);
+            if (ds41_engram_layer(il))
+                (void)ds41_engram_e4m3(m, &w->layer[il], il == 1 ? 0 : 1, &codes, &scales);
+            if (ds41_index_source(il))
+                (void)ds41_indexer_e4m3(m, &w->layer[il], il, &codes, &scales);
+        }
+        ds41_narrow_resident(m, w);
+    }
+#ifdef __APPLE__
+    g->rope_tab = ds4_gpu_tensor_alloc(64u * 2u * sizeof(float));   /* optional: without it decode computes (cos, sin) */
+#endif
     fprintf(stderr, "ds4: V4.1 static context buffers %.2f MiB (ctx=%u), Engram disk-only\n",
             (double)ds41_graph_bytes(ctx) / 1048576.0, ctx);
     return true;
@@ -42432,19 +42878,13 @@ static bool ds41_tp_slab_off(void) {
 
 /* Each rank takes half of the ordered selection, so neither waits on an
  * uneven split of the experts it owns. Both ranks then map every expert. */
-static bool ds41_tp_balanced_route(void) {
 #ifdef __APPLE__
+static bool ds41_tp_balanced_requested(void) {
     static int off = -1;
     return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 && !(DS4_N_EXPERT_USED & 1u) &&
         !metal_graph_env_flag("DS4_METAL_DISABLE_V41_TP_BALANCED_ROUTE", &off);
-#else
-    return false;
-#endif
 }
-
-#ifdef __APPLE__
 static bool ds41_tp_balanced_views(ds41_gpu_graph *g) {
-    if (!ds41_tp_balanced_route()) return false;
     const uint64_t bytes = (uint64_t)(DS4_N_EXPERT_USED / 2u) * sizeof(float);
     if (!g->selected_half) g->selected_half = ds4_gpu_tensor_view(g->selected, g->tp_rank * bytes, bytes);
     if (!g->route_weights_half) g->route_weights_half = ds4_gpu_tensor_view(g->route_weights, g->tp_rank * bytes, bytes);
@@ -42563,9 +43003,60 @@ static bool ds41_queued_head_off(void) {
     return metal_graph_env_flag("DS4_METAL_DISABLE_V41_QUEUED_HEAD", &cache);
 }
 
+#ifdef __APPLE__
+/* TP decode: the attention output's K slice rounds low on load instead of a
+ * separate BF16 pass (DS4_METAL_DISABLE_V41_TP_KSLICE_ROUND_IN=1: separate). */
+static bool ds41_tp_kslice_round_in_on(void) {
+    static int cache = -1;
+    return !metal_graph_env_flag("DS4_METAL_DISABLE_V41_TP_KSLICE_ROUND_IN", &cache);
+}
+
+/* TP decode: the rank's shared-expert half and the FFN HC mixer ride the
+ * routed experts' concurrent encoder (DS4_METAL_DISABLE_V41_TP_CONCURRENT_FFN=1: serial).
+ * That encoder needs the fixed-route experts, so their switch turns it off too. */
+static bool ds41_tp_concurrent_ffn_on(void) {
+    static int cache = -1, fixed_off = -1;
+    if (fixed_off < 0) fixed_off = getenv("DS4_METAL_DISABLE_V41_TP_FIXED_ROUTE") != NULL;
+    return !fixed_off && !metal_graph_env_flag("DS4_METAL_DISABLE_V41_TP_CONCURRENT_FFN", &cache);
+}
+#endif
+
 static bool ds41_short_sweep_off(void) {
     static int cache = -1;
     return metal_graph_env_flag("DS4_METAL_DISABLE_V41_SHORT_SWEEP", &cache);
+}
+
+/* Rows [first, first + rows) of an owner's index keys into its bf16 view.
+ * Producers round every key to bf16, so the view holds the keys exactly. */
+static bool ds41_index_bf16_store(ds41_gpu_graph *g, uint32_t owner, uint32_t first, uint32_t rows) {
+#ifdef __APPLE__
+    return !g->index_bf16[owner] ||
+        ds4_gpu_dsv41_index_keys_bf16(g->index_bf16[owner], g->index_cache[owner], first, rows, NULL);
+#else
+    (void)g; (void)owner; (void)first; (void)rows;
+    return true;
+#endif
+}
+/* A restore brings f32 keys from a save: rebuild the views and keep them
+ * only if every live key is bf16-exact; otherwise decode scores the f32
+ * cache until the next reset. */
+static void ds41_index_bf16_restore(ds41_gpu_graph *g, uint32_t pos) {
+    g->index_bf16_ok = false;
+#ifdef __APPLE__
+    const uint32_t zero = 0;
+    if (!g->index_bf16_flag || !ds4_gpu_tensor_write(g->index_bf16_flag, 0, &zero, sizeof(zero))) return;
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t live = pos / (i < 3 ? 2u : 1u);
+        if (live && !ds4_gpu_dsv41_index_keys_bf16(g->index_bf16[i], g->index_cache[i], 0, live, g->index_bf16_flag))
+            return;
+    }
+    uint32_t flag = 1;
+    if (!ds4_gpu_synchronize() || !ds4_gpu_tensor_read(g->index_bf16_flag, 0, &flag, sizeof(flag))) return;
+    g->index_bf16_ok = flag == 0;
+    if (flag) fprintf(stderr, "ds4: V4.1 restored index keys are not bf16-exact; decode scores the f32 keys\n");
+#else
+    (void)pos;
+#endif
 }
 
 /* One block's HC input: the mixer projection, then split, weighted sum with
@@ -42579,6 +43070,35 @@ static bool ds41_hc_mix(ds41_gpu_graph *g, const ds4_model *m,
     const ds4_tensor *base = ffn ? l->hc_ffn_base : l->hc_attn_base;
     const ds4_tensor *norm = ffn ? l->ffn_norm : l->attn_norm;
     ds4_gpu_tensor *split = ffn ? g->ffn_split : g->attn_split;
+#ifdef __APPLE__
+    if (ffn) {
+        g->hc_ffn_deferred = false;
+        if (g->scalar_decode && g->tp_world == 1 && !g->quality && !g->streaming && !g->imatrix &&
+            fn->type == DS4_TENSOR_F16 && norm->type == DS4_TENSOR_F32 &&
+            l->ffn_gate_inp->type == DS4_TENSOR_F32 && l->ffn_gate_inp->dim[0] == 5120 &&
+            l->ffn_gate_inp->dim[1] == 384 &&
+            !getenv("DS4_METAL_PLAIN_MV_NR0") &&
+            ds4_gpu_dsv41_deferred_collapse(g->x, g->norm, residual, pre,
+                m->map, m->size, norm->abs_offset, DS4_RMS_EPS)) {
+            g->hc_ffn_deferred = true;
+            return true;
+        }
+    } else {
+        g->hc_attn_deferred = false;
+        /* Only the single-node scalar path has a whole 1280->32768 query.
+         * Its mixer output is not needed until after that query's attention. */
+        if (g->scalar_decode && g->tp_world == 1 && !g->quality && !g->streaming && !g->imatrix &&
+            fn->type == DS4_TENSOR_F16 && norm->type == DS4_TENSOR_F32 &&
+            l->attn_q_b->type == DS4_TENSOR_Q8_0 && l->attn_q_b->dim[0] == 1280 &&
+            l->attn_q_b->dim[1] == 32768 &&
+            !getenv("DS4_METAL_Q8_MV_NSG") &&
+            ds4_gpu_dsv41_deferred_collapse(g->x, g->norm, residual, pre,
+                m->map, m->size, norm->abs_offset, DS4_RMS_EPS)) {
+            g->hc_attn_deferred = true;
+            return true;
+        }
+    }
+#endif
     if (fn->type == DS4_TENSOR_F16 && !ds41_hc_block_input_off() &&
         ds4_gpu_dsv41_hc_block_input_rows(g->mix, g->x, g->norm, split, residual, pre, m->map, m->size,
                                           fn->abs_offset, scale->abs_offset, base->abs_offset, norm->abs_offset,
@@ -42600,15 +43120,25 @@ static bool ds41_hc_mix(ds41_gpu_graph *g, const ds4_model *m,
 }
 
 /* rope_il >= 0: the heads still carry their rope; that layer's inverse rope
- * folds into the projection (else it runs first). */
+ * folds into the projection (else it runs first). transformed: the decode
+ * reduce already applied it (and the bf16 rounding). */
 static bool ds41_attention_low(ds41_gpu_graph *g, const ds4_model *m,
-                               const ds4_layer_weights *l, int rope_il) {
+                               const ds4_layer_weights *l, int rope_il, bool transformed) {
     const uint32_t groups = DS4_N_OUT_GROUP / g->tp_world;
     const uint32_t group0 = g->tp_rank * groups;
     uint64_t output_row;
     if (!tensor_nbytes(l->attn_output_a->type, 4096, &output_row)) return false;
     const uint64_t offset = l->attn_output_a->abs_offset + (uint64_t)group0 * 1024u * output_row;
     const bool compressed = rope_il >= 0 && ds4_layer_compress_ratio((uint32_t)rope_il) != 0;
+#ifdef __APPLE__
+    if (transformed) {
+        if (!ds4_gpu_dsv41_attention_low_plain(g->low, m->map, m->size, offset, 4096, 1024, groups, g->heads))
+            return false;
+        return l->attn_output_b->type == DS4_TENSOR_Q8_0 || ds41_bf16(g->low, groups * DS4_N_LORA_O);
+    }
+#else
+    (void)transformed;
+#endif
     const bool fused = rope_il >= 0 &&
         ds4_gpu_dsv41_attention_low(g->low, m->map, m->size, offset, 4096, 1024, groups,
                                     g->heads, g->pos, compressed);
@@ -42617,6 +43147,12 @@ static bool ds41_attention_low(ds41_gpu_graph *g, const ds4_model *m,
                                                     g->pos, compressed, true)) ||
          !ds4_gpu_attention_output_low_q8_tensor(g->low, m->map, m->size, offset,
                                                  4096, 1024, groups, g->heads))) return false;
+#ifdef __APPLE__
+    /* a TP rank's one-row K slice rounds low as it loads it */
+    g->low_unrounded = g->tp_world == 2 && l->attn_output_b->type == DS4_TENSOR_Q8_0 &&
+        ds41_tp_kslice_round_in_on();
+    if (g->low_unrounded) return true;
+#endif
     return g->tp_world != 2 && l->attn_output_b->type == DS4_TENSOR_Q8_0 ?
         true : ds41_bf16(g->low, groups * DS4_N_LORA_O);
 }
@@ -42624,6 +43160,17 @@ static bool ds41_attention_low(ds41_gpu_graph *g, const ds4_model *m,
 static bool ds41_attention_b(ds41_gpu_graph *g, const ds4_model *m,
                              const ds4_layer_weights *l, ds4_gpu_tensor *out) {
     const uint32_t groups = DS4_N_OUT_GROUP / g->tp_world;
+#ifdef __APPLE__
+    if (g->tp_world == 2 && g->low_unrounded) {
+        g->low_unrounded = false;
+        uint64_t row = 0;
+        if (tensor_nbytes(l->attn_output_b->type, 8192, &row) &&
+            ds4_gpu_matmul_q8_0_kslice_bf16in_tensor(out, m->map, m->size, l->attn_output_b->abs_offset,
+                8192, (uint64_t)g->tp_rank * groups * 1024u, (uint64_t)groups * 1024u, DS4_N_EMBD, g->low))
+            return true;
+        if (!ds41_bf16(g->low, groups * DS4_N_LORA_O)) return false;
+    }
+#endif
     return g->tp_world == 2 ?
         metal_graph_matmul_dense_quant_kslice(out, m, l->attn_output_b,
             8192, (uint64_t)g->tp_rank * groups * 1024u,
@@ -42636,13 +43183,13 @@ static bool ds41_attention_b(ds41_gpu_graph *g, const ds4_model *m,
 
 static bool ds41_attention_output(ds41_gpu_graph *g, const ds4_model *m,
                                   const ds4_layer_weights *l, int rope_il, ds4_gpu_tensor *out) {
-    return ds41_attention_low(g, m, l, rope_il) && ds41_attention_b(g, m, l, out);
+    return ds41_attention_low(g, m, l, rope_il, false) && ds41_attention_b(g, m, l, out);
 }
 
 /* The attention output expanded straight into the HC streams. */
 static bool ds41_attention_expand(ds41_gpu_graph *g, const ds4_model *m,
-                                  const ds4_layer_weights *l, int rope_il) {
-    if (!ds41_attention_low(g, m, l, rope_il)) return false;
+                                  const ds4_layer_weights *l, int rope_il, bool transformed) {
+    if (!ds41_attention_low(g, m, l, rope_il, transformed)) return false;
     if (l->attn_output_b->type == DS4_TENSOR_Q8_0 && !ds41_expand_fusion_off() &&
         !ds41_steering_attn_on(g) &&
         ds4_gpu_dsv41_matmul_expand_rows(g->after_attn, m->map, m->size, l->attn_output_b->abs_offset,
@@ -42692,6 +43239,7 @@ static bool ds41_attention_publish(ds41_gpu_graph *g, const ds4_model *m,
                 !ds41_norm(g->index_k, g->index_k, m, l->indexer_k_norm) ||
                 !ds41_rope_store(g->index_k, g->index_cache[owner], (uint64_t)(n_comp - 1u) * 128u * 4u,
                                  DS4_N_INDEXER_HEAD_DIM, il, rope_pos, DS4_V41_FP4_E8M0) ||
+                !ds41_index_bf16_store(g, owner, n_comp - 1u, 1) ||
                 !ds41_rope_store(g->latent, g->compressed[owner], (uint64_t)(n_comp - 1u) * 512u * 4u,
                                  512, il, rope_pos, DS4_V41_FP4_E4M3)) return false;
         }
@@ -42709,6 +43257,7 @@ static bool ds41_attention_candidates(ds41_gpu_graph *g, uint32_t il) {
     if (n_comp && ds41_index_source(il) && (n_comp + 7u) / 8u > 2048u) {
         if (il == 20) {
             const uint32_t blocks = (n_comp + 7u) / 8u;
+            g->block_list_mask = NULL;
             if (!ds4_gpu_dsv41_candidate_blocks(g->block_scores, g->index_scores, n_comp, 1, pos, ratio) ||
                 !ds4_gpu_dsv41_indexer_topk_tensor(g->block_selected, g->block_scores, blocks, 1, 2048u) ||
                 !ds4_gpu_dsv4_topk_mask_tensor(g->block_mask, g->block_selected, blocks, 1, 2048u)) return false;
@@ -42726,25 +43275,70 @@ static bool ds41_attention_pick(ds41_gpu_graph *g, uint32_t il) {
         ds4_gpu_dsv41_indexer_topk_tensor(g->selected_comp, g->index_scores, n_comp, 1, top));
 }
 
+/* The index query's rope + FP4_E8M0 quantization: one dispatch on a compressed layer with this step's RoPE table,
+ * else the rope and the quantization. */
+static bool ds41_index_q_rope_quantize(ds41_gpu_graph *g, uint32_t il, uint32_t pos) {
+#ifdef __APPLE__
+    if (ds4_layer_compress_ratio(il) != 0 && g->rope_tab_pos == pos + 1u && g->tp_world == 1 &&
+        ds4_gpu_dsv41_rope_quantize_heads_tab(g->index_q, 128, DS4_N_INDEXER_HEAD, pos, true, DS4_V41_FP4_E8M0,
+                                              g->rope_tab))
+        return true;
+#endif
+    return ds41_rope(g->index_q, DS4_N_INDEXER_HEAD, 128, il, pos, false) &&
+        ds4_gpu_dsv41_quantize(g->index_q, 128, DS4_N_INDEXER_HEAD, DS4_V41_FP4_E8M0);
+}
+
+/* The index-source q projection, BF16-rounded: from the E4M3 copy when it is
+ * built (the F16 matvec's bits), else the F16 tensor. */
+static bool ds41_index_q_project(ds41_gpu_graph *g, const ds4_model *m,
+                                 const ds4_layer_weights *l, uint32_t il) {
+#ifdef __APPLE__
+    ds4_gpu_tensor *codes = NULL, *scales = NULL;
+    if (!g->quality && ds41_indexer_e4m3(m, l, il, &codes, &scales) &&
+        ds4_gpu_matmul_e4m3_bf16_tensor(g->index_q, codes, scales, l->indexer_attn_q_b->dim[0],
+                                        l->indexer_attn_q_b->dim[1], g->qr))
+        return true;
+#else
+    (void)il;
+#endif
+    return ds41_matmul(g->index_q, m, l->indexer_attn_q_b, g->qr, true);
+}
+
 static bool ds41_attention_select_published(ds41_gpu_graph *g, const ds4_model *m,
                                             const ds4_layer_weights *l, uint32_t il) {
     const uint32_t pos = g->pos, ratio = ds4_layer_compress_ratio(il);
     const uint32_t owner = il < 8 ? 0u : il < 14 ? 1u : il < 20 ? 2u : 3u;
     const uint32_t n_comp = ratio ? (pos + 1u) / ratio : 0u;
     if (n_comp && ds41_index_source(il)) {
-        if (!ds41_matmul(g->index_q, m, l->indexer_attn_q_b, g->qr, true) ||
-            !ds41_rope(g->index_q, DS4_N_INDEXER_HEAD, 128, il, pos, false) ||
-            !ds4_gpu_dsv41_quantize(g->index_q, 128, DS4_N_INDEXER_HEAD, DS4_V41_FP4_E8M0) ||
+        if (!ds41_index_q_project(g, m, l, il) ||
+            !ds41_index_q_rope_quantize(g, il, pos) ||
             !ds41_matmul(g->index_weights, m, l->indexer_proj, g->norm, true)) return false;
 #ifdef __APPLE__
-        /* past layer 20 only its candidate blocks can be selected */
+        /* past layer 20 only its candidate blocks can be selected; the list is built once per mask */
         if (il > 20u && (n_comp + 7u) / 8u > 2048u &&
             ds4_gpu_dsv41_indexer_candidates_tensor(g->selected_comp, g->index_scores, g->block_list,
                 g->index_q, g->index_weights, g->index_cache[owner], g->block_mask, n_comp,
-                1.0f / 64.0f, DS4_N_INDEXER_TOP_K)) return true;
-        if (!ds4_gpu_dsv41_indexer_score_one_tensor(g->index_scores, g->index_q, g->index_weights,
-                g->index_cache[owner], n_comp, DS4_N_INDEXER_HEAD, 128, 1.0f / 64.0f, false)) return false;
+                1.0f / 64.0f, DS4_N_INDEXER_TOP_K, g->block_list_mask == g->block_mask)) {
+            g->block_list_mask = g->block_mask;
+            return true;
+        }
+        if (il > 20 && n_comp > 2048u * 8u && g->score_selected_blocks) {
+            if (!ds4_gpu_dsv41_indexer_score_blocks(g->index_scores, g->index_q, g->index_weights,
+                    g->index_cache[owner], g->block_selected, n_comp, 2048u)) return false;
+        } else if (!ds4_gpu_dsv41_indexer_score_row(g->index_scores, g->index_q, g->index_weights, g->index_cache[owner],
+                                             g->index_bf16_ok ? g->index_bf16[owner] : NULL, n_comp)) return false;
 #else
+#ifndef DS4_ROCM_BUILD
+        /* The later reindex layers can skip rejected eight-key blocks.
+         * Keep the original full-width slots and the existing top-k order. */
+        if (il > 20u && n_comp > 2048u * 8u && ds4_gpu_device_is_spark() &&
+            !getenv("DS4_CUDA_DISABLE_V41_MASKED_SCORE")) {
+            return ds4_gpu_dsv41_indexer_scores_masked_one(g->index_scores, g->index_q,
+                g->index_weights, g->index_cache[owner], g->block_mask, n_comp) &&
+                ds4_gpu_indexer_topk_tensor(g->selected_comp, g->index_scores, n_comp, 1,
+                                            DS4_N_INDEXER_TOP_K);
+        }
+#endif
         if (!ds4_gpu_dsv41_indexer_scores_batch(g->index_scores, g->index_q, g->index_weights,
                 g->index_cache[owner], n_comp, 1, pos, ratio)) return false;
 #endif
@@ -42776,6 +43370,21 @@ static bool ds41_attention_project(ds41_gpu_graph *g, const ds4_model *m,
                                       m->map, m->size, DS4_RMS_EPS, 1u) &&
         !(ds41_norm(g->qr, g->qr, m, l->attn_q_a_norm) &&
           ds41_norm(g->kv, g->kv, m, l->attn_kv_a_norm))) return false;
+#ifdef __APPLE__
+    if (g->hc_attn_deferred) {
+        if (rope_il < 0 || !ds4_gpu_dsv41_query_deferred_hc(g->q, g->mix, g->attn_split,
+                g->qr, g->residual, m->map, m->size, l->attn_q_b->abs_offset,
+                l->hc_attn_fn->abs_offset, l->hc_attn_scale->abs_offset, l->hc_attn_base->abs_offset,
+                g->pos, ds4_layer_compress_ratio((uint32_t)rope_il) != 0,
+                DS4_N_HC_SINKHORN_ITER, DS4_HC_EPS, DS4_RMS_EPS,
+                g->x, g->norm, rope_il ? g->ffn_split : g->pre, l->attn_norm->abs_offset,
+                g->kv, g->window[rope_il], (uint64_t)(g->pos % 128u) * 512u * 4u)) return false;
+        g->kv_stored = true;
+        g->hc_attn_deferred = false;
+        if (roped) *roped = true;
+        return true;
+    }
+#endif
     if (rope_il >= 0 && l->attn_q_b->type == DS4_TENSOR_Q8_0 &&
         tensor_nbytes(l->attn_q_b->type, l->attn_q_b->dim[0], &q_row) &&
         ds4_gpu_dsv41_project_q(g->q, m->map, m->size,
@@ -42796,11 +43405,17 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
     const uint32_t heads = DS4_N_HEAD / g->tp_world;
     const uint32_t head0 = g->tp_rank * heads;
     bool q_roped = false;
+    g->kv_stored = false;
     if (!projected && !ds41_attention_project(g, m, l, (int)il, &q_roped)) return false;
     if ((!q_roped && !ds41_rope(g->q, heads, DS4_N_HEAD_DIM, il, pos, false)) ||
-        !ds41_rope_store(g->kv, g->window[il], (uint64_t)(pos % 128u) * 512u * 4u,
-                         DS4_N_HEAD_DIM, il, pos, DS4_V41_FP8_E8M0) ||
+        (!g->kv_stored && !ds41_rope_store(g->kv, g->window[il], (uint64_t)(pos % 128u) * 512u * 4u,
+                         DS4_N_HEAD_DIM, il, pos, DS4_V41_FP8_E8M0)) ||
         !ds41_attention_select(g, m, l, il)) return false;
+#ifdef __APPLE__
+    /* with this step's RoPE table, the scalar decode's reduce writes the heads the low projection reads */
+    const bool arm = !projected && g->tp_world == 1 && g->rope_tab_pos == pos + 1u;
+    if (arm) ds4_gpu_dsv41_heads_once_arm(g->rope_tab, ratio != 0);
+#endif
     const uint32_t attended = n_comp < DS4_N_INDEXER_TOP_K ? n_comp : DS4_N_INDEXER_TOP_K;
     const uint32_t n_raw = pos + 1u < 128u ? pos + 1u : 128u;
     const uint64_t sinks = l->attn_sinks->abs_offset + (uint64_t)head0 * sizeof(float);
@@ -42808,18 +43423,24 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
     const bool staged = n_comp && ds4_gpu_dsv41_attention_decode(g->heads, m->map, m->size, sinks,
             g->q, g->window[il], n_raw, 128, (pos + 1u - n_raw) % 128u, g->compressed[owner],
             g->selected_comp, g->selected_kv, n_comp, attended, heads, DS4_N_HEAD_DIM);
-    if (!staged &&
-        ((n_comp && !ds4_gpu_dsv41_gather_kv(g->selected_kv, g->compressed[owner],
-                                             g->selected_comp, n_comp, attended)) ||
-         !ds4_gpu_attention_decode_heads_tensor(g->heads, m->map, m->size, sinks,
+    const bool decoded = staged ||
+        ((!n_comp || ds4_gpu_dsv41_gather_kv(g->selected_kv, g->compressed[owner],
+                                             g->selected_comp, n_comp, attended)) &&
+         ds4_gpu_attention_decode_heads_tensor(g->heads, m->map, m->size, sinks,
             g->q, g->window[il], n_raw, 128, (pos + 1u - n_raw) % 128u,
             g->selected_kv, 0, attended, NULL, 0,
-            heads, DS4_N_HEAD_DIM))) return false;
+            heads, DS4_N_HEAD_DIM));
+#ifdef __APPLE__
+    const bool transformed = arm && ds4_gpu_dsv41_heads_once_take();
+#else
+    const bool transformed = false;
+#endif
+    if (!decoded) return false;
     /* a caller that projects the heads itself gets them roped */
     if (projected)
         return ds4_gpu_dsv41_rope_bf16(g->heads, DS4_N_HEAD_DIM, heads, 1, pos,
                                        ds4_layer_compress_ratio(il) != 0, true) != 0;
-    if (g->tp_world != 2) return ds41_attention_expand(g, m, l, (int)il);
+    if (g->tp_world != 2) return ds41_attention_expand(g, m, l, (int)il, transformed);
     ds4_gpu_tensor *out = g->block;
 #ifdef __APPLE__
     if (!ds41_tp_slab_off()) {
@@ -42886,6 +43507,78 @@ static bool ds41_balance_shared(const ds41_gpu_graph *g, const ds4_layer_weights
         l->ffn_down_shexp->type == DS4_TENSOR_Q8_0 && ds41_shared_balance_enabled();
 }
 
+/* Decode copies of weights the GGUF widens: model-wide, built at graph
+ * allocation, freed with the engine. */
+static struct {
+    const ds4_model *owner;
+    ds4_gpu_tensor *router[64], *engram_codes[2], *engram_scales[2];
+    ds4_gpu_tensor *indexer_codes[64], *indexer_scales[64];
+    bool router_failed, engram_failed[2], indexer_failed;
+    bool resident;   /* ds41_narrow_resident ran for owner */
+} g_ds41_narrow;
+
+static void ds41_narrow_free(void) {
+#ifdef __APPLE__
+    if (g_ds41_narrow.resident) ds4_gpu_weight_residency(NULL, 0);
+#endif
+    for (uint32_t i = 0; i < 64u; i++) {
+        ds4_gpu_tensor_free(g_ds41_narrow.router[i]);
+        ds4_gpu_tensor_free(g_ds41_narrow.indexer_codes[i]);
+        ds4_gpu_tensor_free(g_ds41_narrow.indexer_scales[i]);
+    }
+    for (uint32_t i = 0; i < 2u; i++) {
+        ds4_gpu_tensor_free(g_ds41_narrow.engram_codes[i]);
+        ds4_gpu_tensor_free(g_ds41_narrow.engram_scales[i]);
+    }
+    memset(&g_ds41_narrow, 0, sizeof(g_ds41_narrow));
+}
+
+#ifdef __APPLE__
+static void ds41_narrow_own(const ds4_model *m) {
+    if (g_ds41_narrow.owner == m) return;
+    ds41_narrow_free();
+    g_ds41_narrow.owner = m;
+}
+#endif
+
+/* The checkpoint's router weights are BF16; the GGUF widens them to F32.
+ * Decode reads them as BF16 again (half the bytes) once every value is
+ * checked to be exact, so the matvec's products and sums are unchanged. */
+static ds4_gpu_tensor *ds41_router_bf16(const ds4_model *m, const ds4_layer_weights *l, uint32_t il) {
+#ifdef __APPLE__
+    const ds4_tensor *t = l->ffn_gate_inp;
+    if (getenv("DS4_METAL_DISABLE_V41_ROUTER_BF16") || il >= 64u || !t || t->type != DS4_TENSOR_F32)
+        return NULL;
+    ds41_narrow_own(m);
+    if (g_ds41_narrow.router_failed) return NULL;
+    if (!g_ds41_narrow.router[il]) {
+        const uint64_t n = t->dim[0] * t->dim[1];
+        const uint32_t *src = (const uint32_t *)(m->map + t->abs_offset);
+        for (uint64_t i = 0; i < n; i++)
+            if (src[i] & 0xffffu) { g_ds41_narrow.router_failed = true; return NULL; }
+        ds4_gpu_tensor *dst = ds4_gpu_tensor_alloc_weights(n * sizeof(uint16_t));
+        uint16_t *out = dst ? ds4_gpu_tensor_contents(dst) : NULL;
+        if (!out) { ds4_gpu_tensor_free(dst); g_ds41_narrow.router_failed = true; return NULL; }
+        for (uint64_t i = 0; i < n; i++) out[i] = (uint16_t)(src[i] >> 16);
+        g_ds41_narrow.router[il] = dst;
+    }
+    return g_ds41_narrow.router[il];
+#else
+    (void)m; (void)l; (void)il;
+    return NULL;
+#endif
+}
+
+#ifdef __APPLE__
+static bool ds41_router_logits(ds41_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                               uint32_t il, const ds4_gpu_tensor *input) {
+    ds4_gpu_tensor *bf16 = g->quality ? NULL : ds41_router_bf16(m, l, il);
+    if (!bf16) return ds41_matmul(g->route_logits, m, l->ffn_gate_inp, input, false);
+    return ds4_gpu_matmul_bf16_weights_tensor(g->route_logits, bf16,
+            l->ffn_gate_inp->dim[0], l->ffn_gate_inp->dim[1], input);
+}
+#endif
+
 /* Without shared_down the shared expert's down projection waits for
  * ds41_graph_after_moe, which folds it into the expand. */
 static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
@@ -42900,7 +43593,14 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
         g->tp_out[il * DS4_TP_GATES_PER_LAYER + DS4_TP_GATE_FFN] : sum;
     const ds4_tensor *bias = ds41_image_at(g, g->pos) ? l->ffn_exp_probs_vl : l->ffn_exp_probs_b;
     if (!bias) return false;
+#ifdef __APPLE__
+    /* A rank must never switch expert ownership on its own after binding. */
+    const bool balanced = g->tp_world == 2 && g->tp_balanced_route;
+    if (balanced && !ds41_tp_balanced_views(g)) return false;
+    if (!ds41_router_logits(g, m, l, il, g->norm)) return false;
+#else
     if (!ds41_matmul(g->route_logits, m, l->ffn_gate_inp, g->norm, false)) return false;
+#endif
 #ifdef __APPLE__
     const bool routed_one = !ds41_router_one_off() &&
         ds4_gpu_dsv41_router_one(g->selected, g->route_weights, g->route_probs, g->route_logits,
@@ -42914,8 +43614,17 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
             m->map, m->size, bias->abs_offset, 0, 0, token,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_EXPERT_WEIGHT_SCALE, 0, 0, true, false,
             g->route_logits)) return false;
-#ifdef DS4_ROCM_BUILD
-    if (g->streaming) {
+#if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
+#ifdef __APPLE__
+    /* The true route is ready. Start demand reads before encoding the
+     * always-used shared expert so that its work overlaps the misses. */
+    const bool read_early = g->forecast_enabled && g->scalar_decode && DS4_N_EXPERT_USED == 6 &&
+        l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS && l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
+        !getenv("DS4_METAL_DISABLE_IQ2_SELECTED_EXPERT_VIEWS");
+#else
+    const bool read_early = g->streaming;
+#endif
+    if (read_early) {
         const ds4_gpu_stream_expert_table table = {
             .model_map = m->map, .model_size = m->size, .layer = il,
             .n_total_expert = DS4_N_EXPERT,
@@ -42964,7 +43673,31 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
         ds4_gpu_parallel_ffn_start_bf16(g->shared_gate, g->shared_up, g->shared_mid, g->shared,
             m->map, m->size, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
             l->ffn_down_shexp->abs_offset, DS4_N_EMBD, DS4_N_FF_EXP, g->norm, DS4_SWIGLU_CLAMP_EXP);
-    if (concurrent) shared_queued = true;
+    /* A balanced TP rank's half of the shared expert rides its three routed
+     * experts the same way: its lanes' mid, then its K slice of the down. */
+    const bool concurrent_tp = !concurrent && shared_here && shared_split && shared_down &&
+        g->tp_world == 2 && !g->streaming && !g->quality && ds41_concurrent_ffn_on() &&
+        ds41_tp_concurrent_ffn_on() && g->tp_balanced_route &&
+        l->ffn_gate_exps->type == DS4_TENSOR_MXFP4 && l->ffn_down_exps->type == DS4_TENSOR_MXFP4 &&
+        ds4_gpu_parallel_ffn_start_bf16_kslice(g->shared_gate, g->shared_up, g->shared_mid, g->shared,
+            m->map, m->size, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
+            l->ffn_down_shexp->abs_offset, DS4_N_EMBD, DS4_N_FF_EXP, g->tp_rank * shared_dim, shared_dim,
+            g->norm, DS4_SWIGLU_CLAMP_EXP);
+    if (concurrent || concurrent_tp) shared_queued = true;
+    if (g->hc_ffn_deferred) {
+        /* HC is independent of routing and both experts. Put the original
+         * kernel in the concurrent gate/up level, using dead norm scratch
+         * so every expert continues reading the first normalized collapse. */
+        if (!ds4_gpu_dsv41_hc_block_input_rows(g->mix, g->x, g->flat_norm, g->ffn_split,
+                g->after_attn, g->attn_split, m->map, m->size,
+                l->hc_ffn_fn->abs_offset, l->hc_ffn_scale->abs_offset, l->hc_ffn_base->abs_offset,
+                l->ffn_norm->abs_offset, DS4_N_HC * DS4_N_EMBD, 24u, DS4_N_EMBD, DS4_N_HC,
+                DS4_N_HC_SINKHORN_ITER, DS4_HC_EPS, DS4_RMS_EPS, 1u, DS4_N_HC)) {
+            if (concurrent) ds4_gpu_parallel_ffn_abort();
+            return false;
+        }
+        g->hc_ffn_deferred = false;
+    }
 #endif
     const bool shared_fused = shared_here && !shared_queued &&
         l->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 && l->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&
@@ -42993,7 +43726,6 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
             DS4_N_EXPERT / 2u, DS4_SWIGLU_CLAMP_EXP, g->norm, il, 1, NULL);
     } else
 #else
-    const bool balanced = g->tp_world == 2 && ds41_tp_balanced_views(g);
     if (balanced) {
         n_used /= 2u;
         selected = g->selected_half;
@@ -43021,6 +43753,14 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
                        l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset, DS4_N_EMBD, DS4_N_FF_EXP,
                        g->norm, DS4_SWIGLU_CLAMP_EXP, 1u) && ds41_shared_down(g, m, l))) return false;
         g->shared_done = routed_ok;
+    }
+    if (concurrent_tp) {
+        if (!routed_ok) ds4_gpu_parallel_ffn_abort();
+        else if (!ds4_gpu_parallel_ffn_finish() &&
+                 !(ds4_gpu_dsv41_shared_swiglu(g->shared_mid, g->shared_gate, g->shared_up, m->map, m->size,
+                       l->ffn_gate_shexp->abs_offset + shared_lane, l->ffn_up_shexp->abs_offset + shared_lane,
+                       DS4_N_EMBD, shared_dim, g->norm, DS4_SWIGLU_CLAMP_EXP, 1u) &&
+                   ds41_shared_down_half(g, m, l))) return false;
     }
 #endif
     if (!routed_ok) return false;
@@ -43066,11 +43806,218 @@ static bool ds41_graph_logits(ds41_gpu_graph *g, const ds4_model *m,
                                      (uint64_t)DS4_N_VOCAB * sizeof(float));
 }
 
+/* E4M3 code of q when q is exactly representable (|q| <= 448, three mantissa
+ * bits, subnormals in steps of 2^-9). */
+static DS4_MAYBE_UNUSED bool ds41_e4m3_code(float q, uint8_t *code) {
+    const uint8_t sign = signbit(q) ? 0x80u : 0u;
+    const float a = fabsf(q);
+    if (a == 0.0f) { *code = sign; return true; }
+    if (!(a <= 448.0f)) return false;
+    int e;
+    const float f = frexpf(a, &e);   /* a = f * 2^e, f in [0.5, 1) */
+    if (e - 1 >= -6) {
+        const float m = f * 16.0f - 8.0f;   /* 1.mmm: m in [0, 8) */
+        if (m != floorf(m)) return false;
+        *code = (uint8_t)(sign | (uint8_t)((e - 1 + 7) << 3) | (uint8_t)m);
+        return true;
+    }
+    const float m = a * 512.0f;
+    if (m != floorf(m) || m < 1.0f || m > 7.0f) return false;
+    *code = (uint8_t)(sign | (uint8_t)m);
+    return true;
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
+typedef struct {
+    const __fp16 *src;
+    uint64_t cols;
+    uint8_t *codes;
+    float *scales;
+    bool failed;   /* shared by the dispatch_apply workers: atomic accesses only */
+} ds41_e4m3_job;
+
+/* One row of 32x32 blocks: the scale that fits the block's largest value,
+ * or one step either side, must hold every weight exactly. */
+static void ds41_e4m3_block_row(void *context, size_t br) {
+    ds41_e4m3_job *job = context;
+    const uint64_t cols = job->cols, bc = cols / 32u;
+    for (uint64_t bj = 0; bj < bc; bj++) {
+        if (__atomic_load_n(&job->failed, __ATOMIC_RELAXED)) return;   /* another row already failed the copy */
+        float amax = 0.0f;
+        for (uint32_t r = 0; r < 32u; r++)
+            for (uint32_t j = 0; j < 32u; j++) {
+                const float v = fabsf((float)job->src[(br * 32u + r) * cols + bj * 32u + j]);
+                if (v > amax) amax = v;
+            }
+        const int e0 = amax > 0.0f ? (int)ceilf(log2f(amax / 448.0f)) : 0;
+        bool fit = false;
+        for (int d = 0; !fit && d < 3; d++) {
+            const int e = e0 + (d == 1 ? 1 : d == 2 ? -1 : 0);
+            const float inv = ldexpf(1.0f, -e);
+            fit = true;
+            for (uint32_t r = 0; fit && r < 32u; r++)
+                for (uint32_t j = 0; fit && j < 32u; j++) {
+                    const uint64_t i = (br * 32u + r) * cols + bj * 32u + j;
+                    fit = ds41_e4m3_code((float)job->src[i] * inv, &job->codes[i]);
+                }
+            if (fit) job->scales[br * bc + bj] = ldexpf(1.0f, e);
+        }
+        if (!fit) { __atomic_store_n(&job->failed, true, __ATOMIC_RELAXED); return; }
+    }
+}
+#endif
+
+#if defined(__APPLE__) && defined(__aarch64__)
+/* The F16 tensor t [rows][cols] as E4M3 codes and 32x32 block scales, or
+ * false (nothing kept) unless every block reproduces the F16 weights exactly. */
+static bool ds41_e4m3_build(const ds4_model *m, const ds4_tensor *t,
+                            ds4_gpu_tensor **codes_out, ds4_gpu_tensor **scales_out) {
+    const uint64_t cols = t->dim[0], rows = t->dim[1];
+    ds4_gpu_tensor *c = ds4_gpu_tensor_alloc_weights(rows * cols);
+    ds4_gpu_tensor *sc = ds4_gpu_tensor_alloc_weights((rows / 32u) * (cols / 32u) * sizeof(float));
+    ds41_e4m3_job job = {(const __fp16 *)(m->map + t->abs_offset), cols,
+        c ? ds4_gpu_tensor_contents(c) : NULL, sc ? ds4_gpu_tensor_contents(sc) : NULL, false};
+    bool ok = job.codes && job.scales;
+    if (ok) dispatch_apply_f(rows / 32u, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                             &job, ds41_e4m3_block_row);
+    ok = ok && !__atomic_load_n(&job.failed, __ATOMIC_RELAXED);   /* dispatch_apply_f returned: every row is done */
+    if (!ok) {
+        ds4_gpu_tensor_free(c);
+        ds4_gpu_tensor_free(sc);
+        return false;
+    }
+    *codes_out = c;
+    *scales_out = sc;
+    return true;
+}
+#endif
+
+/* engram_kv is E4M3 with 32x32 block scales in the checkpoint; the GGUF
+ * widens it to F16. Decode reads codes and scales again (half the bytes)
+ * once every block is shown to reproduce the F16 weights exactly. */
+static bool ds41_engram_e4m3(const ds4_model *m, const ds4_layer_weights *l, uint32_t table,
+                             ds4_gpu_tensor **codes_out, ds4_gpu_tensor **scales_out) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    ds4_gpu_tensor **codes = g_ds41_narrow.engram_codes, **scales = g_ds41_narrow.engram_scales;
+    bool *failed = g_ds41_narrow.engram_failed;
+    const ds4_tensor *t = l->engram_kv;
+    if (getenv("DS4_METAL_DISABLE_V41_ENGRAM_E4M3") || table > 1u || !t || t->type != DS4_TENSOR_F16 ||
+        t->dim[0] % 32u || t->dim[1] % 32u) return false;
+    ds41_narrow_own(m);
+    if (failed[table]) return false;
+    if (!codes[table] && !ds41_e4m3_build(m, t, &codes[table], &scales[table])) {
+        failed[table] = true;
+        fprintf(stderr, "ds4: V4.1 Engram table %u keeps F16 weights (not exact E4M3)\n", table);
+        return false;
+    }
+    *codes_out = codes[table];
+    *scales_out = scales[table];
+    return true;
+#else
+    (void)m; (void)l; (void)table; (void)codes_out; (void)scales_out;
+    return false;
+#endif
+}
+
+/* The index-source layers' indexer q_b is E4M3 in the checkpoint too, and
+ * the GGUF widens it to F16: the same copy, per layer. A layer whose blocks
+ * do not narrow exactly keeps the F16 reads for every layer. */
+static bool ds41_indexer_e4m3(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
+                              ds4_gpu_tensor **codes_out, ds4_gpu_tensor **scales_out) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    ds4_gpu_tensor **codes = g_ds41_narrow.indexer_codes, **scales = g_ds41_narrow.indexer_scales;
+    const ds4_tensor *t = l->indexer_attn_q_b;
+    if ((ds4_gpu_v41_off() & DS4_GPU_V41_INDEXER_E4M3) || il >= 64u || !t || t->type != DS4_TENSOR_F16 ||
+        t->dim[0] % 32u || t->dim[1] % 32u) return false;
+    ds41_narrow_own(m);
+    if (g_ds41_narrow.indexer_failed) return false;
+    if (!codes[il] && !ds41_e4m3_build(m, t, &codes[il], &scales[il])) {
+        for (uint32_t i = 0; i < 64u; i++) {   /* the layers already built read F16 too */
+            ds4_gpu_tensor_free(codes[i]);
+            ds4_gpu_tensor_free(scales[i]);
+            codes[i] = scales[i] = NULL;
+        }
+        g_ds41_narrow.indexer_failed = true;
+        fprintf(stderr, "ds4: V4.1 indexer q_b keeps F16 weights (layer %u not exact E4M3)\n", il);
+        return false;
+    }
+    *codes_out = codes[il];
+    *scales_out = scales[il];
+    return true;
+#else
+    (void)m; (void)l; (void)il; (void)codes_out; (void)scales_out;
+    return false;
+#endif
+}
+
+/* After the build at graph allocation, once per model: the copies go into a
+ * residency set of their own, as the model views are in theirs, and each
+ * family's decode reader runs once (zero input, scratch output, the decode's
+ * own entry point and switches) to compile its pipelines. The first decode
+ * token then pays for neither. */
+static void ds41_narrow_resident(const ds4_model *m, const ds4_weights *w) {
+#ifdef __APPLE__
+    if (g_ds41_narrow.owner != m || g_ds41_narrow.resident) return;
+    g_ds41_narrow.resident = true;
+    ds4_gpu_tensor *all[64u * 3u + 4u];
+    uint32_t n_all = 0;
+    const ds4_tensor *rt = NULL, *et = NULL, *it = NULL;
+    ds4_gpu_tensor *rw = NULL, *ec = NULL, *es = NULL, *ic = NULL, *is = NULL;
+    for (uint32_t il = 0; il < DS4_N_LAYER && il < 64u; il++) {
+        if (g_ds41_narrow.router[il]) {
+            all[n_all++] = g_ds41_narrow.router[il];
+            if (!rw) { rw = g_ds41_narrow.router[il]; rt = w->layer[il].ffn_gate_inp; }
+        }
+        if (g_ds41_narrow.indexer_codes[il]) {
+            all[n_all++] = g_ds41_narrow.indexer_codes[il];
+            all[n_all++] = g_ds41_narrow.indexer_scales[il];
+            if (!ic) { ic = g_ds41_narrow.indexer_codes[il]; is = g_ds41_narrow.indexer_scales[il]; it = w->layer[il].indexer_attn_q_b; }
+        }
+    }
+    for (uint32_t i = 0; i < 2u; i++)
+        if (g_ds41_narrow.engram_codes[i]) {
+            all[n_all++] = g_ds41_narrow.engram_codes[i];
+            all[n_all++] = g_ds41_narrow.engram_scales[i];
+            if (!ec) { ec = g_ds41_narrow.engram_codes[i]; es = g_ds41_narrow.engram_scales[i]; et = w->layer[i == 0 ? 1 : 14].engram_kv; }
+        }
+    if (!n_all) return;
+    (void)ds4_gpu_weight_residency(all, n_all);
+    uint64_t in_max = 0, out_max = 0;
+    const ds4_tensor *ts[3] = {rt, et, it};
+    for (int i = 0; i < 3; i++)
+        if (ts[i]) {
+            if (ts[i]->dim[0] > in_max) in_max = ts[i]->dim[0];
+            if (ts[i]->dim[1] > out_max) out_max = ts[i]->dim[1];
+        }
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(in_max * sizeof(float));
+    ds4_gpu_tensor *y = ds4_gpu_tensor_alloc(out_max * sizeof(float));
+    if (!ds4_gpu_commands_active()) {   /* never into another caller's open batch */
+        bool warmed = x && y && ds4_gpu_tensor_fill_f32(x, 0.0f, in_max);
+        if (warmed && rt) warmed = ds4_gpu_matmul_bf16_weights_tensor(y, rw, rt->dim[0], rt->dim[1], x) != 0;
+        if (warmed && et) warmed = ds4_gpu_matmul_e4m3_bf16_tensor(y, ec, es, et->dim[0], et->dim[1], x) != 0;
+        if (warmed && it) (void)ds4_gpu_matmul_e4m3_bf16_tensor(y, ic, is, it->dim[0], it->dim[1], x);
+    }
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(y);
+#else
+    (void)m; (void)w;
+#endif
+}
+
 static bool ds41_graph_before_attention(ds41_gpu_graph *g, const ds4_model *m,
                                        const ds4_layer_weights *l, uint32_t il) {
     if (ds41_engram_layer(il) && !ds41_image_at(g, g->pos)) {
         const uint32_t i = il == 1 ? 0 : 1;
-        if (!ds41_matmul(g->engram_kv, m, l->engram_kv, i == 0 ? g->engram_rows : g->engram_rows_b, true) ||
+        const ds4_gpu_tensor *rows = i == 0 ? g->engram_rows : g->engram_rows_b;
+#ifdef __APPLE__
+        ds4_gpu_tensor *codes = NULL, *scales = NULL;
+        const bool e4m3 = !g->quality && ds41_engram_e4m3(m, l, i, &codes, &scales) &&
+            ds4_gpu_matmul_e4m3_bf16_tensor(g->engram_kv, codes, scales,
+                                            l->engram_kv->dim[0], l->engram_kv->dim[1], rows);
+#else
+        const bool e4m3 = false;
+#endif
+        if ((!e4m3 && !ds41_matmul(g->engram_kv, m, l->engram_kv, rows, true)) ||
             !ds4_gpu_dsv41_engram_add(g->residual, g->engram_kv,
                 g->engram_q_norm[i], g->engram_k_norm[i], NULL, DS4_N_EMBD, 1, DS4_RMS_EPS))
             return false;
@@ -43245,6 +44192,7 @@ static bool ds41_attention_publish_batch(ds41_gpu_graph *g, ds41_prefill_row *b,
         ds4_gpu_dsv41_quantize(b->index_k, DS4_N_INDEXER_HEAD_DIM, rows, DS4_V41_FP4_E8M0) &&
         ds4_gpu_tensor_copy(g->index_cache[owner], (uint64_t)first * DS4_N_INDEXER_HEAD_DIM * sizeof(float),
             b->index_k, 0, (uint64_t)rows * DS4_N_INDEXER_HEAD_DIM * sizeof(float)) &&
+        ds41_index_bf16_store(g, owner, first, rows) &&
         ds4_gpu_dsv41_rope_stride(b->latent, DS4_N_HEAD_DIM, 1, rows,
                                   first * ratio, ratio, true, false) &&
         ds4_gpu_dsv41_quantize(b->latent, DS4_N_HEAD_DIM, rows, DS4_V41_FP4_E4M3) &&
@@ -43466,11 +44414,67 @@ static bool ds41_graph_after_moe(ds41_gpu_graph *g, const ds4_model *m,
     return !carry || ds4_gpu_tensor_copy(g->pre, 0, g->ffn_split, 0, DS4_N_HC * sizeof(float));
 }
 
+#ifdef __APPLE__
+/* The cold GGUF benefits from lookahead. Once file pages are warm the extra
+ * router dispatches cost more than the reads they hide. Measure at token
+ * boundaries so resident generation and batched prefill pay no sampling cost. */
+static bool ds41_should_forecast(ds41_gpu_graph *g) {
+    const char *policy = getenv("DS4_METAL_V41_SSD_LOOKAHEAD");
+    if (getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_READAHEAD") ||
+        (policy && !strcmp(policy, "0"))) return false;
+    if (policy && !strcmp(policy, "1")) return true;
+    struct rusage_info_v4 usage = {0};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage)) return false;
+    const uint64_t total = usage.ri_diskio_bytesread;
+    if (g->forecast_last_read && g->pos == g->forecast_pos + 1 && total >= g->forecast_last_read)
+        g->forecast_read_avg = (g->forecast_read_avg * 3 + total - g->forecast_last_read) / 4;
+    else g->forecast_read_avg = 0;
+    g->forecast_last_read = total;
+    g->forecast_pos = g->pos;
+    return g->forecast_read_avg >= ((g->forecast_enabled ? 64ull : 128ull) << 20);
+}
+
+static uint64_t ds41_forecast_router(ds41_gpu_graph *g, const ds4_model *m,
+                                      const ds4_layer_weights *next, uint32_t il) {
+    /* The current collapsed FFN input is available before its experts run.
+     * Apply the next layer's norm and learned router to this estimate. */
+    if (!ds41_norm(g->routed, g->x, m, next->ffn_norm) ||
+        !ds41_router_logits(g, m, next, il, g->routed)) return 0;
+    uint64_t ready = 0;
+    if (!ds4_gpu_dsv41_router_one(g->forecast_ids, g->route_weights, g->route_probs, g->route_logits,
+            m->map, m->size, next->ffn_exp_probs_b->abs_offset, DS4_N_EXPERT, DS4_N_EXPERT_USED,
+            DS4_EXPERT_WEIGHT_SCALE) || !ds4_gpu_signal_selected_readback_ready(&ready)) return 0;
+    return ready;
+}
+#endif
+
 static bool ds41_graph_layer(ds41_gpu_graph *g, const ds4_model *m,
                             const ds4_layer_weights *l, uint32_t il, int token) {
-    return ds41_graph_before_moe(g, m, l, il) && ds41_moe(g, m, l, il, (uint32_t)token) &&
-        ds41_graph_after_moe(g, m, l, il, il + 1u == DS4_N_LAYER) &&
-        ds41_steering_ffn(g, g->residual, il, DS4_N_HC);
+    if (!ds41_graph_before_moe(g, m, l, il)) return false;
+#ifdef __APPLE__
+    const uint64_t ready = g->forecast_enabled && g->scalar_decode && il + 1u < DS4_N_LAYER ?
+        ds41_forecast_router(g, m, l + 1, il + 1u) : 0;
+#endif
+    if (!ds41_moe(g, m, l, il, (uint32_t)token) ||
+        !ds41_graph_after_moe(g, m, l, il, il + 1u == DS4_N_LAYER) ||
+        !ds41_steering_ffn(g, g->residual, il, DS4_N_HC)) return false;
+#ifdef __APPLE__
+    if (ready) {
+        const ds4_layer_weights *next = l + 1;
+        uint64_t gate_row, down_row;
+        if (tensor_nbytes(next->ffn_gate_exps->type, DS4_N_EMBD, &gate_row) &&
+            tensor_nbytes(next->ffn_down_exps->type, DS4_N_FF_EXP, &down_row)) {
+            const ds4_gpu_stream_expert_table table = {
+                .model_map = m->map, .model_size = m->size, .layer = il + 1u, .n_total_expert = DS4_N_EXPERT,
+                .gate_offset = next->ffn_gate_exps->abs_offset, .up_offset = next->ffn_up_exps->abs_offset,
+                .down_offset = next->ffn_down_exps->abs_offset,
+                .gate_expert_bytes = gate_row * DS4_N_FF_EXP, .down_expert_bytes = down_row * DS4_N_EMBD,
+            };
+            ds4_gpu_dsv41_hint_experts(&table, g->forecast_ids, ready);
+        }
+    }
+#endif
+    return true;
 }
 
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
@@ -43555,11 +44559,28 @@ static bool ds41_route_batch(ds41_gpu_graph *g, const ds4_model *m,
  * kernel leaves the mid activation unrounded. */
 static bool ds41_shared_down_batch(ds41_prefill_row *b, const ds4_model *m,
                                    const ds4_layer_weights *l, uint32_t count) {
-    return l->ffn_down_shexp->type == DS4_TENSOR_Q8_0 ?
-        ds4_gpu_matmul_q8_0_bf16io_tensor(b->shared, m->map, m->size, l->ffn_down_shexp->abs_offset,
-            l->ffn_down_shexp->dim[0], l->ffn_down_shexp->dim[1], b->shared_mid, count) != 0 :
-        ds4_gpu_dsv41_quantize(b->shared_mid, DS4_N_FF_EXP, count, DS4_V41_BF16) &&
+#ifdef __APPLE__
+    if (l->ffn_down_shexp->type == DS4_TENSOR_Q8_0)
+        return ds4_gpu_matmul_q8_0_bf16io_tensor(b->shared, m->map, m->size, l->ffn_down_shexp->abs_offset,
+            l->ffn_down_shexp->dim[0], l->ffn_down_shexp->dim[1], b->shared_mid, count) != 0;
+#endif
+    /* ds41_matmul_batch preserves the decode reduction for a few CUDA rows. */
+    return ds4_gpu_dsv41_quantize(b->shared_mid, DS4_N_FF_EXP, count, DS4_V41_BF16) &&
         ds41_matmul_batch(b->shared, m, l->ffn_down_shexp, b->shared_mid, count, true);
+}
+
+/* Router logits for a batch; under a pruned sweep the F32 router picks the
+ * kernel the whole sweep would use. */
+static bool ds41_router_batch(ds41_gpu_graph *g, const ds4_model *m,
+                              const ds4_layer_weights *l, uint32_t count) {
+#ifdef __APPLE__
+    if (g->plan_rows > count && count > DS4_TP_BATCH_MAX_ROWS &&
+        l->ffn_gate_inp->type == DS4_TENSOR_F32)
+        return ds4_gpu_matmul_f32_plan_tensor(g->batch.route_logits, m->map, m->size,
+            l->ffn_gate_inp->abs_offset, DS4_N_EMBD, DS4_N_EXPERT, g->batch.norm,
+            count, g->plan_rows) != 0;
+#endif
+    return ds41_matmul_batch(g->batch.route_logits, m, l->ffn_gate_inp, g->batch.norm, count, false);
 }
 
 /* Without shared_down the shared expert's down projection waits for
@@ -43583,7 +44604,7 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
             DS4_EXPERT_WEIGHT_SCALE, count);
 #endif
     return (routed ||
-        (ds41_matmul_batch(b->route_logits, m, l->ffn_gate_inp, b->norm, count, false) &&
+        (ds41_router_batch(g, m, l, count) &&
          ds41_route_batch(g, m, l, count))) &&
         ((shared_owner && !balance_shared && g->tp_rank != (il & 1u)) ||
         (((count <= DS4_TP_BATCH_MAX_ROWS &&
@@ -43658,6 +44679,14 @@ static uint32_t ds41_decode_flush_layers(void) {
 static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model *m,
                                              const ds4_weights *w, int token, float *logits) {
     if (!g || !g->valid || g->pos >= g->ctx || token < 0 || (uint32_t)token >= DS4_N_VOCAB) return false;
+#ifdef __APPLE__
+    g->forecast_enabled = g->streaming && logits && !g->quality && !g->imatrix &&
+        DS4_N_EXPERT_USED >= DS4_V41_LOOKAHEAD_EXPERTS && g->tp_world == 1 && !ds41_image_at(g, g->pos) && ds41_should_forecast(g);
+    if (g->forecast_enabled && !g->forecast_ids) {
+        g->forecast_ids = ds4_gpu_tensor_alloc_managed(DS4_N_EXPERT_USED * sizeof(int32_t));
+        if (!g->forecast_ids) g->forecast_enabled = false;
+    }
+#endif
     uint32_t ids[2][DS4_ENGRAM_COLS];
     ds4_engram_history next_history = g->history;
     if (!ds41_hash_tokens(g, &next_history, &token, 1, &ids[0][0])) return false;
@@ -43685,12 +44714,29 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
     /* Queue the layers in one command stream; a flush every few layers lets
      * the GPU start while the host keeps encoding. */
     const bool queue_layers = !g->imatrix && !layer_resident &&
+        (g->tp_world == 2 || !getenv(g->streaming ? "DS4_METAL_DISABLE_V41_STREAM_DECODE_QUEUE"
+                                                   : "DS4_METAL_DISABLE_V41_DECODE_PIPELINE")) &&
         !getenv(g->tp_world == 2 ? "DS4_METAL_DISABLE_V41_TP_DECODE_QUEUE"
                                  : "DS4_METAL_DISABLE_V41_DECODE_QUEUE");
     const bool queued_head = queue_layers && logits && g->tp_world == 1 && !ds41_queued_head_off();
+    g->scalar_decode = true;
+    g->rope_tab_pos = 0;
+#ifdef __APPLE__
+    if (logits && g->rope_tab && g->tp_world == 1 && !g->streaming && !g->quality && !layer_resident &&
+        !(ds4_gpu_v41_off() & DS4_GPU_V41_ROPE_TABLE) && ds4_gpu_commands_active() &&
+        ds4_gpu_dsv41_rope_coeff_table(g->rope_tab, g->pos))
+        g->rope_tab_pos = g->pos + 1u;   /* the step's RoPE table, read by the decode reduce and the index query */
+#endif
     /* Fused TP gates never sum the attention output that steering moves. */
     g->tp_gate_fused = g->tp_world == 2 && !ds41_tp_gate_expand_off() &&
         !getenv("DS4_METAL_DISABLE_V41_TP_SHARED_OWNER") && !ds41_steering_attn_on(g);
+#ifdef __APPLE__
+    /* Only a single-token layer sweep owns layer 20's block IDs until the
+     * last reindex. Interleaved prefill and verifier rows share that scratch. */
+    g->score_selected_blocks = g->tp_world == 1 &&
+        !getenv("DS4_V41_DISABLE_CANDIDATE_SCORING") &&
+        !getenv("DS4_METAL_DISABLE_V41_SCORE_ROWS4");
+#endif
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         if (layer_resident)
@@ -43735,6 +44781,9 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
             (il == 0 || (il + 1u) % flush_layers == 0))
             ok = ds4_gpu_flush_commands() != 0;
     }
+    g->score_selected_blocks = false;
+    g->scalar_decode = false;
+    g->rope_tab_pos = 0;
     g->tp_gate_fused = false;
     for (uint32_t i = 0; i < 2; i++)
         if (rows[i]) ds4_engram_read_batch_finish(rows[i]);   /* a failure before layer 1 */
@@ -43830,13 +44879,17 @@ static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) 
         minimum = 1024u;
 #endif
     if (remaining < minimum) return 1;
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+#if !defined(DS4_ROCM_BUILD)
     /* Keep a medium SSD append in one layer sweep without changing its
      * 2048-row arithmetic partitions. Tiny tails retain the exact row path. */
     if (g->streaming && g->tp_world == 1 && g->prefill_cap >= 2048u &&
         g->carry_cap >= remaining &&
         remaining > 2048u && remaining < 8192u && remaining % 2048u >= 256u &&
+#ifdef __APPLE__
+        !getenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP") &&
+#else
         !getenv("DS4_CUDA_DISABLE_SSD_MEDIUM_SWEEP") &&
+#endif
         !getenv("DS4_METAL_DISABLE_V41_WIDE_PREFILL")) return remaining;
 #endif
     if (g->carry_cap && remaining >= (ds41_short_sweep_off() ? 4096u : 3072u) &&
@@ -44138,7 +45191,16 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                               int total, ds4_session_cancel_fn cancel, void *cancel_ud,
                               bool encoder_only, bool resume_encoder) {
     const uint32_t encoder_chunk = ds41_encoder_chunk_cap(g, total_count);
-    const bool wide = total_count > encoder_chunk;
+    /* Short sweeps prune the decoder suffix inside the plain schedule's
+     * chunks too, with the same kernels per row, so the output is unchanged
+     * (DS4_METAL_DISABLE_V41_SUFFIX_ALL=1: whole tiles only). Fresh prompts
+     * of 384-511 rows changed the output, so pruning starts at 512. */
+    static int suffix_all_off = -1;
+    if (suffix_all_off < 0) suffix_all_off = getenv("DS4_METAL_DISABLE_V41_SUFFIX_ALL") != NULL;
+    const bool suffix_all = !suffix_all_off && !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX") &&
+        !g->quality && g->tp_world == 1 && !g->streaming &&
+        !g->image_count && total_count >= 512u && total_count < 8192u && total_count <= g->carry_cap;
+    const bool wide = total_count > encoder_chunk || suffix_all;
     if ((!g->valid && !resume_encoder) || !total_count || (wide && total_count > g->carry_cap) ||
         total_count > g->ctx - g->pos || g->imatrix || !ds41_tp_batch_enabled(g))
         return false;
@@ -44149,10 +45211,18 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
     const bool batch_core = batch_attention && !getenv("DS4_METAL_DISABLE_V41_BATCH_CORE");
     const bool batch_hc = batch_attention && batch_moe &&
         !getenv("DS4_METAL_DISABLE_V41_BATCH_HC");
+    /* A medium single-host text sweep can discard complete decoder chunks
+     * without changing the batched attention and MoE partitions. */
+#ifdef DS4_ROCM_BUILD
+    const bool medium_suffix = false;
+#else
+    const bool medium_suffix = total_count >= 4096u && total_count < 8192u &&
+        g->tp_world == 1u && !g->dspark && !g->image_count && encoder_chunk >= 128u;
+#endif
     /* Layer 20 keeps 1 + (n_layer - 21) * 127 rows and replays the 127 before them. */
     const uint32_t suffix_rows = 1u + (DS4_N_LAYER - 20u) * 127u;
-    const bool decoder_suffix = wide && total_count >= suffix_rows &&
-        !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX");
+    const bool decoder_suffix = suffix_all || (wide && total_count >= suffix_rows &&
+        !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX"));
     if ((encoder_only || resume_encoder) && !decoder_suffix) return false;
     uint32_t (*ids)[2][DS4_ENGRAM_COLS] = g->prefill_ids;
     ds4_engram_history next_history = g->history;
@@ -44211,8 +45281,11 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             if (ok) ok = metal_graph_stream_map_layer(m, w, il);
 #endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-            /* Below 2K, unused expert reads outweigh the overlap. */
-            if (ok && total_count >= 2048u) {
+            /* File-ordered selected reads are the default. Whole-layer
+             * prefetch trades unused weight reads for overlap; retain it as
+             * an explicit option for other storage/workload combinations. */
+            if (ok && total_count >= 2048u &&
+                getenv("DS4_CUDA_ENABLE_SSD_PREFETCH") != NULL) {
                 const ds4_gpu_stream_expert_table current = graph_stream_expert_table_make(m,
                     &w->layer[il], il,
                     routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
@@ -44234,27 +45307,47 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
 #endif
         }
         const double t_map = profile ? now_sec() : 0;
+        /* Keep the decoder suffix's established matrix partitions; unlike
+         * the encoder, its shrinking tail is not aligned to large tiles. */
+        const uint32_t chunk = wide && il >= 20u && encoder_chunk > 2048u ? 2048u : encoder_chunk;
         uint32_t first = 0;
         if (ok && decoder_suffix && il >= 20u) {
             if (il == 20u)
                 ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
                     0, total_count, true, batch_hc, batch_attention, cancel, cancel_ud);
-            const uint32_t needed = 1u + (DS4_N_LAYER - 1u - il) * 127u;
-            first = total_count - needed;
+            const uint32_t final_rows = medium_suffix || g->dspark ? 128u : 1u;
+            const uint32_t needed = final_rows + (DS4_N_LAYER - 1u - il) * 127u;
+            first = needed < total_count ? total_count - needed : 0u;
+            if (suffix_all) {
+                /* Skip the plain schedule's chunks before the cut and start
+                 * the cut chunk at a 128-row boundary of the sequence (the
+                 * compressor blocks), keeping 256+ rows: below that, router
+                 * and expert kernels change. Its rows pick kernels as the
+                 * whole chunk would (plan_rows below). */
+                const uint32_t cs = first - first % chunk;
+                const uint32_t ce = total_count - cs < chunk ? total_count : cs + chunk;
+                if (ce - first < 256u) first = ce - cs > 256u ? ce - 256u : cs;
+                const uint32_t over = (initial_start + first) % 128u;
+                first = first - cs >= over ? first - over : cs;
+            }
             /* short sweeps prune whole tiles and warm a complete one, keeping
              * the partitions the plain schedule would have used */
-            const bool short_sweep = total_count < 8192u && !ds41_short_sweep_off();
-            if (short_sweep) first -= first % 2048u;
-            const uint32_t warm = short_sweep ? 128u : 127u;
+            const bool short_sweep = total_count < 8192u && !ds41_short_sweep_off() && !suffix_all;
+            if (short_sweep) first -= first % (medium_suffix ? chunk : 2048u);
+            uint32_t warm = short_sweep ? 128u : 127u;
+            /* rows before the sweep are already in the window ring */
+            if (warm > first) warm = first;
             if (ok && first) ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
                 first - warm, warm, false, batch_hc, batch_attention, cancel, cancel_ud);
         }
-        /* Keep the decoder suffix's established matrix partitions; unlike
-         * the encoder, its shrinking tail is not aligned to large tiles. */
-        const uint32_t chunk = wide && il >= 20u && encoder_chunk > 2048u ? 2048u : encoder_chunk;
-        for (uint32_t off = first; ok && off < total_count; off += chunk) {
+        for (uint32_t off = first; ok && off < total_count;
+             off += suffix_all ? chunk - off % chunk : chunk) {
             if (cancel && cancel(cancel_ud)) { ok = false; break; }
-            const uint32_t count = total_count - off < chunk ? total_count - off : chunk;
+            const uint32_t span = suffix_all ? chunk - off % chunk : chunk;
+            const uint32_t count = total_count - off < span ? total_count - off : span;
+            const uint32_t chunk_rows = total_count - (off - off % chunk) < chunk ?
+                total_count - (off - off % chunk) : chunk;
+            g->plan_rows = suffix_all ? chunk_rows : 0u;
             const uint32_t start = initial_start + off;
             g->pos = start;
             ds41_prefill_row active = {0};
@@ -44383,7 +45476,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                     for (uint32_t t = 0; ok && t < count; t++) {
                         row.heads = g->rows_view[t].heads;
                         row.low = g->rows_view[t].low;
-                        ok = ds41_attention_low(&row, m, l, -1);
+                        ok = ds41_attention_low(&row, m, l, -1, false);
                     }
                     if (ok) ok = ds41_matmul_batch(g->batch.block, m, l->attn_output_b,
                                                    g->batch.low, count, true);
@@ -44462,6 +45555,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                 row.pre = g->rows_view[count - 1u].ffn_split;
             }
         }
+        g->plan_rows = 0;
     }
     if (!ds41_engram_prefetch_join(&engram_prefetch, !ok)) ok = false;
 #ifdef DS4_ROCM_BUILD
@@ -44543,15 +45637,23 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
     if (!g) return false;
     const uint32_t rows = (uint32_t)count;
     const bool prefill_only = prefill_rows == rows && !g->verify_prefix;
+    const bool batch_queue = g->tp_world != 2 &&
+        !getenv("DS4_METAL_DISABLE_V41_BATCH_DECODE_PIPELINE");
     const bool shared_owner = g->tp_world == 2 &&
         !getenv("DS4_METAL_DISABLE_V41_TP_SHARED_OWNER");
     ds41_prefill_row active = {0};
     ds4_engram_history history[DS4_TP_BATCH_MAX_ROWS];
     uint32_t positions[DS4_TP_BATCH_MAX_ROWS];
-    /* Only the leading prefill rows share a session. Keep their disk reads
-     * and hash history distinct until the final row is published. */
-    float (*engram)[2][DS4_ENGRAM_COLS * DS4_ENGRAM_DIM] = prefill_rows > 1 ?
-        malloc(prefill_rows * sizeof(*engram)) : NULL;
+    /* Consecutive prompt or verifier rows may share a session. Keep their
+     * Engram inputs distinct until each table has consumed the whole batch. */
+    uint32_t ids[DS4_TP_BATCH_MAX_ROWS][2][DS4_ENGRAM_COLS];
+    float (*engram)[DS4_ENGRAM_COLS * DS4_ENGRAM_DIM] = prefill_rows > 1 ?
+        malloc(2u * prefill_rows * sizeof(*engram)) : NULL;
+#ifdef __APPLE__
+    const bool batch_read = prefill_rows == rows && !getenv("DS4_METAL_DISABLE_V41_STEP_ENGRAM_BATCH");
+#else
+    const bool batch_read = false;
+#endif
     ds4_gpu_tensor *queries[DS4_TP_BATCH_MAX_ROWS] = {0};
     ds4_gpu_tensor *heads[DS4_TP_BATCH_MAX_ROWS] = {0};
     bool ok = rows <= g->prefill_cap && (prefill_rows <= 1 || engram);
@@ -44560,6 +45662,12 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
         (uint64_t)rows * (width) * sizeof(float))) != NULL;
     DS41_PREFILL_ROWS(DS41_SESSION_VIEW)
 #undef DS41_SESSION_VIEW
+    /* The second Engram table gets its own row buffer, as in single-token
+     * decode.  DS41_SCRATCH sizes this for DS4_TP_BATCH_MAX_ROWS rows; the
+     * prefill-capacity row storage would otherwise double every session's
+     * batch workspace. */
+    const uint64_t engram_row_bytes =
+        (uint64_t)DS4_ENGRAM_COLS * DS4_ENGRAM_DIM * sizeof(float);
     const uint64_t head_bytes = (uint64_t)(DS4_N_HEAD / g->tp_world) * DS4_N_HEAD_DIM * sizeof(float);
     for (int i = 0; ok && i < count; i++) {
         queries[i] = ds4_gpu_tensor_view(g->batch.q, (uint64_t)i * head_bytes, head_bytes);
@@ -44569,24 +45677,29 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
     const float initial_pre[] = {1, 0, 0, 0};
     /* every row's engram rows read concurrently while the first layer is
      * encoded; joined before the layer that uploads them */
-    uint32_t engram_ids[DS4_TP_BATCH_MAX_ROWS][2][DS4_ENGRAM_COLS];
     ds4_engram_prefetch *reads[DS4_TP_BATCH_MAX_ROWS][2] = {{NULL}};
     for (int i = 0; ok && i < count; i++) {
         ds41_gpu_graph *s = graphs[i];
-        uint32_t (*ids)[DS4_ENGRAM_COLS] = engram_ids[i];
         const bool continued = i > 0 && (uint32_t)i < prefill_rows;
         positions[i] = s->pos + (continued ? (uint32_t)i : 0u);
         history[i] = continued ? history[i - 1] : s->history;
-        ok = ds4_engram_hash(&s->engram, &history[i], &tokens[i], NULL, 1, &ids[0][0]);
-        float (*disk_rows)[DS4_ENGRAM_COLS * DS4_ENGRAM_DIM] =
-            engram && (uint32_t)i < prefill_rows ? engram[i] : s->rows;
-        for (unsigned table = 0; ok && table < 2; table++)
-            ok = (reads[i][table] = ds4_engram_read_batch_start(&s->table[table], ids[table], 1,
-                                                                DS4_ENGRAM_COLS, disk_rows[table])) != NULL;
+        ok = ds4_engram_hash(&s->engram, &history[i], &tokens[i], NULL, 1, &ids[i][0][0]);
+        for (unsigned table = 0; ok && !batch_read && table < 2; table++) {
+            float *dst = engram && (uint32_t)i < prefill_rows ?
+                engram[table * prefill_rows + i] : s->rows[table];
+            reads[i][table] = ds4_engram_read_batch_start(&s->table[table], ids[i][table], 1,
+                                                         DS4_ENGRAM_COLS, dst);
+            ok = reads[i][table] != NULL;
+        }
         if (ok) ok = ds4_gpu_tensor_write(g->rows_view[i].pre, 0, initial_pre, sizeof(initial_pre)) &&
             ds41_embed_token(g->rows_view[i].residual, g->rows_view[i].x, model,
                 weights->token_embd, tokens[i]);
     }
+    /* Each table uses the same read-only descriptor throughout these rows.
+     * The batch reader deduplicates row IDs and restores their original order. */
+    for (unsigned table = 0; ok && batch_read && table < 2; table++)
+        ok = (reads[0][table] = ds4_engram_read_batch_start(&g->table[table], ids[0][table], rows,
+            2u * DS4_ENGRAM_COLS, engram[table * rows])) != NULL;
     if (ok) ok = ds4_gpu_tensor_write(g->prefill_tokens, 0, tokens, rows * sizeof(int));
     const uint32_t flush_layers = ds41_decode_flush_layers();
     uint32_t il = 0;
@@ -44600,16 +45713,25 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
             }
             for (int i = 0; ok && i < count; i++) {
                 ds41_gpu_graph *s = graphs[i];
-                ok = ds4_gpu_tensor_write(g->rows_view[i].engram_rows, 0,
-                    engram && (uint32_t)i < prefill_rows ? engram[i][table] : s->rows[table],
+                ds4_gpu_tensor *dst = table == 0 ? g->rows_view[i].engram_rows :
+                                                   g->engram_rows_b;
+                const uint64_t dst_off = table == 0 ? 0 :
+                    (uint64_t)i * engram_row_bytes;
+                ok = ds4_gpu_tensor_write(dst, dst_off,
+                    engram && (uint32_t)i < prefill_rows ? engram[table * prefill_rows + i] : s->rows[table],
                     sizeof(s->rows[table]));
             }
         }
         for (int i = 0; ok && i < count; i++)
             ok = ds41_dspark_capture(graphs[i]->dspark, il, positions[i],
                 g->rows_view[i].residual, 1);
-        if (ok) ok = ds41_before_attention_batch(g, &active, model, l, il, rows) &&
-            ds41_attention_project_batch(g, model, l, rows);
+        if (ok) {
+            ds4_gpu_tensor *saved_engram = active.engram_rows;
+            if (il == 14) active.engram_rows = g->engram_rows_b;
+            ok = ds41_before_attention_batch(g, &active, model, l, il, rows);
+            active.engram_rows = saved_engram;
+            if (ok) ok = ds41_attention_project_batch(g, model, l, rows);
+        }
         /* One session's consecutive rows publish, index and attend as a batch
          * on Metal; the CUDA row batches keep the per-row decode kernels. */
 #ifdef __APPLE__
@@ -44676,10 +45798,9 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
               ds4_gpu_dsv41_quantize(active.residual, DS4_N_EMBD * DS4_N_HC, rows, DS4_V41_BF16)));
         for (int i = 0; ok && i < count; i++)
             ok = ds41_steering_ffn(graphs[i], g->rows_view[i].residual, il, DS4_N_HC);
-        /* The second Engram upload reuses the first one's input storage. The
-         * first flush follows layer 0, which runs while the Engram rows load. */
-        if (ok && il == 13) ok = ds4_gpu_end_commands() && ds4_gpu_begin_commands();
-        else if (ok && g->tp_world != 2 && il + 1u < DS4_N_LAYER && flush_layers &&
+        /* Each Engram table owns its row buffer. Only the TP gates need the layer-13 drain. */
+        if (ok && il == 13 && g->tp_world == 2) ok = ds4_gpu_end_commands() && ds4_gpu_begin_commands();
+        else if (ok && batch_queue && il + 1u < DS4_N_LAYER && flush_layers &&
                  (il == 0 || (il + 1u) % flush_layers == 0))
             ok = ds4_gpu_flush_commands() != 0;
     }
@@ -44775,6 +45896,8 @@ struct ds4_vocab {
     int im_start_id;
     int im_end_id;
     int endoftext_id;
+    bool tiktoken_bpe;
+    char (*reserved_tokens)[32];
     str_i32_table token_to_id;
     str_i32_table merge_rank;
 };
@@ -44799,6 +45922,7 @@ typedef struct {
     /* Lockstep TP drafter: this rank built its DSpark expert halves at open
      * (dspark_split_built); both ranks agreed at bind (dspark_split); repeated
      * state disagreement between the ranks switched it off (dspark_split_off). */
+    bool v41_balanced_route;   /* both ranks mapped every routed expert */
     bool dspark_split_built;
     bool dspark_split;
     bool dspark_split_off;
@@ -44816,6 +45940,7 @@ typedef enum {
 struct ds4_engine {
     char *model_path;
     uint64_t ds41_session_bytes;
+    uint64_t qwen4_session_bytes;
     ds4_model model;
     ds4_model mtp_model;
     ds4_model vision_model;
@@ -44844,6 +45969,53 @@ struct ds4_engine {
     float *directional_steering_dirs;
     float directional_steering_attn_scale;
     float directional_steering_ffn_scale;
+    ds4_steer_bank *steer_bank;
+    ds4_verify_rows_mode verify_rows;
+    ds4_dflash2_model *dflash2;
+    uint32_t *suppress_tokens;
+    size_t n_suppress_tokens;
+    uint8_t *suppress_mask;
+#ifndef DS4_NO_GPU
+    struct {
+        ds4_gpu_tensor *sub_in;
+        ds4_gpu_tensor *sub_out;
+        ds4_gpu_tensor *sub_scale;
+        ds4_gpu_tensor *cast_gate;
+        ds4_gpu_tensor *cast_add;
+        ds4_gpu_tensor *cast_params;
+        ds4_gpu_tensor *stats;
+    } steer_gpu;
+#ifdef DS4_HAS_QWEN4_GPU
+    struct {
+        ds4_gpu_tensor *fc;
+        ds4_gpu_tensor *hidden_norm;
+        ds4_gpu_tensor *final_norm;
+        ds4_gpu_tensor *sel_hp;
+        ds4_gpu_tensor *sel_pred;
+        ds4_gpu_tensor *sel_succ;
+        ds4_gpu_tensor *rope_inv;
+        struct {
+            ds4_gpu_tensor *ln1;
+            ds4_gpu_tensor *ln2;
+            ds4_gpu_tensor *q_norm;
+            ds4_gpu_tensor *k_norm;
+            ds4_gpu_tensor *abase;
+            ds4_gpu_tensor *mbase;
+            ds4_gpu_tensor *akp;
+            ds4_gpu_tensor *mkp;
+            ds4_gpu_tensor *qkv;
+            ds4_gpu_tensor *o;
+            ds4_gpu_tensor *gate;
+            ds4_gpu_tensor *up;
+            ds4_gpu_tensor *down;
+        } layers[DS4_DFLASH2_LAYERS];
+        float *mask_emb;
+        ds4_gpu_tensor *suppress_bits;
+        uint32_t suppress_words;
+        bool loaded;
+    } dfl_gpu;
+#endif
+#endif
     int power_percent;
     uint32_t prefill_chunk;
     uint32_t ssd_streaming_cache_experts;
@@ -44871,6 +46043,7 @@ struct ds4_engine {
     bool ssd_streaming_static_decode_map;
     ds4_distributed_options distributed;
     ds4_engine_tp_state tp;
+    bool v41_full_experts;     /* this rank mapped every V4.1 routed expert */
     bool cuda_tp_expert_split;  /* Resident expert layout, independent of binding. */
     bool metal_ready;
     bool mtp_ready;
@@ -45212,17 +46385,16 @@ static owned_str owned_copy(const char *ptr, uint64_t len) {
 
 /* Look up the merge rank for two adjacent BPE symbols. */
 static int bpe_rank(const ds4_vocab *vocab, const owned_str *a, const owned_str *b) {
-    uint64_t len = a->len + 1 + b->len;
+    const size_t gap = vocab->tiktoken_bpe ? 0u : 1u;
+    uint64_t len = a->len + gap + b->len;
     char stack[512];
     char *buf = len <= sizeof(stack) ? stack : xmalloc((size_t)len);
-
-    memcpy(buf, a->ptr, (size_t)a->len);
-    buf[a->len] = ' ';
-    memcpy(buf + a->len + 1, b->ptr, (size_t)b->len);
-
+    memcpy(buf, a->ptr, a->len);
+    if (gap) buf[a->len] = ' ';
+    memcpy(buf + a->len + gap, b->ptr, b->len);
     int rank = -1;
-    table_get(&vocab->merge_rank, buf, len, &rank);
-
+    table_get(vocab->tiktoken_bpe ? &vocab->token_to_id : &vocab->merge_rank, buf, len, &rank);
+    if (vocab->tiktoken_bpe && rank >= vocab->endoftext_id) rank = -1;
     if (buf != stack) free(buf);
     return rank;
 }
@@ -45231,6 +46403,15 @@ static int bpe_rank(const ds4_vocab *vocab, const owned_str *a, const owned_str 
 static void bpe_emit_piece(const ds4_vocab *vocab, ds4_str raw_piece, token_vec *out) {
     uint64_t encoded_len = 0;
     char *encoded = byte_encode(raw_piece, &encoded_len);
+    if (vocab->tiktoken_bpe) {
+        int id = -1;
+        if (table_get(&vocab->token_to_id, encoded, encoded_len, &id) &&
+            id >= 0 && id < vocab->endoftext_id) {
+            token_vec_push(out, id);
+            free(encoded);
+            return;
+        }
+    }
 
     int n_sym = 0;
     int cap_sym = 32;
@@ -45908,9 +47089,20 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
     vocab->token = xcalloc((size_t)vocab->n_vocab, sizeof(vocab->token[0]));
     table_init(&vocab->token_to_id, tokens.len);
 
+    ds4_str pre = {0};
+    vocab->tiktoken_bpe = model_get_string(model, "tokenizer.ggml.pre", &pre) && ds4_streq(pre, "qwen4");
+    /* The compatibility GGUF spells Qwen's unnamed reserved IDs [PADnnn]. */
+    const int first_reserved = vocab->n_vocab - 276;
     ds4_cursor c = cursor_at(model, tokens.data_pos);
     for (int i = 0; i < vocab->n_vocab; i++) {
         if (!cursor_string(&c, &vocab->token[i])) ds4_die(c.error);
+        if (vocab->tiktoken_bpe && i >= first_reserved && vocab->token[i].len >= 4 &&
+            !memcmp(vocab->token[i].ptr, "[PAD", 4)) {
+            if (!vocab->reserved_tokens) vocab->reserved_tokens = xcalloc(276, sizeof(*vocab->reserved_tokens));
+            char *label = vocab->reserved_tokens[i - first_reserved];
+            int n = snprintf(label, sizeof(*vocab->reserved_tokens), "<|reserved_token_%d|>", i);
+            vocab->token[i] = (ds4_str){label, (size_t)n};
+        }
         table_put(&vocab->token_to_id, vocab->token[i], i);
     }
 
@@ -46001,6 +47193,7 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
 
 static void vocab_free(ds4_vocab *vocab) {
     free(vocab->token);
+    free(vocab->reserved_tokens);
     table_free(&vocab->token_to_id);
     table_free(&vocab->merge_rank);
     memset(vocab, 0, sizeof(*vocab));
@@ -46029,6 +47222,7 @@ const char *ds4_glm_reasoning_effort_text(ds4_think_mode mode) {
 
 const char *ds4_deepseek41_reasoning_effort_text(ds4_think_mode mode) {
     int level = ds4_think_mode_level(mode);
+    if (mode == DS4_THINK_LOW) level = 50;
     if (mode == DS4_THINK_HIGH) level = 75;
     if (mode == DS4_THINK_MAX) level = 100;
     if (level <= 0) return NULL;
@@ -46083,6 +47277,10 @@ static void qwen4_chat_close(const ds4_vocab *vocab, token_vec *out) {
 static void qwen4_chat_assistant_prefix(const ds4_vocab *vocab, ds4_think_mode think_mode, token_vec *out) {
     qwen4_chat_open(vocab, "assistant", out);
     token_vec_push(out, vocab->think_start_id);
+    if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B) {
+        if (!ds4_think_mode_enabled(think_mode)) token_vec_push(out, vocab->think_end_id);
+        return;
+    }
     if (ds4_think_mode_enabled(think_mode)) {
         bpe_tokenize_text(vocab, "\n", out);
     } else {
@@ -46094,6 +47292,17 @@ static void qwen4_chat_assistant_prefix(const ds4_vocab *vocab, ds4_think_mode t
 
 static void qwen4_chat_system(const ds4_vocab *vocab, const char *system, ds4_think_mode think_mode, token_vec *out) {
     const char *instruction = ds4_qwen4_reasoning_effort_text(think_mode);
+    if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B) {
+        qwen4_chat_open(vocab, "system", out);
+        bpe_tokenize_text(vocab, instruction, out);
+        qwen4_chat_close(vocab, out);
+        if (system) {
+            qwen4_chat_open(vocab, "system", out);
+            bpe_tokenize_text(vocab, system, out);
+            qwen4_chat_close(vocab, out);
+        }
+        return;
+    }
     const bool have_system = system && system[0];
     if (!instruction && !have_system) return;
     qwen4_chat_open(vocab, "system", out);
@@ -46236,6 +47445,7 @@ static void tokenize_rendered_chat_vocab(const ds4_vocab *vocab, const char *tex
 }
 
 void ds4_tokenize_rendered_chat(ds4_engine *e, const char *text, ds4_tokens *out) {
+    if (!e || !out) return;
     tokenize_rendered_chat_vocab(&e->vocab, text, out);
 }
 
@@ -46257,7 +47467,8 @@ void ds4_chat_append_max_effort_prefix(ds4_engine *e, ds4_tokens *tokens) {
 }
 
 void ds4_chat_append_think_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_mode mode) {
-    chat_push_think_prefix(&e->vocab, mode, tokens);
+    if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B) qwen4_chat_system(&e->vocab, NULL, mode, tokens);
+    else chat_push_think_prefix(&e->vocab, mode, tokens);
 }
 
 static void ds41_chat_system_marker(const ds4_vocab *vocab, ds4_tokens *tokens) {
@@ -46309,7 +47520,11 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
     if (!content) content = "";
 
     if (ds4_model_is_qwen4()) {
-        if (!strcmp(role, "tool") || !strcmp(role, "function")) {
+        if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B && (!strcmp(role, "tool") || !strcmp(role, "function"))) {
+            qwen4_chat_open(vocab, "tool", tokens);
+            bpe_tokenize_text(vocab, content, tokens);
+            bpe_tokenize_text(vocab, "\n", tokens);
+        } else if (!strcmp(role, "tool") || !strcmp(role, "function")) {
             qwen4_chat_open(vocab, "user", tokens);
             bpe_tokenize_text(vocab, "<tool_response>\n", tokens);
             bpe_tokenize_tool_response_text(vocab, content, tokens);
@@ -46779,7 +47994,7 @@ static bool sample_build_probabilities(
     float heap_sum = 0.0f;
     for (uint32_t i = 0; i < n_vocab; i++) {
         const float v = logits[i];
-        if (!isfinite(v)) continue;
+        if (!isfinite(v) || v <= -1.0e31f) continue;
         const float raw = expf((v - max_logit) / temperature);
         full_sum += raw;
         sample_candidate cand = {.id = (int)i, .logit = v, .prob = raw};
@@ -46943,7 +48158,7 @@ static bool sample_fast_top_p(
 
     for (uint32_t i = 0; i < n_vocab; i++) {
         const float v = logits[i];
-        if (!isfinite(v)) continue;
+        if (!isfinite(v) || v <= -1.0e31f) continue;
         const float p = expf((v - max_logit) / temperature);
         sum += p;
         sample_candidate cand = {.id = (int)i, .logit = v, .prob = p};
@@ -47020,7 +48235,7 @@ static int sample_full_vocab(
     uint32_t finite = 0;
     for (uint32_t i = 0; i < n_vocab; i++) {
         const float v = logits[i];
-        if (!isfinite(v)) continue;
+        if (!isfinite(v) || v <= -1.0e31f) continue;
         finite++;
         if (v > max_logit) {
             max_logit = v;
@@ -47200,7 +48415,7 @@ static int sample_top_p_min_p(
     int n = 0;
     for (uint32_t i = 0; i < n_vocab; i++) {
         float v = logits[i];
-        if (!isfinite(v)) continue;
+        if (!isfinite(v) || v <= -1.0e31f) continue;
         if (n == top_k && v <= vals[n - 1]) continue;
         int j = n < top_k ? n++ : n - 1;
         while (j > 0 && vals[j - 1] < v) {
@@ -48562,9 +49777,30 @@ static uint32_t glm_graph_limit_indexed_prefill_chunk(
     const uint32_t dense_limit = glm_graph_dense_compact_attention_limit(g);
     if (pos < dense_limit) {
         const uint32_t bridge = dense_limit - pos;
+#ifdef __APPLE__
+        /* The compact graph slices attention at the dense frontier inside
+         * each layer. Keep both sides on full-size matrix tiles and read each
+         * IQ2 layer once instead of sweeping all the weights twice. */
+        if (chunk > bridge && bridge % 256u == 0 && (chunk - bridge) % 256u == 0 &&
+            g && !g->glm53 && g->generic_routed_moe && g->ssd_streaming &&
+            !g->full_kv_cache && !g->quality && !g->imatrix && g->tp_world < 2 &&
+            g->layer_start == 0 && g->layer_count == glm_graph_normal_layer_count() &&
+            glm_graph_indexed_prefill_batch_available(g) &&
+            !getenv("DS4_METAL_DISABLE_GLM_MIXED_PREFILL")) return chunk;
+#endif
         if (bridge != 0 && chunk > bridge) chunk = bridge;
     }
     return chunk;
+}
+
+/* A legacy GLM verifier needs both target rows in one attention regime.
+ * At the dense/indexed seam the chunker admits only one row, so use the
+ * ordinary target step and seed the next draft there. GLM 5.3 has its own
+ * mixed-attention verification path and does not need this bridge. */
+static bool glm_graph_mtp_needs_boundary_step(
+        const ds4_glm_gpu_graph *g, uint32_t pos) {
+    return !g->glm53 &&
+           glm_graph_limit_indexed_prefill_chunk(g, pos, 2u) < 2u;
 }
 
 static uint32_t glm_graph_indexed_prefill_chunk_tokens(
@@ -53907,7 +55143,7 @@ static bool glm_graph_mtp_step(
         uint32_t           pos,
         uint32_t           min_pos,
         int               *draft_out) {
-    if (!g || !model || !weights || !draft_out) return false;
+    if (!g || !model || !weights) return false;
     if (DS4_N_NEXTN_PREDICT == 0) return false;
     const uint32_t cache_cap = glm_graph_mtp_cache_cap(g);
     if (pos >= cache_cap || min_pos > pos) {
@@ -54109,6 +55345,9 @@ static bool glm_graph_mtp_step(
                                                      DS4_N_KV_LORA,
                                                      DS4_N_ROT,
                                                      glm_graph_compact_cache_is_f16()) != 0;
+    /* A catch-up call only publishes the KV row. The next real draft
+     * consumes that cache after the accepted target hidden state is loaded. */
+    if (!draft_out) goto finish;
     DS4_GLM_MTP_STAGE("qk_low");
     if (ok) ok = ds4_gpu_glm_qk_lowrank_typed_tensor(g->qk_low,
                                                      g->q,
@@ -54285,10 +55524,11 @@ static bool glm_graph_mtp_step(
                                       DS4_N_EMBD,
                                       DS4_N_VOCAB,
                                       g->output_norm);
+finish:
     DS4_GLM_MTP_STAGE("end");
     if (ok) ok = ds4_gpu_end_commands() != 0;
     else (void)ds4_gpu_synchronize();
-    if (ok) {
+    if (ok && draft_out) {
         ok = ds4_gpu_tensor_read(g->logits,
                                  0,
                                  g->mtp_logits_host,
@@ -54302,6 +55542,7 @@ static bool glm_graph_mtp_step(
         return false;
     }
 #undef DS4_GLM_MTP_STAGE
+    if (!draft_out) return true;
     int best = 0;
     float best_v = g->mtp_logits_host[0];
     for (uint32_t i = 1; i < DS4_N_VOCAB; i++) {
@@ -56041,6 +57282,9 @@ static bool glm_graph_forward_indexed_tokens(
         n_rows :
         (g->glm53 ? glm53_graph_indexer_selected_limit() : indexer_top_k);
     const bool use_causal_range_select = n_rows <= dense_limit;
+    /* The dense attention slice consumes the implicit causal range. */
+    const uint32_t first_scored = !g->glm53 && !use_causal_range_select && pos0 < dense_limit ?
+        dense_limit - pos0 : 0u;
     const bool trace = glm_graph_indexed_prefill_trace_enabled();
     const bool trace_all = trace && glm_graph_indexed_prefill_trace_all();
     const double trace_slow_ms = trace ?
@@ -56713,7 +57957,7 @@ static bool glm_graph_forward_indexed_tokens(
                 } else if (use_scalar_indexer) {
                     const float indexer_scale =
                         1.0f / sqrtf((float)(DS4_N_INDEXER_HEAD_DIM * DS4_N_INDEXER_HEAD));
-                    for (uint32_t t = 0; ok && t < n_tokens; t++) {
+                    for (uint32_t t = first_scored; ok && t < n_tokens; t++) {
                         const uint32_t visible = pos0 + t + 1u;
                         ds4_gpu_tensor *indexer_q_view =
                             glm_graph_tensor_row_view_strided(
@@ -56789,7 +58033,7 @@ static bool glm_graph_forward_indexed_tokens(
                     ds4_gpu_tensor *selected_base = g->glm53 ?
                         g->batch_indexer_pool_selected :
                         g->batch_indexer_selected;
-                    for (uint32_t t0 = 0; ok && t0 < n_tokens; ) {
+                    for (uint32_t t0 = first_scored; ok && t0 < n_tokens; ) {
                         uint32_t slice = n_tokens - t0;
                         if (slice > score_cap) slice = score_cap;
                         if (slice == 0) {
@@ -57043,7 +58287,12 @@ static bool glm_graph_forward_indexed_tokens(
                                 selected_view,
                                 slice,
                                 last_indexer_selected_count,
+#ifdef __APPLE__
+                                /* Only the live legacy rows need their RoPE rotation. */
+                                g->glm53 ? g->compact_cache_cap : n_rows,
+#else
                                 g->compact_cache_cap,
+#endif
                                 glm_graph_compact_cache_is_f16(),
                                 DS4_N_HEAD,
                                 DS4_N_KV_LORA,
@@ -58771,6 +60020,25 @@ static bool glm_graph_forward_token(
                  * rest of the layer stays finite (timing-only). */
                 ok = ds4_gpu_tensor_fill_f32(g->heads, 0.0f,
                                              (uint64_t)g->heads_dim) != 0;
+#ifdef __APPLE__
+            } else if (ok && g->glm53 && g->tp_world != 2 && DS4_N_ROT == 0 &&
+                       DS4_N_KV_LORA == 512u && DS4_N_HEAD <= 64u &&
+                       l->attn_v_b->type == DS4_TENSOR_Q8_0 && glm_graph_compact_cache_is_f16() &&
+                       last_indexer_selected_count >= 128u &&
+                       (uint64_t)last_indexer_selected_count * DS4_N_HEAD * sizeof(float) <=
+                           ds4_gpu_tensor_bytes(g->attn_partial_lora) &&
+                       !getenv("DS4_METAL_DISABLE_GLM53_DSA_EXACT")) {
+                /* The score stage finishes reading qk_low before the value
+                 * accumulation reuses it. The split-attention scratch holds
+                 * the scores and denominators for the same selected rows. */
+                ok = ds4_gpu_glm_attention_indexed_decode_exact_typed_tensor(
+                    g->heads, g->attn_partial_lora, g->qk_low, g->attn_partial_ms,
+                    g->qk_low, g->layer_kv_lora_cache[il], model->map, model->size,
+                    l->attn_v_b->abs_offset, l->attn_v_b->type, last_indexer_selected,
+                    last_indexer_selected_count, g->compact_cache_cap, true,
+                    DS4_N_HEAD, DS4_N_KV_LORA, (uint32_t)g->q_nope, DS4_N_ROT,
+                    DS4_N_VALUE_MLA) != 0;
+#endif
             } else if (ok && glm_graph_indexed_decode_split_group8_available(last_indexer_selected_count)) {
                 const uint32_t split_block_rows =
                     glm_graph_indexed_decode_split_block_rows_for(last_indexer_selected_count);
@@ -59938,31 +61206,60 @@ static void qwen4_ple_step(int token, int *prev, uint32_t *rows);
 
 static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
     const ds4_tensor *t = m->ngram_tensor;
+    const uint32_t bytes = t ? qwen4_ngram_row_bytes(t->type, t->dim[0]) : 0u;
     if (!t || m->ngram_fd < 0 || !out || row >= t->dim[1] ||
-        t->type != DS4_TENSOR_BF16 || !t->dim[0] || t->dim[0] > 160) {
+        !qwen4_ngram_type_ok(t->type, t->dim[0]) || bytes == 0u || bytes > 320u) {
         errno = EINVAL;
         return false;
     }
-    uint8_t raw[320];
-    const uint32_t bytes = (uint32_t)t->dim[0] * 2u;
-    const uint64_t offset = t->abs_offset + (uint64_t)row * bytes;
-    uint32_t done = 0;
-    while (done < bytes) {
-        ssize_t n = pread(m->ngram_fd, raw + done, bytes - done, (off_t)(offset + done));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0 || (size_t)n > bytes - done) {
-            if (!n) errno = EIO;
-            return false;
+    uint8_t disk[320];
+    const uint64_t row_offset = (uint64_t)row * bytes;
+    const uint8_t *raw = disk;
+    if (m->ngram_memory) {
+        raw = m->ngram_memory + row_offset;
+    } else {
+        const uint64_t offset = m->ngram_file_offset + row_offset;
+        uint32_t done = 0;
+        while (done < bytes) {
+            ssize_t n = pread(m->ngram_fd, disk + done, bytes - done, (off_t)(offset + done));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { if (!n) errno = EIO; return false; }
+            done += (uint32_t)n;
         }
-        done += (uint32_t)n;
     }
-    for (size_t i = 0; i < t->dim[0]; i++) {
-        uint32_t bits = ((uint32_t)raw[2*i] | ((uint32_t)raw[2*i+1] << 8)) << 16;
-        if ((bits & 0x7f800000u) == 0x7f800000u) {
-            errno = EDOM;
-            return false;
+    if (t->type == DS4_TENSOR_BF16) {
+        for (size_t i = 0; i < t->dim[0]; i++) {
+            uint32_t bits = ((uint32_t)raw[2*i] | ((uint32_t)raw[2*i+1] << 8)) << 16;
+            if ((bits & 0x7f800000u) == 0x7f800000u) {
+                errno = EDOM;
+                return false;
+            }
+            memcpy(out + i, &bits, sizeof(bits));
         }
-        memcpy(out + i, &bits, sizeof(bits));
+    } else if (t->type == DS4_TENSOR_Q8_0) {
+        const size_t blocks = (size_t)(t->dim[0] / 32u);
+        for (size_t b = 0; b < blocks; b++) {
+            const uint8_t *blk = raw + b * 34u;
+            uint16_t dh;
+            memcpy(&dh, blk, sizeof(dh));
+            const float d = f16_to_f32(dh);
+            if (!isfinite(d)) { errno = EDOM; return false; }
+            const int8_t *qs = (const int8_t *)(blk + 2u);
+            for (size_t j = 0; j < 32u; j++) out[b * 32u + j] = d * (float)qs[j];
+        }
+    } else {
+        const size_t blocks = (size_t)(t->dim[0] / 32u);
+        for (size_t b = 0; b < blocks; b++) {
+            const uint8_t *blk = raw + b * 18u;
+            uint16_t dh;
+            memcpy(&dh, blk, sizeof(dh));
+            const float d = f16_to_f32(dh);
+            if (!isfinite(d)) { errno = EDOM; return false; }
+            for (size_t j = 0; j < 16u; j++) {
+                out[b * 32u + j] = d * ((float)(blk[2u + j] & 0x0fu) - 8.0f);
+                out[b * 32u + 16u + j] = d * ((float)(blk[2u + j] >> 4) - 8.0f);
+            }
+        }
     }
     return true;
 }
@@ -60021,6 +61318,11 @@ static bool qwen4_ngram_read(const ds4_model *m, const uint32_t *rows, size_t co
     }
     for (size_t i = 0; i < count; i++) {
         if (rows[i] >= m->ngram_tensor->dim[1]) { errno = EINVAL; return false; }
+    }
+    if (m->ngram_memory) {
+        for (size_t i = 0; i < count; i++)
+            if (!qwen4_ngram_row(m, rows[i], out + i * m->ngram_tensor->dim[0])) return false;
+        return true;
     }
 #ifdef __APPLE__
     if (count < 2) return count == 0 || qwen4_ngram_row(m, rows[0], out);
@@ -60164,6 +61466,125 @@ static const ds4_vision_span *qwen4_fake_spans(size_t *count) {
     X(moe_lists) X(moe_counts) X(sh_gate) X(sh_up) X(sh_mid) X(sh_out) \
     X(hc_u) X(hc_lo_act)
 
+typedef struct ds4_dflash2_gpu_state {
+    ds4_gpu_tensor *tap_buf;
+    ds4_gpu_tensor *rk[DS4_DFLASH2_LAYERS];
+    ds4_gpu_tensor *rv[DS4_DFLASH2_LAYERS];
+    ds4_gpu_tensor *yfc;
+    ds4_gpu_tensor *ctx_h;
+    ds4_gpu_tensor *kv_tmp;
+    ds4_gpu_tensor *h;
+    ds4_gpu_tensor *x1;
+    ds4_gpu_tensor *xin;
+    ds4_gpu_tensor *dyn;
+    ds4_gpu_tensor *qkv;
+    ds4_gpu_tensor *q;
+    ds4_gpu_tensor *kb;
+    ds4_gpu_tensor *vb;
+    ds4_gpu_tensor *att;
+    ds4_gpu_tensor *apart;
+    ds4_gpu_tensor *proj;
+    ds4_gpu_tensor *act;
+    ds4_gpu_tensor *hf;
+    ds4_gpu_tensor *hp;
+    ds4_gpu_tensor *part_vals;
+    ds4_gpu_tensor *part_ids;
+    ds4_gpu_tensor *top_vals;
+    ds4_gpu_tensor *top_ids;
+    ds4_gpu_tensor *out_toks;
+    uint32_t kv_pos;
+} ds4_dflash2_gpu_state;
+
+static void ds4_dflash2_gpu_state_free(ds4_dflash2_gpu_state *st) {
+    if (!st) return;
+    ds4_gpu_tensor_free(st->tap_buf);
+    for (uint32_t l = 0; l < DS4_DFLASH2_LAYERS; l++) {
+        ds4_gpu_tensor_free(st->rk[l]);
+        ds4_gpu_tensor_free(st->rv[l]);
+    }
+    ds4_gpu_tensor *s[] = {
+        st->yfc, st->ctx_h, st->kv_tmp, st->h, st->x1, st->xin, st->dyn,
+        st->qkv, st->q, st->kb, st->vb, st->att, st->apart, st->proj, st->act,
+        st->hf, st->hp, st->part_vals, st->part_ids, st->top_vals, st->top_ids,
+        st->out_toks,
+    };
+    for (size_t i = 0; i < sizeof(s) / sizeof(s[0]); i++) ds4_gpu_tensor_free(s[i]);
+    free(st);
+}
+
+static ds4_gpu_tensor *qwen4_graph_alloc_f32(uint64_t n);
+
+static ds4_dflash2_gpu_state *ds4_dflash2_gpu_state_alloc(const ds4_dflash2_model *m) {
+    if (!m) return NULL;
+    ds4_dflash2_gpu_state *st = xcalloc(1u, sizeof(*st));
+    const uint64_t B = m->cfg.block_size;
+    const uint64_t ND = m->cfg.n_draft;
+    const uint64_t H = m->cfg.hidden_size;
+    const uint64_t I = m->cfg.intermediate_size;
+    const uint64_t NH = m->cfg.num_heads;
+    const uint64_t NKV = m->cfg.num_kv_heads;
+    const uint64_t HD = m->cfg.head_dim;
+    const uint64_t WIN = m->cfg.sliding_window;
+    const uint64_t Qdim = NH * HD;
+    const uint64_t KVdim = NKV * HD;
+    const uint64_t QKVdim = Qdim + 2u * KVdim;
+    const uint64_t DYN = m->cfg.conv_dyn;
+    const uint64_t RK = m->cfg.selector_rank;
+    const uint64_t TK = m->cfg.selector_top_k;
+    const uint64_t ng = 1020u;
+    if (TK == 0u || TK > DS4_DFLASH2_MAX_TOPK) {
+        free(st);
+        return NULL;
+    }
+
+    st->tap_buf = ds4_gpu_tensor_alloc((uint64_t)DS4_DFLASH2_WIN * 5u * H * 2u);
+    bool ok = st->tap_buf != NULL;
+    if (st->tap_buf) ds4_gpu_tensor_fill_f32(st->tap_buf, 0.0f, ((uint64_t)DS4_DFLASH2_WIN * 5u * H) / 2u);
+    for (uint32_t l = 0; l < DS4_DFLASH2_LAYERS && ok; l++) {
+        const uint64_t ring_bytes = NKV * WIN * HD * 2u;
+        st->rk[l] = ds4_gpu_tensor_alloc(ring_bytes);
+        st->rv[l] = ds4_gpu_tensor_alloc(ring_bytes);
+        ok = st->rk[l] && st->rv[l];
+        if (ok) {
+            ds4_gpu_tensor_fill_f32(st->rk[l], 0.0f, ring_bytes / sizeof(float));
+            ds4_gpu_tensor_fill_f32(st->rv[l], 0.0f, ring_bytes / sizeof(float));
+        }
+    }
+    if (ok) {
+        st->yfc = qwen4_graph_alloc_f32(B * H);
+        st->ctx_h = qwen4_graph_alloc_f32(B * H);
+        st->kv_tmp = qwen4_graph_alloc_f32(B * 2u * KVdim);
+        st->h = qwen4_graph_alloc_f32(B * H);
+        st->x1 = qwen4_graph_alloc_f32(B * H);
+        st->xin = qwen4_graph_alloc_f32(B * H);
+        st->dyn = qwen4_graph_alloc_f32(B * DYN);
+        st->qkv = qwen4_graph_alloc_f32(B * QKVdim);
+        st->q = qwen4_graph_alloc_f32(B * Qdim);
+        st->kb = qwen4_graph_alloc_f32(B * KVdim);
+        st->vb = qwen4_graph_alloc_f32(B * KVdim);
+        st->att = qwen4_graph_alloc_f32(B * Qdim);
+        st->apart = qwen4_graph_alloc_f32(33ull * NH * B * 132ull);
+        st->proj = qwen4_graph_alloc_f32(B * H);
+        st->act = qwen4_graph_alloc_f32(B * I);
+        st->hf = qwen4_graph_alloc_f32(B * H);
+        st->hp = qwen4_graph_alloc_f32(B * RK);
+        st->part_vals = qwen4_graph_alloc_f32(ND * ng * TK);
+        st->part_ids = ds4_gpu_tensor_alloc(ND * ng * TK * sizeof(int32_t));
+        st->top_vals = qwen4_graph_alloc_f32(ND * TK);
+        st->top_ids = ds4_gpu_tensor_alloc(ND * TK * sizeof(int32_t));
+        st->out_toks = ds4_gpu_tensor_alloc(ND * sizeof(int32_t));
+        ok = st->yfc && st->ctx_h && st->kv_tmp && st->h && st->x1 && st->xin &&
+             st->dyn && st->qkv && st->q && st->kb && st->vb && st->att && st->apart &&
+             st->proj && st->act && st->hf && st->hp && st->part_vals && st->part_ids &&
+             st->top_vals && st->top_ids && st->out_toks;
+    }
+    if (!ok) {
+        ds4_dflash2_gpu_state_free(st);
+        return NULL;
+    }
+    return st;
+}
+
 typedef struct ds4_qwen4_gpu_graph {
     uint32_t ctx_cap;
     uint32_t pos;
@@ -60171,6 +61592,7 @@ typedef struct ds4_qwen4_gpu_graph {
     uint32_t k_blocks;
     uint32_t n_block_cap;
     uint32_t sel_stride;
+    bool ssd_streaming;
     /* false when the scratch above is borrowed from the engine's arena */
     bool owns_scratch;
     ds4_gpu_tensor *R, *xn, *lo, *inj, *mixed, *blk;
@@ -60198,6 +61620,12 @@ typedef struct ds4_qwen4_gpu_graph {
     /* MTP: staged predictor input, its residual, and the recurrent-state
      * snapshot that verify rollback restores */
     ds4_gpu_tensor *mtp_e, *mtp_cat, *mtp_proj, *mtp_R, *mtp_argmax, *mtp_argmax_tmp;
+    /* Last committed trunk stream: the next token supplies its predictor
+     * embedding. Keep one row across append, sampling and payload restore. */
+    ds4_gpu_tensor *mtp_tail_R, *snap_tail_R, *snap2_tail_R, *snap0_tail_R;
+    uint32_t mtp_tail_pos;
+    int mtp_tail_next_token;
+    bool mtp_tail_valid, mtp_tail_cached;
     /* MTP draft head over a ranked vocabulary subset: gathered Q8 rows, their
      * token ids, and whether the lazy load was attempted */
     ds4_gpu_tensor *draft_head;
@@ -60230,7 +61658,7 @@ typedef struct ds4_qwen4_gpu_graph {
     uint32_t snap0_pos;
     int32_t snap0_mrope_delta;
     bool snap0_valid;
-    uint32_t mtp_pos;
+    uint32_t mtp_pos;        /* initialized predictor prefix, including cold rows */
     uint32_t n_logit_rows;
     bool snap_after_first;   /* set by the caller for a 2-token verify: snapshot the state after row 0 */
     bool snap_after_second;  /* 3-token verify: also snapshot the state after row 1 */
@@ -60243,14 +61671,36 @@ typedef struct ds4_qwen4_gpu_graph {
     int32_t mrope_delta;
     int32_t snap_mrope_delta;
     const ds4_vision_span *vis_spans;
-    uint32_t mtp_last_rows;  /* rows of the last predictor pass resident in mtp_R */
+    uint32_t mtp_last_rows;  /* final predictor output is mtp_R[mtp_last_rows - 1]; zero means none */
     size_t vis_span_count;
     float *host_row;
     float *host_logits;
     ds4_gpu_tensor *steer_dirs;
     float steer_attn_scale;
     float steer_ffn_scale;
+    const ds4_steer_bank *steer_bank;
+    const ds4_gpu_tensor *steer_sub_in;
+    const ds4_gpu_tensor *steer_sub_out;
+    const ds4_gpu_tensor *steer_sub_scale;
+    const ds4_gpu_tensor *steer_cast_gate;
+    const ds4_gpu_tensor *steer_cast_add;
+    const ds4_gpu_tensor *steer_cast_params;
+    ds4_gpu_tensor *steer_stats;
     bool dump_prompt_rows;
+    const ds4_dflash2_model *dfl_model;
+    const ds4_engine *dfl_engine;
+    ds4_dflash2_gpu_state *dfl_state;
+    bool dfl_verify_ro;
+    bool dfl_capture_explicit;
+    uint32_t dfl_capture_skip;
+    uint32_t dfl_capture_count;
+    ds4_gpu_tensor *dfl_ver_ple_normed;
+    ds4_gpu_tensor *dfl_argmax_ids;
+    ds4_gpu_tensor *dfl_argmax_scratch;
+    ds4_gpu_tensor *dfl_ver_raw_qkv[DS4_MAX_LAYER];
+    ds4_gpu_tensor *dfl_ver_qkv[DS4_MAX_LAYER];
+    ds4_gpu_tensor *dfl_ver_ga[DS4_MAX_LAYER];
+    ds4_gpu_tensor *dfl_ver_gb[DS4_MAX_LAYER];
 } ds4_qwen4_gpu_graph;
 
 static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
@@ -60260,7 +61710,7 @@ static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
 
 /* expert types the tiled prefill GEMM stages (kernel_qwen4_moe_mm_*) */
 static bool qwen4_expert_type_has_mm(uint32_t type) {
-    return type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_MXFP4 || type == DS4_TENSOR_Q4_K ||
+    return type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_MXFP4 || type == DS4_TENSOR_Q4_K ||
            type == DS4_TENSOR_Q2_K || type == DS4_TENSOR_IQ2_XXS;
 }
 
@@ -60278,8 +61728,8 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         fprintf(stderr, "ds4: Qwen3.8 GPU graph needs Q8_0/Q4_0/F16/BF16/F32 dense weights\n");
         return false;
     }
-    if (!w->ple_embd || w->ple_embd->type != DS4_TENSOR_BF16) {
-        fprintf(stderr, "ds4: Qwen3.8 requires original BF16 n-grams in the model GGUF\n");
+    if (!w->ple_embd || !qwen4_ngram_type_ok(w->ple_embd->type, w->ple_embd->dim[0])) {
+        fprintf(stderr, "ds4: Qwen3.8 requires BF16, Q8_0, or Q4_0 n-grams in the model GGUF\n");
         return false;
     }
     if (DS4_N_NEXTN_PREDICT != 0) {
@@ -60287,7 +61737,7 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         const bool head_ok = l->nextn_hc_head_down && l->nextn_hc_head_up &&
             qwen4_graph_dense_ok(l->nextn_hc_head_down) &&
             (l->nextn_hc_head_up->type == DS4_TENSOR_F16 || l->nextn_hc_head_up->type == DS4_TENSOR_F32 ||
-             l->nextn_hc_head_up->type == DS4_TENSOR_Q8_0);
+             l->nextn_hc_head_up->type == DS4_TENSOR_Q8_0 || l->nextn_hc_head_up->type == DS4_TENSOR_BF16);
         if (!qwen4_graph_dense_ok(l->nextn_eh_proj) || !head_ok) {
             fprintf(stderr, "ds4: Qwen3.8 GPU graph: unsupported nextn weight types\n");
             return false;
@@ -60297,13 +61747,13 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         const ds4_layer_weights *l = &w->layer[il];
         const ds4_tensor *hc[4] = { l->hc_attn_up, l->hc_attn_inject, l->hc_ffn_up, l->hc_ffn_inject };
         for (int i = 0; i < 4; i++) {
-            if (hc[i]->type != DS4_TENSOR_F16 && hc[i]->type != DS4_TENSOR_F32 && hc[i]->type != DS4_TENSOR_Q8_0) {
-                fprintf(stderr, "ds4: Qwen3.8 GPU graph needs F16/F32/Q8_0 hc up/inject weights (layer %u)\n", il);
+            if (hc[i]->type != DS4_TENSOR_F16 && hc[i]->type != DS4_TENSOR_F32 && hc[i]->type != DS4_TENSOR_Q8_0 && hc[i]->type != DS4_TENSOR_BF16) {
+                fprintf(stderr, "ds4: Qwen3.8 GPU graph needs BF16/F16/F32/Q8_0 hc up/inject weights (layer %u)\n", il);
                 return false;
             }
         }
-        if (l->ple_conv && l->ple_conv->type != DS4_TENSOR_F32 && l->ple_conv->type != DS4_TENSOR_F16) {
-            fprintf(stderr, "ds4: Qwen3.8 GPU graph needs F32/F16 PLE conv taps\n");
+        if (l->ple_conv && l->ple_conv->type != DS4_TENSOR_F32 && l->ple_conv->type != DS4_TENSOR_F16 && l->ple_conv->type != DS4_TENSOR_BF16) {
+            fprintf(stderr, "ds4: Qwen3.8 GPU graph needs BF16/F32/F16 PLE conv taps\n");
             return false;
         }
         if (!qwen4_graph_dense_ok(l->hc_attn_down) || !qwen4_graph_dense_ok(l->hc_ffn_down)) {
@@ -60337,10 +61787,15 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
 
 static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
     if (!g) return;
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    /* Replays retain the addresses of the session's recurrent state. */
+    ds4_gpu_decode_graphs_invalidate();
+#endif
     ds4_gpu_tensor **all[] = {
         &g->ple_hist, &g->logits,
-        &g->mtp_e, &g->mtp_cat, &g->mtp_proj, &g->mtp_R, &g->mtp_argmax, &g->mtp_argmax_tmp,
-        &g->snap_ple_hist, &g->snap2_ple_hist, &g->snap0_ple_hist, &g->pos3,
+        &g->mtp_e, &g->mtp_cat, &g->mtp_proj, &g->mtp_R, &g->mtp_argmax, &g->mtp_argmax_tmp, &g->mtp_tail_R,
+        &g->snap_ple_hist, &g->snap2_ple_hist, &g->snap0_ple_hist,
+        &g->snap_tail_R, &g->snap2_tail_R, &g->snap0_tail_R, &g->pos3,
         &g->draft_head, &g->steer_dirs,
     };
     if (g->owns_scratch) {
@@ -60384,7 +61839,15 @@ static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
         ds4_gpu_tensor_free(g->snap2_lin_hist[il]);
         ds4_gpu_tensor_free(g->snap0_lin_state[il]);
         ds4_gpu_tensor_free(g->snap0_lin_hist[il]);
+        ds4_gpu_tensor_free(g->dfl_ver_raw_qkv[il]);
+        ds4_gpu_tensor_free(g->dfl_ver_qkv[il]);
+        ds4_gpu_tensor_free(g->dfl_ver_ga[il]);
+        ds4_gpu_tensor_free(g->dfl_ver_gb[il]);
     }
+    ds4_gpu_tensor_free(g->dfl_argmax_scratch);
+    ds4_gpu_tensor_free(g->dfl_argmax_ids);
+    ds4_gpu_tensor_free(g->dfl_ver_ple_normed);
+    ds4_dflash2_gpu_state_free(g->dfl_state);
     free(g->host_logits);
     memset(g, 0, sizeof(*g));
 }
@@ -60535,7 +61998,11 @@ static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint
     QWEN4_ALLOC(vp, T * kv_dim);
     QWEN4_ALLOC(iq, T * iq_dim);
     QWEN4_ALLOC(ik, T * DS4_N_INDEXER_HEAD_DIM);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    QWEN4_ALLOC(attn_part, ds4_gpu_qwen4_attn_part_floats(DS4_DFLASH2_BLOCK_SIZE, DS4_N_HEAD, DS4_N_HEAD_DIM));
+#else
     QWEN4_ALLOC(attn_part, ds4_gpu_qwen4_attn_part_floats(3u, DS4_N_HEAD, DS4_N_HEAD_DIM));
+#endif
     QWEN4_ALLOC(q, T * q_dim);
     QWEN4_ALLOC(gate, T * q_dim);
     QWEN4_ALLOC(iqn, T * iq_dim);
@@ -60566,6 +62033,7 @@ private_state:
      * caller that reads them back, so neither can be shared. */
     QWEN4_ALLOC(ple_hist, (uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * hc_dim);
     QWEN4_ALLOC(logits, (uint64_t)g->n_logit_rows * DS4_N_VOCAB);
+    if (DS4_N_NEXTN_PREDICT) { QWEN4_ALLOC(mtp_tail_R, hc_dim); }
     if (mtp) {
         QWEN4_ALLOC(mtp_e, 3u * E);
         QWEN4_ALLOC(mtp_cat, 3u * (hc + 1u) * 2u * E);
@@ -60574,6 +62042,7 @@ private_state:
         QWEN4_ALLOC(mtp_argmax, 1u);
         QWEN4_ALLOC(mtp_argmax_tmp, ((DS4_N_VOCAB + 4095u) / 4096u) * 2u);
         QWEN4_ALLOC(snap_ple_hist, (uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * hc_dim);
+        QWEN4_ALLOC(snap_tail_R, hc_dim);
     }
 #undef QWEN4_ALLOC
     const uint64_t state_bytes = v_dim * DS4_N_LIN_HEAD_DIM * sizeof(float);
@@ -60647,14 +62116,43 @@ static bool qwen4_graph_load_steering(ds4_qwen4_gpu_graph *g,
     return true;
 }
 
+static bool qwen4_graph_apply_steering_site(
+        ds4_qwen4_gpu_graph *g, ds4_gpu_tensor *target, uint32_t il, uint32_t site, uint32_t T) {
+    if (!g || !g->steer_bank || il >= g->steer_bank->n_layers) return true;
+    const uint32_t ls_idx = il * 2u + site;
+    const uint32_t s0 = g->steer_bank->layer_site_stage_off[ls_idx];
+    const uint32_t sn = g->steer_bank->layer_site_stage_cnt[ls_idx];
+    for (uint32_t i = 0; i < sn; i++) {
+        const ds4_steer_stage *st = &g->steer_bank->stages[s0 + i];
+        if (!ds4_gpu_qwen4_steer_stage_tensor(
+                target,
+                g->steer_sub_in, g->steer_sub_out, g->steer_sub_scale,
+                g->steer_cast_gate, g->steer_cast_add, g->steer_cast_params,
+                g->steer_stats,
+                T, DS4_N_EMBD,
+                st->preserve_norm, st->n_sub, st->n_cast,
+                st->sub_off, st->cast_off)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool qwen4_graph_apply_steering_attn(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
-    if (!g || !g->steer_dirs || g->steer_attn_scale == 0.0f) return true;
+    if (!g) return false;
+    if (!qwen4_graph_apply_steering_site(g, g->blk, il, DS4_STEER_SITE_ATTN, T)) return false;
+    if (!g->steer_dirs || g->steer_attn_scale == 0.0f) return true;
     return ds4_gpu_directional_steering_project_tensor(
                g->blk, g->steer_dirs, il, DS4_N_EMBD, T, g->steer_attn_scale) != 0;
 }
 
 static bool qwen4_graph_apply_steering_ffn(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
-    if (!g || !g->steer_dirs || g->steer_ffn_scale == 0.0f) return true;
+    if (!g) return false;
+    if (ds4_steer_bank_has_ffn(g->steer_bank, il)) {
+        if (!qwen4_graph_apply_steering_site(g, g->blk, il, DS4_STEER_SITE_FFN, T)) return false;
+        if (!ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, T, DS4_N_EMBD, DS4_N_HC)) return false;
+    }
+    if (!g->steer_dirs || g->steer_ffn_scale == 0.0f) return true;
     return ds4_gpu_directional_steering_project_tensor(
                g->R, g->steer_dirs, il, DS4_N_EMBD, T * DS4_N_HC, g->steer_ffn_scale) != 0;
 }
@@ -60712,10 +62210,20 @@ static void qwen4_graph_reset(ds4_qwen4_gpu_graph *g) {
         if (g->layer_lin_hist[il]) ds4_gpu_tensor_fill_f32(g->layer_lin_hist[il], 0.0f, (uint64_t)(DS4_N_LIN_CONV - 1u) * conv_dim);
     }
     ds4_gpu_tensor_fill_f32(g->ple_hist, 0.0f, (uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * DS4_N_EMBD * DS4_N_HC);
+    if (g->dfl_state && g->dfl_model) {
+        const uint64_t ring_floats = ((uint64_t)g->dfl_model->cfg.num_kv_heads *
+            g->dfl_model->cfg.sliding_window * g->dfl_model->cfg.head_dim * 2u) / sizeof(float);
+        for (uint32_t l = 0; l < DS4_DFLASH2_LAYERS; l++) {
+            if (g->dfl_state->rk[l]) ds4_gpu_tensor_fill_f32(g->dfl_state->rk[l], 0.0f, ring_floats);
+            if (g->dfl_state->rv[l]) ds4_gpu_tensor_fill_f32(g->dfl_state->rv[l], 0.0f, ring_floats);
+        }
+        g->dfl_state->kv_pos = 0;
+    }
     for (uint32_t i = 0; i < DS4_MAX_PLE_NGRAM; i++) g->ple_prev[i] = DS4_PLE_EOS_ID;
     g->pos = 0;
     g->mtp_pos = 0;
     g->mtp_last_rows = 0;
+    g->mtp_tail_valid = g->mtp_tail_cached = false;
     g->mrope_delta = 0;
     g->snap_valid = false;
     g->snap2_valid = false;
@@ -60731,54 +62239,64 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
     const uint64_t out_dim = rows && rows < full_dim ? rows : full_dim;
     int rc = 0;
 #if !defined(__APPLE__)
-    /* Qwen's recurrent graph keeps activations in FP32. The generic CUDA
-     * projections can round them to half or quantize them for other models. */
+    /* Qwen's recurrent graph uses FP32 activation buffers. Keep its projection
+     * dispatch separate so each backend can select bulk and decode kernels. */
     if (in_dim <= UINT32_MAX && out_dim <= UINT32_MAX)
         rc = ds4_gpu_qwen4_dense_mm_tensor(out, x, m->map, m->size, w->abs_offset,
                                            w->type, n_tok, (uint32_t)in_dim, (uint32_t)out_dim);
 #else
 
-    /* Small F16 batches use float operands. Two/three-row verification and
-     * large prefills retain their existing kernels. The legacy switch is an
-     * arithmetic/performance control, not a user tuning option. */
+    /* Decode batches of 4..32 rows on fp32 simdgroup matrices: the per-token
+     * kernel reads the matrix once per few rows and streams x multiple times;
+     * batch_mm reads weights once per 8/16 tokens and x once per 32 rows.
+     * DS4_QWEN4_NO_BATCH_MM=1 keeps the per-token / dense_mm path for A/B. */
     const bool legacy = getenv("DS4_QWEN4_DENSE_MM_LEGACY") != NULL;
+    if (!legacy && (w->type == DS4_TENSOR_Q8_0 || w->type == DS4_TENSOR_Q4_0 || w->type == DS4_TENSOR_BF16) &&
+        n_tok >= 4u && n_tok <= 32u && (in_dim % 32) == 0 && (out_dim % 32) == 0 &&
+        getenv("DS4_QWEN4_NO_BATCH_MM") == NULL) {
+        const uint32_t req_rows = n_tok <= 8u ? 8u : n_tok <= 16u ? 16u : 32u;
+        if (ds4_gpu_tensor_bytes(x) >= (uint64_t)req_rows * in_dim * sizeof(float) &&
+            ds4_gpu_tensor_bytes(out) >= (uint64_t)req_rows * out_dim * sizeof(float)) {
+            const uint32_t first = n_tok <= 8u ? 8u : 16u;
+            rc = ds4_gpu_qwen4_batch_mm_tensor(out, x, m->map, m->size, w->abs_offset, w->type,
+                                               first, (uint32_t)in_dim, (uint32_t)out_dim);
+            if (rc && n_tok > 16u) {
+                ds4_gpu_tensor *x2 = ds4_gpu_tensor_view(x, 16u * in_dim * sizeof(float), 16u * in_dim * sizeof(float));
+                ds4_gpu_tensor *o2 = ds4_gpu_tensor_view(out, 16u * out_dim * sizeof(float), 16u * out_dim * sizeof(float));
+                rc = x2 && o2 && ds4_gpu_qwen4_batch_mm_tensor(o2, x2, m->map, m->size, w->abs_offset, w->type,
+                                                               16u, (uint32_t)in_dim, (uint32_t)out_dim);
+                ds4_gpu_tensor_free(o2);
+                ds4_gpu_tensor_free(x2);
+            }
+            if (rc) return true;
+        }
+    }
     const bool f16_batch = !legacy && n_tok > 3u && w->type == DS4_TENSOR_F16 &&
         n_tok <= 64u && (out_dim <= 512u || n_tok > 8u);
-    if (((n_tok > 8u && w->type == DS4_TENSOR_F32) || f16_batch) &&
+    const bool bf16_batch = !legacy && n_tok >= 4u && w->type == DS4_TENSOR_BF16;
+    const bool q4_prefill = !legacy && n_tok >= 4u && w->type == DS4_TENSOR_Q4_0;
+    if (((n_tok > 8u && (w->type == DS4_TENSOR_F32 || w->type == DS4_TENSOR_BF16)) ||
+         bf16_batch || f16_batch || q4_prefill) &&
         (in_dim % 32) == 0) {
         rc = ds4_gpu_qwen4_dense_mm_tensor(out, x, m->map, m->size, w->abs_offset, w->type, n_tok,
                                            (uint32_t)in_dim, (uint32_t)out_dim);
-        if (rc) return true;
-    }
-    /* Q8 decode batches of 8 or 16 rows on fp32 simdgroup matrices: the
-     * per-token kernel reads the matrix once per four rows and streams x
-     * once per four weight rows; this reads the weights once and x once per
-     * 32 rows.  DS4_QWEN4_NO_BATCH_MM=1 keeps the per-token kernel for A/B. */
-    if (!legacy && w->type == DS4_TENSOR_Q8_0 && n_tok >= 5u && n_tok <= 32u &&
-        (in_dim % 32) == 0 && (out_dim % 32) == 0 && getenv("DS4_QWEN4_NO_BATCH_MM") == NULL &&
-        ds4_gpu_tensor_bytes(x) >= 32u * in_dim * sizeof(float) &&
-        ds4_gpu_tensor_bytes(out) >= 32u * out_dim * sizeof(float)) {
-        /* Other widths round up to the tile: rows past n_tok are scratch
-         * rows both buffers hold, computed and ignored.  Past sixteen rows
-         * the second half is a second product on views of both. */
-        const uint32_t first = n_tok <= 8u ? 8u : 16u;
-        rc = ds4_gpu_qwen4_batch_mm_q8_tensor(out, x, m->map, m->size, w->abs_offset, first,
-                                              (uint32_t)in_dim, (uint32_t)out_dim);
-        if (rc && n_tok > 16u) {
-            ds4_gpu_tensor *x2 = ds4_gpu_tensor_view(x, 16u * in_dim * sizeof(float), 16u * in_dim * sizeof(float));
-            ds4_gpu_tensor *o2 = ds4_gpu_tensor_view(out, 16u * out_dim * sizeof(float), 16u * out_dim * sizeof(float));
-            rc = x2 && o2 && ds4_gpu_qwen4_batch_mm_q8_tensor(o2, x2, m->map, m->size, w->abs_offset, 16u,
-                                                              (uint32_t)in_dim, (uint32_t)out_dim);
-            ds4_gpu_tensor_free(o2);
-            ds4_gpu_tensor_free(x2);
-        }
         if (rc) return true;
     }
     switch (w->type) {
     case DS4_TENSOR_Q8_0: rc = ds4_gpu_qwen4_matmul_q8_0_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, n_tok); break;
     case DS4_TENSOR_F16:  rc = ds4_gpu_matmul_f16_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, n_tok); break;
     case DS4_TENSOR_F32:  rc = ds4_gpu_matmul_f32_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, n_tok); break;
-    case DS4_TENSOR_Q4_0: rc = ds4_gpu_matmul_quant_tensor(out, m->map, m->size, w->abs_offset, w->type, in_dim, out_dim, x, n_tok); break;
+    case DS4_TENSOR_Q4_0:
+        if (!legacy && (in_dim % 32) == 0 && n_tok <= UINT32_MAX && in_dim <= UINT32_MAX && out_dim <= UINT32_MAX) {
+            ds4_gpu_tensor *outs[1] = { out };
+            const uint64_t offs[1] = { w->abs_offset };
+            const uint32_t types[1] = { w->type };
+            const uint32_t rows[1] = { (uint32_t)out_dim };
+            rc = ds4_gpu_qwen4_multi_gemv_tensor(x, (uint32_t)n_tok, (uint32_t)in_dim, 1, outs, m->map, m->size, offs, types, rows);
+        } else {
+            rc = ds4_gpu_matmul_quant_tensor(out, m->map, m->size, w->abs_offset, w->type, in_dim, out_dim, x, n_tok);
+        }
+        break;
     case DS4_TENSOR_BF16: {
         ds4_gpu_tensor *outs[1] = { out };
         const uint64_t offs[1] = { w->abs_offset };
@@ -60868,6 +62386,7 @@ static bool qwen4_mtp_draft_head_load(ds4_qwen4_gpu_graph *g, const ds4_model *m
 static bool qwen4_graph_fused(const ds4_qwen4_gpu_graph *g, uint32_t T) {
     static int no_fuse = -1;
     if (no_fuse < 0) no_fuse = getenv("DS4_QWEN4_NO_FUSE") != NULL;
+    if (g && g->dfl_verify_ro) return false;
     if (no_fuse || T <= 2u) return T <= 2u && !no_fuse;
     /* T = 3 takes the fused kernels for the speculative verify only; prefill
      * tails of three tokens keep their historical kernel selection. */
@@ -60897,8 +62416,9 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                            inject ? inject->abs_offset : 0, inject ? inject->type : DS4_TENSOR_F32,
                                            T, DS4_N_EMBD, DS4_N_HC, inject ? DS4_N_HC : 0u, DS4_RMS_EPS) &&
               qwen4_gemv(g->lo, m, down, g->xn, T);
-    if (T > 8u &&
-        up->type != DS4_TENSOR_Q8_0) {
+    const bool hc_batch_mm = T >= 4u && (up->type == DS4_TENSOR_BF16 || up->type == DS4_TENSOR_Q8_0) &&
+        getenv("DS4_QWEN4_DENSE_MM_LEGACY") == NULL;
+    if ((T > 8u && up->type != DS4_TENSOR_Q8_0) || hc_batch_mm) {
         /* prefill: the up projection as a GEMM over the activated low-rank rows */
         return ok && ds4_gpu_qwen4_hc_lo_act_tensor(g->hc_lo_act, g->lo, T, DS4_N_HC, DS4_N_HC_LOWRANK) &&
                qwen4_gemv(g->hc_u, m, up, g->hc_lo_act, T) &&
@@ -60935,19 +62455,44 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                                   up->type, T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK);
 }
 
+static bool qwen4_cuda_q8_pair_ok(const ds4_qwen4_gpu_graph *g, const ds4_tensor *a,
+                                  const ds4_tensor *b, uint32_t T) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    return T <= DS4_DFLASH2_BLOCK_SIZE && g && !g->mtp_R && a && b &&
+           a->type == DS4_TENSOR_Q8_0 && b->type == DS4_TENSOR_Q8_0 &&
+           a->ndim >= 2 && b->ndim >= 2 && ((a->dim[1] | b->dim[1]) & 1u) == 0u &&
+           ds4_gpu_qwen4_decode_fusions_enabled();
+#else
+    (void)g; (void)a; (void)b; (void)T;
+    return false;
+#endif
+}
+
 static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                uint32_t il, uint32_t T) {
     const uint32_t conv_dim = DS4_N_LIN_CONV_DIM;
     bool paired = false;
-    if (T == 1u && !g->mtp_R && ds4_gpu_qwen4_decode_fusions_enabled() &&
-        l->lin_qkv->type == DS4_TENSOR_Q8_0 && l->lin_gate->type == DS4_TENSOR_Q8_0) {
+    if ((qwen4_cuda_q8_pair_ok(g, l->lin_qkv, l->lin_gate, T)) ||
+        (T == 1u && !g->mtp_R && ds4_gpu_qwen4_decode_fusions_enabled() &&
+         l->lin_qkv->type == DS4_TENSOR_Q8_0 && l->lin_gate->type == DS4_TENSOR_Q8_0)) {
         paired = ds4_gpu_qwen4_q8_pair_tensor(g->qkv, g->z, m->map, m->size,
+            l->lin_qkv->abs_offset, l->lin_gate->abs_offset, DS4_N_EMBD,
+            l->lin_qkv->dim[1], l->lin_gate->dim[1], g->mixed, T) != 0;
+    } else if (T == 1u && !g->mtp_R &&
+               l->lin_qkv->type == DS4_TENSOR_Q4_0 && l->lin_gate->type == DS4_TENSOR_Q4_0) {
+        paired = ds4_gpu_qwen4_q4_0_pair_tensor(g->qkv, g->z, m->map, m->size,
             l->lin_qkv->abs_offset, l->lin_gate->abs_offset, DS4_N_EMBD,
             l->lin_qkv->dim[1], l->lin_gate->dim[1], g->mixed, T) != 0;
     }
     if (!paired && !(qwen4_gemv(g->qkv, m, l->lin_qkv, g->mixed, T) &&
           qwen4_gemv(g->z, m, l->lin_gate, g->mixed, T))) {
         return false;
+    }
+    if (g->dfl_verify_ro && g->dfl_ver_raw_qkv[il]) {
+        if (!ds4_gpu_qwen4_copy_f32_tensor(g->dfl_ver_raw_qkv[il], g->qkv,
+                                           (uint64_t)T * conv_dim)) {
+            return false;
+        }
     }
     bool ok;
     if (qwen4_graph_fused(g, T)) {
@@ -60958,13 +62503,23 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
                                             DS4_N_EMBD, g->snap_after_first ? g->snap_lin_hist[il] : NULL, 0u,
                                             g->snap_after_second ? g->snap2_lin_hist[il] : NULL, 1u) != 0;
     } else {
-        ok = qwen4_gemv(g->ga, m, l->lin_alpha, g->mixed, T) &&
-             qwen4_gemv(g->gb, m, l->lin_beta, g->mixed, T) &&
+        const bool ab_paired = qwen4_cuda_q8_pair_ok(g, l->lin_alpha, l->lin_beta, T) &&
+            ds4_gpu_qwen4_q8_pair_tensor(g->ga, g->gb, m->map, m->size,
+                l->lin_alpha->abs_offset, l->lin_beta->abs_offset, DS4_N_EMBD,
+                l->lin_alpha->dim[1], l->lin_beta->dim[1], g->mixed, T) != 0;
+        ok = (ab_paired ||
+              (qwen4_gemv(g->ga, m, l->lin_alpha, g->mixed, T) &&
+               qwen4_gemv(g->gb, m, l->lin_beta, g->mixed, T))) &&
              ds4_gpu_qwen4_conv_stream_tensor(g->qkv, g->layer_lin_hist[il], m->map, m->size, l->lin_conv->abs_offset,
                                               T, conv_dim, DS4_N_LIN_CONV, true) &&
              ds4_gpu_qwen4_gdn_prep_tensor(g->qkv, g->ga, g->gb, m->map, m->size, l->lin_a->abs_offset,
                                            l->lin_dt_bias->abs_offset, T, DS4_N_LIN_K_HEAD, DS4_N_LIN_V_HEAD,
                                            DS4_N_LIN_HEAD_DIM);
+    }
+    if (ok && g->dfl_verify_ro && g->dfl_ver_qkv[il] && g->dfl_ver_ga[il] && g->dfl_ver_gb[il]) {
+        ok = ds4_gpu_qwen4_copy_f32_tensor(g->dfl_ver_qkv[il], g->qkv, (uint64_t)T * conv_dim) != 0 &&
+             ds4_gpu_qwen4_copy_f32_tensor(g->dfl_ver_ga[il], g->ga, (uint64_t)T * DS4_N_LIN_V_HEAD) != 0 &&
+             ds4_gpu_qwen4_copy_f32_tensor(g->dfl_ver_gb[il], g->gb, (uint64_t)T * DS4_N_LIN_V_HEAD) != 0;
     }
     if (ok) {
         ok = ds4_gpu_qwen4_gdn_scan_tensor(g->lin_o, g->layer_lin_state[il], g->qkv, g->ga, g->gb, T,
@@ -60980,6 +62535,22 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
     return ok;
 }
 
+/* Internal dense and sparse ranges use the same projection and reduction
+ * policies for streamed and resident experts. */
+static bool qwen4_graph_attention_dispatch(ds4_qwen4_gpu_graph *g, uint32_t il,
+        ds4_gpu_tensor *out, ds4_gpu_tensor *q, ds4_gpu_tensor *gate,
+        uint32_t rows, uint32_t pos0, bool use_sel, uint32_t parent_rows) {
+    const float scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    const uint32_t split_rows = DS4_DFLASH2_BLOCK_SIZE;
+#else
+    const uint32_t split_rows = 2u;
+#endif
+    return ds4_gpu_qwen4_attn_decode_tensor(out, q, gate, g->layer_k_cache[il],
+            g->layer_v_cache[il], g->sel_tokens, g->n_sel, parent_rows <= split_rows ? g->attn_part : NULL,
+            rows, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, pos0, use_sel, g->sel_stride, scale) != 0;
+}
+
 /* T tokens at positions pos0.. of one attention layer.  Tokens with no more
  * complete blocks than the budget attend densely; the rest score the pooled
  * block keys and attend their top-k blocks plus the incomplete tail.  The
@@ -60993,15 +62564,9 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
                                        uint32_t n_blocks_after, uint32_t cpos0, uint32_t cT) {
     const uint32_t ratio = 4u;
     const uint32_t q_dim = DS4_N_HEAD * DS4_N_HEAD_DIM;
-    const float scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
-    const uint32_t sparse_pos = (g->k_blocks + 1u) * ratio - 1u;
-    const uint32_t clast = cpos0 + cT - 1u;
-    const uint32_t n_dense = clast < sparse_pos ? cT : (sparse_pos > cpos0 ? sparse_pos - cpos0 : 0u);
+    const uint32_t n_dense = qwen4_attention_dense_rows(cpos0, cT, g->k_blocks);
     if (n_dense > 0 &&
-        !ds4_gpu_qwen4_attn_decode_tensor(o_rows, q_rows, gate_rows, g->layer_k_cache[il], g->layer_v_cache[il],
-                                          g->sel_tokens, g->n_sel, cT <= 2u ? g->attn_part : NULL, n_dense,
-                                          DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, cpos0, false, g->sel_stride,
-                                          scale)) {
+        !qwen4_graph_attention_dispatch(g, il, o_rows, q_rows, gate_rows, n_dense, cpos0, false, cT)) {
         return false;
     }
     if (n_dense >= cT) return true;
@@ -61024,10 +62589,7 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
                          n_blocks_after, n_sparse, g->k_blocks) &&
         ds4_gpu_qwen4_idx_expand_tensor(g->sel_tokens, g->n_sel, g->sel_blocks, n_sparse, g->k_blocks, ratio,
                                         sp0, g->sel_stride) &&
-        ds4_gpu_qwen4_attn_decode_tensor(o, q, gate, g->layer_k_cache[il], g->layer_v_cache[il],
-                                         g->sel_tokens, g->n_sel, cT <= 2u ? g->attn_part : NULL, n_sparse,
-                                         DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, sp0, true, g->sel_stride,
-                                         scale);
+        qwen4_graph_attention_dispatch(g, il, o, q, gate, n_sparse, sp0, true, cT);
     ds4_gpu_tensor_free(iqn);
     ds4_gpu_tensor_free(o);
     ds4_gpu_tensor_free(gate);
@@ -61035,19 +62597,27 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
     return ok;
 }
 
-/* The per-session part of an attention layer for T rows at pos0: cache
- * appends, pooled block keys and the attention core; the projections before
- * it and the output projection after it are row-agnostic. */
-static bool qwen4_graph_attention_tail(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
-                                       uint32_t il, uint32_t pos0, uint32_t T) {
+/* Cache update shared by single-session projections and preprojected batch rows. */
+static bool qwen4_graph_attention_prepare(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                          const ds4_layer_weights *l, uint32_t il,
+                                          uint32_t pos0, uint32_t T, bool cache_only, bool need_iq) {
     const uint32_t ratio = 4u;
     const uint32_t last = pos0 + T - 1u;
-    const uint32_t q_dim = DS4_N_HEAD * DS4_N_HEAD_DIM;
+#ifdef DS4_HAS_QWEN4_METAL
+    if (cache_only) {
+        if (!ds4_gpu_qwen4_attn_cache_prep_tensor(g->layer_k_cache[il], g->layer_v_cache[il],
+                g->layer_ik_cache[il], g->kp, g->vp, g->ik, g->pos3, m->map, m->size,
+                l->attn_k_norm->abs_offset, T, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, DS4_N_ROT,
+                DS4_N_INDEXER_HEAD_DIM, pos0, g->ctx_cap, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS)) return false;
+    } else
+#else
+    (void)cache_only;
+#endif
     if (!(ds4_gpu_qwen4_attn_prep_tensor(g->q, g->gate, g->layer_k_cache[il], g->layer_v_cache[il], g->iqn,
                                          g->layer_ik_cache[il], g->qg, g->kp, g->vp, g->iq, g->ik, g->pos3,
                                          m->map, m->size, l->attn_q_norm->abs_offset, l->attn_k_norm->abs_offset,
                                          l->indexer_q_norm->abs_offset, T, DS4_N_HEAD, DS4_N_HEAD_KV,
-                                         DS4_N_HEAD_DIM, DS4_N_ROT, DS4_N_INDEXER_HEAD, DS4_N_INDEXER_HEAD_DIM,
+                                         DS4_N_HEAD_DIM, DS4_N_ROT, need_iq ? DS4_N_INDEXER_HEAD : 0u, DS4_N_INDEXER_HEAD_DIM,
                                          pos0, g->ctx_cap, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS))) {
         return false;
     }
@@ -61061,6 +62631,69 @@ static bool qwen4_graph_attention_tail(ds4_qwen4_gpu_graph *g, const ds4_model *
                                             DS4_N_ROT, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS)) {
         return false;
     }
+    return true;
+}
+static bool qwen4_graph_attention_cache(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                                  uint32_t il, uint32_t pos0, uint32_t T, bool cache_only) {
+    /* Dense attention does not consume indexer queries. Continue projecting
+     * and pooling every key for later sparse rows. Crossing chunks retain the
+     * full query projection and its original batch shape and rounding; MTP
+     * keeps its existing query preparation. */
+#ifdef DS4_HAS_QWEN4_METAL
+    const bool need_iq = qwen4_attention_needs_index_query(pos0, T, g->k_blocks,
+                                                         g->mtp_R != NULL, cache_only);
+#else
+    /* CUDA keeps its existing full prep while Metal can skip query work. */
+    cache_only = false;
+    const bool need_iq = true;
+#endif
+    {
+        /* Historical predictor rows need keys and values only. Keep their
+         * projection kernels and K normalization identical to a full step. */
+        bool ok = cache_only || qwen4_gemv(g->qg, m, l->attn_q, g->mixed, T);
+        if (ok && qwen4_graph_fused(g, T)) {
+            ds4_gpu_tensor *outs[4] = { g->kp, g->vp, need_iq ? g->iq : g->ik, g->ik };
+            const uint64_t offs[4] = { l->attn_k->abs_offset, l->attn_v->abs_offset,
+                                       need_iq ? l->indexer_q_proj->abs_offset : l->indexer_k_proj->abs_offset,
+                                       l->indexer_k_proj->abs_offset };
+            const uint32_t types[4] = { l->attn_k->type, l->attn_v->type,
+                                       need_iq ? l->indexer_q_proj->type : l->indexer_k_proj->type,
+                                       l->indexer_k_proj->type };
+            const uint32_t rows[4] = { (uint32_t)l->attn_k->dim[1], (uint32_t)l->attn_v->dim[1],
+                                       (uint32_t)(need_iq ? l->indexer_q_proj->dim[1] : l->indexer_k_proj->dim[1]),
+                                       (uint32_t)l->indexer_k_proj->dim[1] };
+            ok = ds4_gpu_qwen4_multi_gemv_tensor(g->mixed, T, DS4_N_EMBD, need_iq ? 4u : 3u,
+                                                outs, m->map, m->size, offs, types, rows) != 0;
+        } else if (ok) {
+            const bool kv_paired = qwen4_cuda_q8_pair_ok(g, l->attn_k, l->attn_v, T) &&
+                ds4_gpu_qwen4_q8_pair_tensor(g->kp, g->vp, m->map, m->size,
+                    l->attn_k->abs_offset, l->attn_v->abs_offset, DS4_N_EMBD,
+                    l->attn_k->dim[1], l->attn_v->dim[1], g->mixed, T) != 0;
+            ok = kv_paired ||
+                 (qwen4_gemv(g->kp, m, l->attn_k, g->mixed, T) &&
+                  qwen4_gemv(g->vp, m, l->attn_v, g->mixed, T));
+            if (ok) {
+                const bool idx_paired = need_iq &&
+                    qwen4_cuda_q8_pair_ok(g, l->indexer_q_proj, l->indexer_k_proj, T) &&
+                    ds4_gpu_qwen4_q8_pair_tensor(g->iq, g->ik, m->map, m->size,
+                        l->indexer_q_proj->abs_offset, l->indexer_k_proj->abs_offset, DS4_N_EMBD,
+                        l->indexer_q_proj->dim[1], l->indexer_k_proj->dim[1], g->mixed, T) != 0;
+                if (!idx_paired) {
+                    ok = (!need_iq || qwen4_gemv(g->iq, m, l->indexer_q_proj, g->mixed, T)) &&
+                         qwen4_gemv(g->ik, m, l->indexer_k_proj, g->mixed, T);
+                }
+            }
+        }
+        if (!ok) return false;
+    }
+    return qwen4_graph_attention_prepare(g, m, l, il, pos0, T, cache_only, need_iq);
+}
+
+static bool qwen4_graph_attention_core_rows(ds4_qwen4_gpu_graph *g,
+                                             uint32_t il, uint32_t pos0, uint32_t T) {
+    const uint32_t ratio = 4u;
+    const uint32_t n_blocks_after = (pos0 + T) / ratio;
+    const uint32_t q_dim = DS4_N_HEAD * DS4_N_HEAD_DIM;
     if (T == 3u && g->verify_rows_exact) {
         /* 3-row speculative verify: run the attention core as 2/1-row
          * sub-batches so every dispatch keeps the exact T <= 2 kernel paths
@@ -61096,27 +62729,19 @@ static bool qwen4_graph_attention_tail(ds4_qwen4_gpu_graph *g, const ds4_model *
     return true;
 }
 
+#ifdef DS4_HAS_QWEN4_METAL
+/* Batch projections already contain queries for every row. */
+static bool qwen4_graph_attention_tail(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                       const ds4_layer_weights *l, uint32_t il, uint32_t pos0, uint32_t T) {
+    return qwen4_graph_attention_prepare(g, m, l, il, pos0, T, false, true) &&
+           qwen4_graph_attention_core_rows(g, il, pos0, T);
+}
+#endif
+
 static bool qwen4_graph_attention(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                   uint32_t il, uint32_t pos0, uint32_t T) {
-    {
-        bool ok = qwen4_gemv(g->qg, m, l->attn_q, g->mixed, T);
-        if (ok && qwen4_graph_fused(g, T)) {
-            ds4_gpu_tensor *outs[4] = { g->kp, g->vp, g->iq, g->ik };
-            const uint64_t offs[4] = { l->attn_k->abs_offset, l->attn_v->abs_offset,
-                                       l->indexer_q_proj->abs_offset, l->indexer_k_proj->abs_offset };
-            const uint32_t types[4] = { l->attn_k->type, l->attn_v->type, l->indexer_q_proj->type, l->indexer_k_proj->type };
-            const uint32_t rows[4] = { (uint32_t)l->attn_k->dim[1], (uint32_t)l->attn_v->dim[1],
-                                       (uint32_t)l->indexer_q_proj->dim[1], (uint32_t)l->indexer_k_proj->dim[1] };
-            ok = ds4_gpu_qwen4_multi_gemv_tensor(g->mixed, T, DS4_N_EMBD, 4, outs, m->map, m->size, offs, types, rows) != 0;
-        } else if (ok) {
-            ok = qwen4_gemv(g->kp, m, l->attn_k, g->mixed, T) &&
-                 qwen4_gemv(g->vp, m, l->attn_v, g->mixed, T) &&
-                 qwen4_gemv(g->iq, m, l->indexer_q_proj, g->mixed, T) &&
-                 qwen4_gemv(g->ik, m, l->indexer_k_proj, g->mixed, T);
-        }
-        if (!ok) return false;
-    }
-    return qwen4_graph_attention_tail(g, m, l, il, pos0, T) &&
+    return qwen4_graph_attention_cache(g, m, l, il, pos0, T, false) &&
+           qwen4_graph_attention_core_rows(g, il, pos0, T) &&
            qwen4_gemv(g->blk, m, l->attn_output, g->attn_o, T);
 }
 
@@ -61131,8 +62756,10 @@ static bool qwen4_moe_profile_boundary(bool enabled, double *last, double *elaps
     return glm_graph_begin_commands_if_needed();
 }
 
-static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t T) {
-    const bool profile = T > 8u && getenv("DS4_QWEN4_MOE_PROFILE") != NULL;
+static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                                uint32_t il, uint32_t T, bool last_only) {
+    const bool defer_hc = !last_only && ds4_steer_bank_has_ffn(g->steer_bank, il);
+    const bool profile = !g->ssd_streaming && T > 8u && getenv("DS4_QWEN4_MOE_PROFILE") != NULL;
     double elapsed[7] = {0}, last = 0;
     if (!qwen4_moe_profile_boundary(profile, &last, &elapsed[0])) return false;
     bool ok = qwen4_gemv(g->router, m, l->ffn_gate_inp, g->mixed, T) &&
@@ -61140,6 +62767,35 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
                                                l->ffn_gate_inp_shexp->abs_offset, l->ffn_gate_inp_shexp->type,
                                                DS4_N_EMBD, g->sh_gate_logit, T, DS4_N_EXPERT, DS4_N_EXPERT_USED) &&
               qwen4_moe_profile_boundary(profile, &last, &elapsed[0]);
+    ds4_gpu_tensor **fields[] = {
+        &g->mixed, &g->selected, &g->weights, &g->sh_gate_logit, &g->R, &g->inj,
+    };
+    ds4_gpu_tensor *saved[6] = {0}, *views[6] = {0};
+    bool bound = false;
+    if (ok && last_only && T > 1u) {
+        /* MTP only consumes the final residual row. Keep the router's original
+         * batch geometry, then run its independent expert rows once. The HC
+         * injection has a chunk matrix per row; mid/part/blk remain scratch. */
+        const uint64_t row_bytes[] = {
+            (uint64_t)DS4_N_EMBD * sizeof(float),
+            (uint64_t)DS4_N_EXPERT_USED * sizeof(int32_t),
+            (uint64_t)DS4_N_EXPERT_USED * sizeof(float),
+            sizeof(float),
+            (uint64_t)DS4_N_HC * DS4_N_EMBD * sizeof(float),
+            (uint64_t)DS4_N_HC * DS4_QWEN4_HC_CHUNKS * DS4_N_HC * sizeof(float),
+        };
+        for (uint32_t i = 0; i < 6u; i++) {
+            saved[i] = *fields[i];
+            views[i] = ds4_gpu_tensor_view(saved[i], (uint64_t)(T - 1u) * row_bytes[i], row_bytes[i]);
+            if (!views[i]) {
+                ok = false;
+                goto done;
+            }
+        }
+        for (uint32_t i = 0; i < 6u; i++) *fields[i] = views[i];
+        bound = true;
+        T = 1u;
+    }
     /* Prefill-sized batches route each expert's tokens through tiled GEMMs
      * (weights read once per 32 tokens) and run the shared expert as dense
      * GEMMs; decode keeps the per-(token, slot) row kernels with the shared
@@ -61153,7 +62809,9 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
 #ifdef DS4_HAS_QWEN4_METAL
     const uint32_t mm_min = 64u;
 #else
-    const uint32_t mm_min = 8u;
+    /* At 64 rows the BF16 tile still costs about as much as the row kernel
+     * on GB10 and gfx1151. By 256 rows each expert has enough work to reuse it. */
+    const uint32_t mm_min = l->ffn_gate_exps->type == DS4_TENSOR_BF16 ? 64u : 8u;
 #endif
     const bool mm = T > mm_min &&
         (DS4_N_EMBD % 64u) == 0 && (DS4_N_FF_EXP % 64u) == 0 &&
@@ -61162,6 +62820,54 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
         qwen4_expert_type_has_mm(l->ffn_down_exps->type) &&
         qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
         qwen4_graph_dense_ok(l->ffn_down_shexp);
+    /* The shared expert uses the same matrix shape regardless of where routed weights live. */
+    const bool shared_dense = (T > 8u || (T >= 4u && getenv("DS4_QWEN4_DENSE_MM_LEGACY") == NULL)) &&
+        qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
+        qwen4_graph_dense_ok(l->ffn_down_shexp);
+#ifdef DS4_HAS_QWEN4_METAL
+    if (g->ssd_streaming) {
+        uint64_t gate_bytes = 0, down_bytes = 0;
+        if (!streaming_layer_gate_down_expert_bytes(l, &gate_bytes, &down_bytes) ||
+            l->ffn_gate_exps->type != l->ffn_up_exps->type ||
+            l->ffn_gate_exps->bytes != l->ffn_up_exps->bytes) {
+            ok = false;
+            goto done;
+        }
+        const ds4_gpu_stream_expert_table table = {
+            .model_map = m->map, .model_size = m->size, .layer = il,
+            .n_total_expert = DS4_N_EXPERT,
+            .gate_offset = l->ffn_gate_exps->abs_offset,
+            .up_offset = l->ffn_up_exps->abs_offset,
+            .down_offset = l->ffn_down_exps->abs_offset,
+            .gate_expert_bytes = gate_bytes, .down_expert_bytes = down_bytes,
+        };
+        /* Keep prefill's expert lists and shared GEMMs, and decode's shared
+         * slot, exactly as in the resident path. Only routed weight storage
+         * changes; the final slot reduction and HC combine remain unchanged. */
+        if (ok && mm) ok = ds4_gpu_qwen4_moe_build_lists_tensor(
+            g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
+            DS4_N_EXPERT, g->cap_tokens) != 0;
+        if (ok) ok = ds4_gpu_qwen4_moe_stream_tensor(
+            g->mid, g->part, g->mixed, g->selected,
+            mm ? g->moe_lists : NULL, mm ? g->moe_counts : NULL, &table,
+            l->ffn_gate_exps->type, l->ffn_down_exps->type, T, DS4_N_EXPERT_USED,
+            DS4_N_EMBD, DS4_N_FF_EXP, g->cap_tokens,
+            l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
+            l->ffn_down_shexp->abs_offset,
+            shared_dense ? UINT32_MAX : l->ffn_gate_shexp->type,
+            shared_dense ? UINT32_MAX : l->ffn_down_shexp->type) != 0;
+        if (ok && shared_dense) ok = qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
+            qwen4_gemv(g->sh_up, m, l->ffn_up_shexp, g->mixed, T) &&
+            ds4_gpu_swiglu_tensor(g->sh_mid, g->sh_gate, g->sh_up, T * DS4_N_FF_EXP, 0.0f, 1.0f) &&
+            qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
+        ok = ok && ds4_gpu_qwen4_moe_reduce_tensor(
+            g->blk, g->part, g->weights, g->sh_gate_logit, shared_dense ? g->sh_out : NULL,
+            defer_hc ? NULL : g->R, defer_hc ? NULL : g->inj,
+            T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u),
+            DS4_N_EMBD, defer_hc ? 0u : DS4_N_HC) != 0;
+        goto done;
+    }
+#endif
     if (mm) {
         if (ok) {
             ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
@@ -61187,8 +62893,10 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[5]);
         }
         if (ok) {
-            ok = ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit, g->sh_out, g->R, g->inj,
-                                                 T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_HC) != 0 &&
+            ok = ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit, g->sh_out,
+                                                 defer_hc ? NULL : g->R, defer_hc ? NULL : g->inj,
+                                                 T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED, DS4_N_EMBD,
+                                                 defer_hc ? 0u : DS4_N_HC) != 0 &&
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[6]);
         }
         if (profile) fprintf(stderr,
@@ -61196,22 +62904,20 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
                 g->pos, T, (int)l->ffn_gate_exps->name.len, l->ffn_gate_exps->name.ptr, ok ? 1 : 0,
                 elapsed[0] * 1e3, elapsed[1] * 1e3, elapsed[2] * 1e3, elapsed[3] * 1e3,
                 elapsed[4] * 1e3, elapsed[5] * 1e3, elapsed[6] * 1e3);
-        return ok;
+        goto done;
     }
     /* A decode batch runs the shared expert as dense projections over its
      * rows, as the prefill path does: as a slot of the per-token kernels it
      * is read once per row, 5 MB of Q8 per row and layer.  Single tokens and
      * verify rows keep the slot. */
-#ifdef DS4_HAS_QWEN4_METAL
-    const bool shared_dense = T > 8u &&
-        qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
-        qwen4_graph_dense_ok(l->ffn_down_shexp);
-#else
-    const bool shared_dense = false;
-#endif
     if (ok && shared_dense) {
-        ok = qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
-             qwen4_gemv(g->sh_up, m, l->ffn_up_shexp, g->mixed, T) &&
+        const bool sh_paired = qwen4_cuda_q8_pair_ok(g, l->ffn_gate_shexp, l->ffn_up_shexp, T) &&
+            ds4_gpu_qwen4_q8_pair_tensor(g->sh_gate, g->sh_up, m->map, m->size,
+                l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset, DS4_N_EMBD,
+                l->ffn_gate_shexp->dim[1], l->ffn_up_shexp->dim[1], g->mixed, T) != 0;
+        ok = (sh_paired ||
+              (qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
+               qwen4_gemv(g->sh_up, m, l->ffn_up_shexp, g->mixed, T))) &&
              ds4_gpu_swiglu_tensor(g->sh_mid, g->sh_gate, g->sh_up, T * DS4_N_FF_EXP, 0.0f, 1.0f) &&
              qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
     }
@@ -61219,9 +62925,17 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
      * ones: the grouped kernels read every expert once per four rows that
      * chose it instead of once per row, each row's arithmetic unchanged.
      * DS4_QWEN4_MOE_NO_GROUP=1 keeps the per-row kernels for A/B. */
-#ifdef DS4_HAS_QWEN4_METAL
+#if defined(DS4_HAS_QWEN4_METAL)
+    const bool grouped_down_ok = l->ffn_down_exps->type == DS4_TENSOR_MXFP4 ||
+                                 l->ffn_down_exps->type == DS4_TENSOR_Q4_K;
+#elif !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    const bool grouped_down_ok = l->ffn_down_exps->type == DS4_TENSOR_Q4_K;
+#else
+    const bool grouped_down_ok = false;
+#endif
+#if defined(DS4_HAS_QWEN4_METAL) || (!defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU))
     const bool grouped = shared_dense && l->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
-        l->ffn_up_exps->type == DS4_TENSOR_Q4_K && l->ffn_down_exps->type == DS4_TENSOR_MXFP4 &&
+        l->ffn_up_exps->type == DS4_TENSOR_Q4_K && grouped_down_ok &&
         getenv("DS4_QWEN4_MOE_NO_GROUP") == NULL;
     if (ok && grouped) {
         ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
@@ -61242,7 +62956,21 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
                                           DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP,
                                           shared_dense ? 0u : l->ffn_gate_shexp->abs_offset,
                                           shared_dense ? 0u : l->ffn_up_shexp->abs_offset,
-                                          shared_dense ? UINT32_MAX : l->ffn_gate_shexp->type) != 0 &&
+                                          shared_dense ? UINT32_MAX : l->ffn_gate_shexp->type) != 0;
+#ifdef DS4_HAS_QWEN4_METAL
+        /* One token with Q2_K down rows: the reduce rides on the down kernel. */
+        if (ok && T == 1u && !shared_dense && !defer_hc &&
+            l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
+            getenv("DS4_QWEN4_NO_DOWN_REDUCE") == NULL) {
+            ok = ds4_gpu_qwen4_moe_down_reduce_tensor(g->blk, g->mid, g->selected, g->weights, g->sh_gate_logit,
+                                                        g->R, g->inj, m->map, m->size, l->ffn_down_exps->abs_offset,
+                                                        l->ffn_down_exps->type, DS4_N_EXPERT, DS4_N_EXPERT_USED,
+                                                        DS4_N_FF_EXP, DS4_N_EMBD, l->ffn_down_shexp->abs_offset,
+                                                        l->ffn_down_shexp->type, DS4_N_HC) != 0;
+            goto done;
+        }
+#endif
+        ok = ok &&
              ds4_gpu_qwen4_moe_down_tensor(g->part, g->mid, g->selected, m->map, m->size, l->ffn_down_exps->abs_offset,
                                            l->ffn_down_exps->type, DS4_N_EXPERT, T, DS4_N_EXPERT_USED, DS4_N_FF_EXP,
                                            DS4_N_EMBD, shared_dense ? 0u : l->ffn_down_shexp->abs_offset,
@@ -61250,34 +62978,142 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
     }
     if (ok) {
         ok = ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit,
-                                             shared_dense ? g->sh_out : NULL, g->R, g->inj, T, DS4_N_EXPERT_USED,
-                                             DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u), DS4_N_EMBD, DS4_N_HC) != 0;
+                                             shared_dense ? g->sh_out : NULL,
+                                             defer_hc ? NULL : g->R, defer_hc ? NULL : g->inj,
+                                             T, DS4_N_EXPERT_USED,
+                                             DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u), DS4_N_EMBD,
+                                             defer_hc ? 0u : DS4_N_HC) != 0;
+    }
+done:
+    if (last_only) {
+        if (bound) {
+            for (uint32_t i = 0; i < 6u; i++) *fields[i] = saved[i];
+        }
+        for (uint32_t i = 0; i < 6u; i++) ds4_gpu_tensor_free(views[i]);
     }
     return ok;
 }
 
-/* host side: embedding rows tiled into R and the PLE n-gram gather */
-static bool qwen4_graph_stage_inputs(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
-                                     const int *tokens, uint32_t T) {
+static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                           uint32_t il, uint32_t T) {
+    return qwen4_graph_moe_impl(g, m, l, il, T, false);
+}
+
+static bool qwen4_graph_moe_last(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                                uint32_t il, uint32_t T) {
+    return T >= 1u && T <= 3u && qwen4_graph_moe_impl(g, m, l, il, T, true);
+}
+
+/* Only the next chunk's n-gram disk reads run on this worker.  It owns its
+ * output and a copy of the PLE history; GPU writes and live graph state stay
+ * on the session thread. */
+typedef struct {
+    pthread_t thread;
+    const ds4_model *model;
+    const int *tokens;
+    uint32_t count;
+    int ple_prev[DS4_MAX_PLE_NGRAM];
+    float *rows;
+    bool ok;
+    int error;
+    double read_sec;
+} qwen4_ple_prefetch;
+
+static void *qwen4_ple_prefetch_run(void *context) {
+    qwen4_ple_prefetch *p = context;
+    const double started = now_sec();
+    uint32_t ids[256 * DS4_MAX_PLE_HEADS];
+    for (uint32_t t = 0; t < p->count; t++) {
+        qwen4_ple_step(p->tokens[t], p->ple_prev, ids + (t % 256u) * DS4_N_PLE_HEADS);
+        if (t % 256u == 255u || t + 1u == p->count) {
+            const uint32_t start = t / 256u * 256u;
+            if (!qwen4_ngram_read(p->model, ids, (t - start + 1u) * DS4_N_PLE_HEADS,
+                                  p->rows + (uint64_t)start * DS4_N_EMBD)) {
+                p->error = errno;
+                p->read_sec = now_sec() - started;
+                return NULL;
+            }
+        }
+    }
+    p->ok = true;
+    p->read_sec = now_sec() - started;
+    return NULL;
+}
+
+static bool qwen4_graph_mtp_cache_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                        const ds4_weights *w, uint32_t row,
+                                        const int *next_tokens, uint32_t T, uint32_t idx);
+static bool qwen4_graph_mtp_boundary(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                     const ds4_weights *w, int next_token) {
+    if (!g->mtp_R || !g->pos) return true;
+    if (!g->mtp_tail_valid || g->mtp_tail_pos + 1u != g->pos || g->mtp_pos + 1u < g->pos)
+        return false;
+    if (!g->mtp_tail_cached || g->mtp_tail_next_token != next_token || g->mtp_pos < g->pos) {
+        ds4_gpu_tensor *R = g->R;
+        g->R = g->mtp_tail_R;
+        const bool ok = qwen4_graph_mtp_cache_steps(g, m, w, 0, &next_token, 1u, g->pos - 1u);
+        g->R = R;
+        if (!ok) return false;
+    }
+    /* Rows produced by a recursive draft beyond this boundary are provisional. */
+    g->mtp_pos = g->pos;
+    return true;
+}
+
+/* Stage the residual and position inputs independently of PLE disk reads. */
+static bool qwen4_graph_stage_embeddings(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                         const int *tokens, uint32_t T) {
+    /* The prefetch path stages inputs before forward_tokens_impl, so validate
+     * the whole chunk before reading any embedding or changing PLE history. */
+    for (uint32_t t = 0; t < T; t++) {
+        if (tokens[t] < 0 || tokens[t] >= (int)DS4_N_VOCAB) {
+            fprintf(stderr, "ds4: Qwen3.8 token id %d is outside the vocabulary\n", tokens[t]);
+            return false;
+        }
+    }
+    /* Repair the predictor tail before either staging path reuses scratch. */
+    if (!qwen4_graph_mtp_boundary(g, m, w, tokens[0])) return false;
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc;
     float *row = g->host_row;
     const ds4_vision_span *spans = g->vis_spans;
     size_t n_spans = g->vis_span_count;
     if (!spans) spans = qwen4_fake_spans(&n_spans);
+    /* The routing and block-output workspaces are idle until the first layer.
+     * Gather text embeddings once on the device, then expand the HC rows there. */
+#ifdef DS4_ROCM_BUILD
+    const bool device_rows = false;
+#else
+    const bool device_rows = T >= 128u && !n_spans && w->token_embd->type == DS4_TENSOR_BF16;
+#endif
+    if (device_rows &&
+        (!ds4_gpu_tensor_write(g->selected, 0, tokens, (uint64_t)T * sizeof(int32_t)) ||
+         !ds4_gpu_glm53_embedding_bf16(g->blk, m->map, m->size, w->token_embd->abs_offset,
+                                       g->selected, T, E, DS4_N_VOCAB) ||
+         !ds4_gpu_repeat_hc_rows_tensor(g->R, g->blk, T, E, hc))) return false;
     for (uint32_t t = 0; t < T; t++) {
-        float *dst = row + (uint64_t)t * hc_dim;
-        const float *img = n_spans ? qwen4_span_row(spans, n_spans, g->pos + t) : NULL;
-        if (img) memcpy(dst, img, E * sizeof(float));
-        else qwen4_ref_row(m, w->token_embd, (uint64_t)tokens[t], dst);
-        for (uint32_t s = 1; s < hc; s++) memcpy(dst + (uint64_t)s * E, dst, E * sizeof(float));
+        if (!device_rows) {
+            float *dst = row + (uint64_t)t * hc_dim;
+            const float *img = n_spans ? qwen4_span_row(spans, n_spans, g->pos + t) : NULL;
+            if (img) memcpy(dst, img, E * sizeof(float));
+            else qwen4_ref_row(m, w->token_embd, (uint64_t)tokens[t], dst);
+            for (uint32_t s = 1; s < hc; s++) memcpy(dst + (uint64_t)s * E, dst, E * sizeof(float));
+        }
         qwen4_mrope_pos(spans, n_spans, g->pos + t, &g->mrope_delta, g->host_pos3 + (uint64_t)t * 4u);
         g->host_pos3[(uint64_t)t * 4u + 3u] = 0;
         if (t == 0 && g->snap_after_first) g->snap_mrope_delta = g->mrope_delta;
         if (t == 1u && g->snap_after_second) g->snap2_mrope_delta = g->mrope_delta;
     }
-    if (!ds4_gpu_tensor_write(g->R, 0, row, (uint64_t)T * hc_dim * sizeof(float)) ||
-        !ds4_gpu_tensor_write(g->pos3, (uint64_t)g->pos * 16u, g->host_pos3, (uint64_t)T * 16u))
-        return false;
+    return (device_rows || ds4_gpu_tensor_write(g->R, 0, row, (uint64_t)T * hc_dim * sizeof(float))) &&
+           ds4_gpu_tensor_write(g->pos3, (uint64_t)g->pos * 16u, g->host_pos3, (uint64_t)T * 16u);
+}
+
+/* host side: the PLE n-gram gather.  Only layer DS4_N_PLE_LAYER reads it, so
+ * the caller commits the layers before it first and the GPU runs them while
+ * the rows come from disk. */
+static bool qwen4_graph_stage_ple(ds4_qwen4_gpu_graph *g, const ds4_model *m, const int *tokens,
+                                  uint32_t T, const float *prefetched_ple) {
+    const uint32_t E = DS4_N_EMBD;
+    float *row = g->host_row;
     uint32_t ids[256 * DS4_MAX_PLE_HEADS];
     for (uint32_t t = 0; t < T; t++) {
         qwen4_ple_step(tokens[t], g->ple_prev, ids + (t % 256u) * DS4_N_PLE_HEADS);
@@ -61289,7 +63125,7 @@ static bool qwen4_graph_stage_inputs(ds4_qwen4_gpu_graph *g, const ds4_model *m,
             memcpy(g->snap2_ple_prev, g->ple_prev, sizeof(g->snap2_ple_prev));
             g->snap2_pos = g->pos + 2u;
         }
-        if (t % 256u == 255u || t + 1 == T) {
+        if (!prefetched_ple && (t % 256u == 255u || t + 1 == T)) {
             const uint32_t start = t / 256u * 256u;
             if (!qwen4_ngram_read(m, ids, (t-start+1u) * DS4_N_PLE_HEADS,
                                   row + (uint64_t)start * E)) {
@@ -61298,27 +63134,59 @@ static bool qwen4_graph_stage_inputs(ds4_qwen4_gpu_graph *g, const ds4_model *m,
             }
         }
     }
-    return ds4_gpu_tensor_write(g->ple_emb, 0, row, (uint64_t)T * E * sizeof(float)) != 0;
+    return ds4_gpu_tensor_write(g->ple_emb, 0, prefetched_ple ? prefetched_ple : row,
+                                (uint64_t)T * E * sizeof(float)) != 0;
 }
+
+static bool qwen4_graph_stage_inputs(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                     const int *tokens, uint32_t T, const float *prefetched_ple) {
+    return qwen4_graph_stage_embeddings(g, m, w, tokens, T) &&
+           qwen4_graph_stage_ple(g, m, tokens, T, prefetched_ple);
+}
+
+static int dfl_tap_mode_val(void) {
+    const char *v = getenv("DS4_DFLASH2_TAP_MODE");
+    return (v && v[0] && atoi(v) == 1) ? 1 : 4;
+}
+
+static bool qwen4_dflash2_commit_kv_encoded(ds4_qwen4_gpu_graph *g, uint32_t n_tokens, int32_t pos0);
 
 /* Forward T tokens at g->pos..; logits (optional) receive the last token's
  * row, or all T rows with all_rows (T <= n_logit_rows).  T <= cap_tokens;
  * everything is causal by construction because the recurrent kernels walk
  * tokens in order and attention reads the caches written for the same
  * chunk.  g->R keeps the pre-mixer streams of every row afterwards. */
-static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
-                                       const int *tokens, uint32_t T, float *logits_out, bool all_rows) {
+static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
+        const ds4_model *m, const ds4_weights *w, const int *tokens, uint32_t T,
+        float *logits_out, bool all_rows, bool inputs_staged, double stage_start,
+        int32_t *argmax_out) {
     if (!g || T == 0 || T > g->cap_tokens || g->pos + T > g->ctx_cap) return false;
     if (all_rows && T > g->n_logit_rows) return false;
-    for (uint32_t t = 0; t < T; t++) {
-        if (tokens[t] < 0 || tokens[t] >= (int)DS4_N_VOCAB) {
-            fprintf(stderr, "ds4: Qwen3.8 token id %d is outside the vocabulary\n", tokens[t]);
-            return false;
-        }
-    }
     const uint32_t pos0 = g->pos;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
+    int ple_prev_save[DS4_MAX_PLE_NGRAM] = {0};
+    const int32_t mrope_save = g->mrope_delta;
+    if (g->dfl_verify_ro) {
+        memcpy(ple_prev_save, g->ple_prev, sizeof(ple_prev_save));
+    }
+    uint32_t dfl_cap_skip = 0u;
+    uint32_t dfl_cap_cnt = 0u;
+    if (g->dfl_capture_explicit) {
+        dfl_cap_skip = g->dfl_capture_skip;
+        dfl_cap_cnt = g->dfl_capture_count;
+        g->dfl_capture_explicit = false;
+        if (dfl_cap_skip > T) dfl_cap_skip = T;
+        if (dfl_cap_cnt > T - dfl_cap_skip) dfl_cap_cnt = T - dfl_cap_skip;
+        if (dfl_cap_cnt > DS4_DFLASH2_WIN) {
+            dfl_cap_skip += dfl_cap_cnt - DS4_DFLASH2_WIN;
+            dfl_cap_cnt = DS4_DFLASH2_WIN;
+        }
+    } else if (g->dfl_state) {
+        dfl_cap_cnt = T > DS4_DFLASH2_WIN ? DS4_DFLASH2_WIN : T;
+        dfl_cap_skip = T - dfl_cap_cnt;
+    }
+    const int dfl_tap_mode = dfl_tap_mode_val();
     static int timing = -1;
     if (timing < 0) {
         const char *tv = getenv("DS4_QWEN4_TIMING");
@@ -61335,10 +63203,33 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
             flush_layer = (uint32_t)layer;
         }
     }
-    const double t0 = timing ? now_sec() : 0.0;
-    if (!qwen4_graph_stage_inputs(g, m, w, tokens, T)) return false;
+    const double t0 = timing ? (inputs_staged ? stage_start : now_sec()) : 0.0;
+#ifdef __APPLE__
+    /* Layer zero does not use the n-grams. Let Metal run it while the
+     * CPU reads the prompt rows from disk, just as it does for decode.
+     * Multi-chunk prefill can already have the next rows staged. */
+    const bool ple_overlap = !inputs_staged &&
+                             (T == 1 || (!m->ngram_memory && (g->dfl_verify_ro || T >= 128))) &&
+                             !getenv("DS4_QWEN4_NO_PLE_OVERLAP");
+#else
+    const bool ple_overlap = false;
+#endif
+    if (!inputs_staged && (!qwen4_graph_stage_embeddings(g, m, w, tokens, T) ||
+        (!ple_overlap && !qwen4_graph_stage_ple(g, m, tokens, T, NULL)))) {
+        if (g->dfl_verify_ro) {
+            memcpy(g->ple_prev, ple_prev_save, sizeof(g->ple_prev));
+            g->mrope_delta = mrope_save;
+        }
+        return false;
+    }
     const double t1 = timing ? now_sec() : 0.0;
-    if (!glm_graph_begin_commands_if_needed()) return false;
+    if (!glm_graph_begin_commands_if_needed()) {
+        if (g->dfl_verify_ro) {
+            memcpy(g->ple_prev, ple_prev_save, sizeof(g->ple_prev));
+            g->mrope_delta = mrope_save;
+        }
+        return false;
+    }
     bool ok = true;
     /* DS4_QWEN4_TIMING=2 on prefill batches: sync after each stage group and
      * report GPU ms per group (adds sync overhead; diagnostics only) */
@@ -61354,22 +63245,70 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
             glm_graph_begin_commands_if_needed(); \
         } \
     } while (0)
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    const bool capture_recurrent =
+        (T == 1u || (T == DS4_DFLASH2_BLOCK_SIZE && g->dfl_verify_ro)) &&
+        DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B &&
+        !inputs_staged && !g->mtp_R && !g->ssd_streaming &&
+        !g->dump_prompt_rows && !g->steer_dirs &&
+        !g->snap_after_first && !g->snap_after_second && !timing && ds4_gpu_decode_graphs_supported();
+    const uint32_t cg_dfl_tap = (g->dfl_state && g->dfl_model && dfl_cap_cnt > 0u) ? (dfl_tap_mode == 1 ? 2u : 1u) : 0u;
+    const uint32_t cg_variant = (DS4_VARIANT_QWEN4_35B & 0xffu) | ((T & 0xffu) << 8) |
+        ((dfl_cap_cnt & 0xffu) << 16) | ((g->dfl_verify_ro ? 1u : 0u) << 24) | (cg_dfl_tap << 25);
+#endif
     for (uint32_t il = 0; il < n_trunk && ok; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         if (ds4_qwen4_layer_is_ple(il)) {
-            ok = qwen4_gemv(g->ple_key, m, l->ple_key, g->ple_emb, T) &&
-                 qwen4_gemv(g->ple_val, m, l->ple_value, g->ple_emb, T) &&
+            if (ple_overlap) {
+                if (il > 0u) ok = ds4_gpu_flush_commands() != 0;
+                ok = ok && qwen4_graph_stage_ple(g, m, tokens, T, NULL);
+            }
+            const bool ple_paired = qwen4_cuda_q8_pair_ok(g, l->ple_key, l->ple_value, T) &&
+                ds4_gpu_qwen4_q8_pair_tensor(g->ple_key, g->ple_val, m->map, m->size,
+                    l->ple_key->abs_offset, l->ple_value->abs_offset, DS4_N_EMBD,
+                    l->ple_key->dim[1], l->ple_value->dim[1], g->ple_emb, T) != 0;
+            ok = ok &&
+                 (ple_paired ||
+                  (qwen4_gemv(g->ple_key, m, l->ple_key, g->ple_emb, T) &&
+                   qwen4_gemv(g->ple_val, m, l->ple_value, g->ple_emb, T))) &&
                  ds4_gpu_qwen4_ple_gate_tensor(g->ple_gated, g->ple_normed, g->R, g->ple_key, g->ple_val,
                                                m->map, m->size, l->ple_norm_key->abs_offset,
                                                l->ple_norm_query->abs_offset, l->ple_norm_conv->abs_offset,
-                                               T, DS4_N_EMBD, DS4_N_HC, DS4_RMS_EPS) &&
+                                               T, DS4_N_EMBD, DS4_N_HC, DS4_RMS_EPS);
+            if (ok && g->dfl_verify_ro && g->dfl_ver_ple_normed) {
+                ok = ds4_gpu_qwen4_copy_f32_tensor(g->dfl_ver_ple_normed, g->ple_normed,
+                                                   (uint64_t)T * hc_dim) != 0;
+            }
+            ok = ok &&
                  ds4_gpu_qwen4_ple_conv_tensor(g->R, g->ple_gated, g->ple_normed, g->ple_hist, m->map, m->size,
                                                l->ple_conv->abs_offset, l->ple_conv->type, T, hc_dim, DS4_N_PLE_CONV,
                                                DS4_N_PLE_NGRAM, g->snap_after_first ? g->snap_ple_hist : NULL, 0u,
                                                g->snap_after_second ? g->snap2_ple_hist : NULL, 1u);
         }
         QWEN4_PROF(0);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+        /* A recurrent layer reads no position argument. The PLE input has
+         * already been staged, and non-F16 HC injection keeps R and inj in place. */
+        ds4_decode_graph_key replay_key;
+        int replay_state = -1;
+        if (ok && capture_recurrent && ds4_qwen4_layer_is_linear(il) &&
+            l->hc_ffn_inject->type != DS4_TENSOR_F16) {
+            replay_key = (ds4_decode_graph_key){ .il = il, .island = 0, .variant = cg_variant, ._pad = dfl_cap_skip,
+                .cur_hc = g, .after_attn_hc = g->R, .after_ffn_hc = g->inj, .attn_norm = g->layer_lin_state[il] };
+            replay_state = ds4_gpu_decode_graph_begin(&replay_key);
+            if (replay_state == 1) goto qwen_layer_done;
+        }
+qwen_encode_layer:
+#endif
         if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, T);
+        if (ok && g->dfl_state && g->dfl_model && dfl_cap_cnt > 0u && il > 0u && dfl_tap_mode != 1) {
+            const int slot = ds4_dflash2_tap_slot(g->dfl_model, (int)(il - 1u));
+            if (slot >= 0) {
+                ok = ds4_gpu_dflash2_capture_tap_tensor(
+                    g->dfl_state->tap_buf, g->mixed, (uint32_t)slot,
+                    dfl_cap_skip, 0u, dfl_cap_cnt, DS4_N_EMBD) != 0;
+            }
+        }
         QWEN4_PROF(1);
         if (ok) {
             ok = ds4_qwen4_layer_is_linear(il) ? qwen4_graph_linear(g, m, l, il, T)
@@ -61382,7 +63321,19 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
             ok = qwen4_graph_apply_steering_attn(g, il, T);
         }
         QWEN4_PROF(ds4_qwen4_layer_is_linear(il) ? 2 : 3);
-        if (T == 1u && !g->mtp_R && DS4_N_HC == 4u && ds4_gpu_qwen4_decode_fusions_enabled() &&
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+        ds4_decode_graph_key replay_tail_key;
+        int replay_tail_state = -1;
+        if (ok && capture_recurrent && !ds4_qwen4_layer_is_linear(il) &&
+            l->hc_ffn_inject->type != DS4_TENSOR_F16) {
+            replay_tail_key = (ds4_decode_graph_key){ .il = il, .island = 1u, .variant = cg_variant, ._pad = dfl_cap_skip,
+                .cur_hc = g, .after_attn_hc = g->R, .after_ffn_hc = g->inj, .attn_norm = g->blk };
+            replay_tail_state = ds4_gpu_decode_graph_begin(&replay_tail_key);
+            if (replay_tail_state == 1) goto qwen_tail_done;
+        }
+qwen_encode_tail:
+#endif
+        if (T == 1u && !g->mtp_R && !g->dfl_verify_ro && DS4_N_HC == 4u && ds4_gpu_qwen4_decode_fusions_enabled() &&
             l->hc_ffn_inject->type == DS4_TENSOR_F16) {
             if (ok) ok = ds4_gpu_qwen4_hc_combine_norm_tensor(g->hc_u, g->blk, g->inj,
                 g->xn, g->inj_alt, g->R, m->map, m->size, l->hc_ffn_norm->abs_offset,
@@ -61401,28 +63352,63 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
             if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, T);
         }
         QWEN4_PROF(4);
-        if (ok) ok = qwen4_graph_moe(g, m, l, T);   /* the reduce folds the combine in */
+        if (ok) ok = qwen4_graph_moe(g, m, l, il, T);   /* the reduce folds the combine in */
         if (ok && g->dump_prompt_rows)
             metal_graph_debug_dump_tensor("qwen_router", g->router,
                                            (uint64_t)T * DS4_N_EXPERT, il, pos0);
         if (ok && g->dump_prompt_rows) qwen4_graph_dump_last_ffn(g, il, T);
         if (ok) ok = qwen4_graph_apply_steering_ffn(g, il, T);
+        if (ok && g->dfl_state && g->dfl_model && dfl_cap_cnt > 0u && dfl_tap_mode == 1) {
+            const int slot = ds4_dflash2_tap_slot(g->dfl_model, (int)il);
+            if (slot >= 0) {
+                ok = ds4_gpu_dflash2_capture_tap4_tensor(
+                    g->dfl_state->tap_buf, g->R, (uint32_t)slot,
+                    dfl_cap_skip, 0u, dfl_cap_cnt, DS4_N_EMBD, DS4_N_HC) != 0;
+            }
+        }
         QWEN4_PROF(5);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+        if (replay_tail_state == 0) {
+            if (!ok) ds4_gpu_decode_graph_abort(&replay_tail_key);
+            else if (ds4_gpu_decode_graph_end(&replay_tail_key) == 0) goto qwen_tail_done;
+            replay_tail_state = -1;
+            ok = true;
+            goto qwen_encode_tail;
+        }
+qwen_tail_done:
+        if (replay_state == 0) {
+            if (!ok) ds4_gpu_decode_graph_abort(&replay_key);
+            else if (ds4_gpu_decode_graph_end(&replay_key) == 0) goto qwen_layer_done;
+            /* No captured kernels ran. Encode this layer once on the ordinary
+             * stream, keeping any previously completed PLE work. */
+            replay_state = -1;
+            ok = true;
+            goto qwen_encode_layer;
+        }
+qwen_layer_done:
+#endif
         /* Submit this prefix while the host encodes the remaining layers.
          * Flush keeps the same ordered queue and retains pending buffers;
          * end_commands below waits for both batches before inputs are reused. */
-        if (ok && il + 1u == flush_layer) ok = ds4_gpu_flush_commands() != 0;
+        /* The PLE flush leaves the GPU only layer 1 while the host encodes
+         * the rest; a second flush hands it the next layers as well. */
+        if (ok && flush_layer && (il + 1u == flush_layer || (ple_overlap && il + 1u == 2u * flush_layer)))
+            ok = ds4_gpu_flush_commands() != 0;
     }
     if (prof_on) {
-        fprintf(stderr, "ds4: Qwen3.8 prefill stage ms/chunk (pos=%u T=%u ok=%d): "
+        fprintf(stderr, "ds4: %s prefill stage ms/chunk (pos=%u T=%u ok=%d): "
                 "ple %.1f hc_attn %.1f gdn %.1f attn %.1f hc_ffn %.1f moe %.1f\n",
-                pos0, T, ok ? 1 : 0, 1000.0 * prof[0], 1000.0 * prof[1],
+                DS4_MODEL_SHAPE_NAME, pos0, T, ok ? 1 : 0, 1000.0 * prof[0], 1000.0 * prof[1],
                 1000.0 * prof[2], 1000.0 * prof[3], 1000.0 * prof[4], 1000.0 * prof[5]);
     }
 #undef QWEN4_PROF
-    if (ok && logits_out && all_rows) {
+    if (ok && (logits_out || argmax_out) && all_rows) {
         ok = qwen4_graph_hc_mix(g, m, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, T) &&
              qwen4_gemv(g->logits, m, w->output, g->mixed, T);
+        if (ok && argmax_out && !logits_out && g->dfl_argmax_ids && g->dfl_argmax_scratch) {
+            ok = ds4_gpu_qwen4_argmax_batch_tensor(
+                g->dfl_argmax_ids, g->dfl_argmax_scratch, g->logits, T, DS4_N_VOCAB) != 0;
+        }
     } else if (ok && logits_out) {
         /* final mixer on the last token only */
         ds4_gpu_tensor *last = ds4_gpu_tensor_view(g->R, (uint64_t)(T - 1u) * hc_dim * sizeof(float),
@@ -61437,24 +63423,48 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         }
         if (ok) ok = qwen4_gemv(g->logits, m, w->output, g->mixed, 1);
     }
+    if (ok && g->mtp_R) {
+        const uint64_t row_bytes = (uint64_t)hc_dim * sizeof(float);
+        ok = ds4_gpu_tensor_copy(g->mtp_tail_R, 0, g->R, (uint64_t)(T - 1u) * row_bytes, row_bytes) != 0;
+        if (ok && g->snap_after_first)
+            ok = ds4_gpu_tensor_copy(g->snap_tail_R, 0, g->R, 0, row_bytes) != 0;
+        if (ok && g->snap_after_second)
+            ok = ds4_gpu_tensor_copy(g->snap2_tail_R, 0, g->R, row_bytes, row_bytes) != 0;
+    }
+    if (ok && !g->dfl_verify_ro && g->dfl_state && dfl_cap_cnt > 0u) {
+        ok = qwen4_dflash2_commit_kv_encoded(g, dfl_cap_cnt, (int32_t)(pos0 + dfl_cap_skip));
+    }
     const double t2 = timing ? now_sec() : 0.0;
     if (!ds4_gpu_end_commands()) ok = false;
     const double t3 = timing ? now_sec() : 0.0;
     if (ok && logits_out) {
         const uint64_t rows = all_rows ? T : 1u;
         ok = ds4_gpu_tensor_read(g->logits, 0, logits_out, rows * DS4_N_VOCAB * sizeof(float)) != 0;
+    } else if (ok && argmax_out && all_rows && g->dfl_argmax_ids) {
+        ok = ds4_gpu_tensor_read(g->dfl_argmax_ids, 0, argmax_out, (uint64_t)T * sizeof(int32_t)) != 0;
     }
     if (timing) {
         static double acc[4];
         static int n_calls;
         acc[0] += t1 - t0; acc[1] += t2 - t1; acc[2] += t3 - t2; acc[3] += now_sec() - t3;
         if (++n_calls % 50 == 0) {
-            fprintf(stderr, "ds4: Qwen3.8 forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f\n", T,
+            fprintf(stderr, "ds4: %s forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f\n", DS4_MODEL_SHAPE_NAME, T,
                     1e3 * acc[0] / 50, 1e3 * acc[1] / 50, 1e3 * acc[2] / 50, 1e3 * acc[3] / 50);
             memset(acc, 0, sizeof(acc));
         }
     }
-    if (ok) g->pos += T;
+    if (g->dfl_verify_ro) {
+        memcpy(g->ple_prev, ple_prev_save, sizeof(g->ple_prev));
+        g->mrope_delta = mrope_save;
+    } else if (ok) {
+        g->pos += T;
+        if (g->dfl_state) g->dfl_state->kv_pos = g->pos;
+        if (g->mtp_R) {
+            g->mtp_tail_pos = g->pos - 1u;
+            g->mtp_tail_valid = true;
+            g->mtp_tail_cached = false;
+        }
+    }
     if (g->snap_after_first) {
         g->snap_valid = ok;
         g->snap_after_first = false;
@@ -61464,6 +63474,16 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         g->snap_after_second = false;
     }
     return ok;
+}
+
+static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                       const int *tokens, uint32_t T, float *logits_out, bool all_rows) {
+    return qwen4_graph_forward_tokens_impl(g, m, w, tokens, T, logits_out, all_rows, false, 0.0, NULL);
+}
+
+static bool qwen4_graph_forward_tokens_argmax(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                              const int *tokens, uint32_t T, int32_t *argmax_out) {
+    return qwen4_graph_forward_tokens_impl(g, m, w, tokens, T, NULL, true, false, 0.0, argmax_out);
 }
 
 static bool qwen4_graph_forward_token(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -61476,9 +63496,9 @@ static bool qwen4_graph_forward_token(ds4_qwen4_gpu_graph *g, const ds4_model *m
  * saving to it (save) or restoring from it. */
 static bool qwen4_graph_state_copy_set(ds4_qwen4_gpu_graph *g, bool save,
                                        ds4_gpu_tensor **snap_state, ds4_gpu_tensor **snap_hist,
-                                       ds4_gpu_tensor **snap_ple, int *snap_prev,
+                                       ds4_gpu_tensor **snap_ple, ds4_gpu_tensor *snap_tail, int *snap_prev,
                                        uint32_t *snap_pos, int32_t *snap_mrope) {
-    if (!*snap_ple) return false;
+    if (!*snap_ple || !snap_tail) return false;
     const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
     const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
     const uint64_t state_bytes = v_dim * DS4_N_LIN_HEAD_DIM * sizeof(float);
@@ -61497,6 +63517,11 @@ static bool qwen4_graph_state_copy_set(ds4_qwen4_gpu_graph *g, bool save,
         ok = ds4_gpu_tensor_copy(save ? *snap_ple : g->ple_hist, 0,
                                  save ? g->ple_hist : *snap_ple, 0, ple_bytes) != 0;
     }
+    if (ok) {
+        const uint64_t bytes = (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float);
+        ok = ds4_gpu_tensor_copy(save ? snap_tail : g->mtp_tail_R, 0,
+                                 save ? g->mtp_tail_R : snap_tail, 0, bytes) != 0;
+    }
     if (!ds4_gpu_end_commands()) ok = false;
     if (save) {
         memcpy(snap_prev, g->ple_prev, sizeof(g->ple_prev));
@@ -61506,25 +63531,30 @@ static bool qwen4_graph_state_copy_set(ds4_qwen4_gpu_graph *g, bool save,
         memcpy(g->ple_prev, snap_prev, sizeof(g->ple_prev));
         g->pos = *snap_pos;
         g->mrope_delta = *snap_mrope;
+        g->mtp_tail_valid = ok && g->pos != 0;
+        g->mtp_tail_cached = false;
+        g->mtp_tail_pos = g->pos ? g->pos - 1u : 0u;
+        g->mtp_last_rows = 0;
+        if (g->mtp_pos >= g->pos) g->mtp_pos = g->pos ? g->pos - 1u : 0u;
     }
     return ok;
 }
 
 static bool qwen4_graph_state_copy(ds4_qwen4_gpu_graph *g, bool save) {
     return qwen4_graph_state_copy_set(g, save, g->snap_lin_state, g->snap_lin_hist,
-                                      &g->snap_ple_hist, g->snap_ple_prev,
+                                      &g->snap_ple_hist, g->snap_tail_R, g->snap_ple_prev,
                                       &g->snap_pos, &g->snap_mrope_delta);
 }
 
 static bool qwen4_graph_state_copy2(ds4_qwen4_gpu_graph *g, bool save) {
     return qwen4_graph_state_copy_set(g, save, g->snap2_lin_state, g->snap2_lin_hist,
-                                      &g->snap2_ple_hist, g->snap2_ple_prev,
+                                      &g->snap2_ple_hist, g->snap2_tail_R, g->snap2_ple_prev,
                                       &g->snap2_pos, &g->snap2_mrope_delta);
 }
 
 static bool qwen4_graph_state_copy0(ds4_qwen4_gpu_graph *g, bool save) {
     return qwen4_graph_state_copy_set(g, save, g->snap0_lin_state, g->snap0_lin_hist,
-                                      &g->snap0_ple_hist, g->snap0_ple_prev,
+                                      &g->snap0_ple_hist, g->snap0_tail_R, g->snap0_ple_prev,
                                       &g->snap0_pos, &g->snap0_mrope_delta);
 }
 
@@ -61553,6 +63583,12 @@ static bool qwen4_graph_state_swap(ds4_qwen4_gpu_graph *g) {
     memcpy(g->ple_prev, g->snap_ple_prev, sizeof(g->ple_prev));
     g->pos = g->snap_pos;
     g->mrope_delta = g->snap_mrope_delta;
+    t = g->mtp_tail_R; g->mtp_tail_R = g->snap_tail_R; g->snap_tail_R = t;
+    g->mtp_tail_valid = g->pos != 0;
+    g->mtp_tail_cached = false;
+    g->mtp_tail_pos = g->pos ? g->pos - 1u : 0u;
+    g->mtp_last_rows = 0;
+    if (g->mtp_pos >= g->pos) g->mtp_pos = g->pos ? g->pos - 1u : 0u;
     g->snap_valid = false;
     return true;
 }
@@ -61561,7 +63597,7 @@ static bool qwen4_graph_state_swap(ds4_qwen4_gpu_graph *g) {
  * become a supposedly valid snapshot on the next attempt. */
 static bool qwen4_graph_ensure_snapshot(ds4_qwen4_gpu_graph *g,
                                         ds4_gpu_tensor **state, ds4_gpu_tensor **hist,
-                                        ds4_gpu_tensor **ple) {
+                                        ds4_gpu_tensor **ple, ds4_gpu_tensor **tail) {
     if (*ple) return true;
     if (!g->snap_ple_hist) return false;
     const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
@@ -61571,6 +63607,8 @@ static bool qwen4_graph_ensure_snapshot(ds4_qwen4_gpu_graph *g,
     *ple = qwen4_graph_alloc_f32((uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM *
                                               (uint64_t)DS4_N_EMBD * DS4_N_HC);
     if (!*ple) return false;
+    *tail = qwen4_graph_alloc_f32((uint64_t)DS4_N_EMBD * DS4_N_HC);
+    if (!*tail) { ds4_gpu_tensor_free(*ple); *ple = NULL; return false; }
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         if (!g->snap_lin_state[il]) continue;
         state[il] = qwen4_graph_alloc_f32(state_n);
@@ -61582,7 +63620,8 @@ static bool qwen4_graph_ensure_snapshot(ds4_qwen4_gpu_graph *g,
                 state[j] = hist[j] = NULL;
             }
             ds4_gpu_tensor_free(*ple);
-            *ple = NULL;
+            ds4_gpu_tensor_free(*tail);
+            *ple = *tail = NULL;
             return false;
         }
     }
@@ -61591,7 +63630,7 @@ static bool qwen4_graph_ensure_snapshot(ds4_qwen4_gpu_graph *g,
 
 /* Depth-2 sessions never pay for the second verifier snapshot. */
 static bool qwen4_graph_ensure_snap2(ds4_qwen4_gpu_graph *g) {
-    return qwen4_graph_ensure_snapshot(g, g->snap2_lin_state, g->snap2_lin_hist, &g->snap2_ple_hist);
+    return qwen4_graph_ensure_snapshot(g, g->snap2_lin_state, g->snap2_lin_hist, &g->snap2_ple_hist, &g->snap2_tail_R);
 }
 
 /* Allocate the pre-verify snapshot set on the first exact-sampling cycle.
@@ -61599,7 +63638,7 @@ static bool qwen4_graph_ensure_snap2(ds4_qwen4_gpu_graph *g) {
  * failed allocation only means boundary resamples fall back to the old
  * reset-and-replay rewind. */
 static bool qwen4_graph_ensure_snap0(ds4_qwen4_gpu_graph *g) {
-    return qwen4_graph_ensure_snapshot(g, g->snap0_lin_state, g->snap0_lin_hist, &g->snap0_ple_hist);
+    return qwen4_graph_ensure_snapshot(g, g->snap0_lin_state, g->snap0_lin_hist, &g->snap0_ple_hist, &g->snap0_tail_R);
 }
 
 /* Same swap-restore against the second snapshot (state after row 1) for a
@@ -61621,25 +63660,36 @@ static bool qwen4_graph_state_swap2(ds4_qwen4_gpu_graph *g) {
     memcpy(g->ple_prev, g->snap2_ple_prev, sizeof(g->ple_prev));
     g->pos = g->snap2_pos;
     g->mrope_delta = g->snap2_mrope_delta;
+    t = g->mtp_tail_R; g->mtp_tail_R = g->snap2_tail_R; g->snap2_tail_R = t;
+    g->mtp_tail_valid = g->pos != 0;
+    g->mtp_tail_cached = false;
+    g->mtp_tail_pos = g->pos ? g->pos - 1u : 0u;
+    g->mtp_last_rows = 0;
+    if (g->mtp_pos >= g->pos) g->mtp_pos = g->pos ? g->pos - 1u : 0u;
     g->snap2_valid = false;
     return true;
 }
 
+/* Each staged EH row has one zero half. The Q8 kernel skips its quantized
+ * products while retaining the full projection's reduction order. */
+static bool qwen4_graph_mtp_project(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                    const ds4_layer_weights *l, uint32_t T) {
+#ifdef DS4_HAS_QWEN4_METAL
+    if (l->nextn_eh_proj->type == DS4_TENSOR_Q8_0)
+        return ds4_gpu_qwen4_mtp_project_tensor(g->mtp_proj, g->mtp_cat, m->map, m->size,
+            l->nextn_eh_proj->abs_offset, DS4_N_EMBD, DS4_N_HC, T) != 0;
+#endif
+    return qwen4_gemv(g->mtp_proj, m, l->nextn_eh_proj, g->mtp_cat, T * (DS4_N_HC + 1u));
+}
+
 /* The steering bank contains trunk layers only. The predictor remains
- * unsteered; its drafts are verified by the steered target trunk.
- * One to three causal predictor steps at idx, using consecutive rows of the
- * trunk's pre-mixer streams and the embeddings of their following tokens.
- * The nextn layer runs on its own residual; want_logits returns the last
- * row only. Batching catches up accepted drafts and predicts again with
- * one command submission and one set of weight reads. */
-static bool qwen4_graph_mtp_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
-                                 uint32_t row, const int *next_tokens, uint32_t T, uint32_t idx, bool want_logits,
-                                 float *logits_out, int *draft_out) {
-    if (!g->mtp_R || T == 0u || T > 3u || idx > g->ctx_cap || T > g->ctx_cap - idx ||
-        row > g->cap_tokens || T > g->cap_tokens - row) return false;
+ * unsteered; its drafts are verified by the steered target trunk. Each row
+ * uses a trunk pre-mixer stream and the embedding of its following token,
+ * producing the predictor's own residual without modifying the trunk. */
+static bool qwen4_graph_mtp_input(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                   uint32_t row, const int *next_tokens, uint32_t T) {
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
-    const uint32_t il = DS4_N_LAYER - 1u;
-    const ds4_layer_weights *l = &w->layer[il];
+    const ds4_layer_weights *l = &w->layer[DS4_N_LAYER - 1u];
     for (uint32_t t = 0; t < T; t++) {
         if (next_tokens[t] < 0 || next_tokens[t] >= (int)DS4_N_VOCAB) return false;
         qwen4_ref_row(m, w->token_embd, (uint64_t)next_tokens[t], g->host_row + (uint64_t)t * E);
@@ -61663,7 +63713,7 @@ static bool qwen4_graph_mtp_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
         ds4_gpu_tensor_free(R_row);
         ds4_gpu_tensor_free(e_row);
     }
-    if (ok) ok = qwen4_gemv(g->mtp_proj, m, l->nextn_eh_proj, g->mtp_cat, T * (hc + 1u));
+    if (ok) ok = qwen4_graph_mtp_project(g, m, l, T);
     for (uint32_t t = 0; t < T && ok; t++) {
         ds4_gpu_tensor *proj_row = ds4_gpu_tensor_view(g->mtp_proj, t * proj_bytes, proj_bytes);
         ds4_gpu_tensor *R_row = ds4_gpu_tensor_view(g->mtp_R, t * hc * emb_bytes, hc * emb_bytes);
@@ -61673,10 +63723,95 @@ static bool qwen4_graph_mtp_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
     }
     g->R = g->mtp_R;
     if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, T);
+    g->R = R_save;
+    return ok;
+}
+
+/* Build only the predictor's attention cache. Historical KV depends on
+ * its input projection, not its attention output or routed FFN. Three rows
+ * reuse the existing draft scratch and never stream predictor experts. */
+static bool qwen4_graph_mtp_cache_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                        const ds4_weights *w, uint32_t row,
+                                        const int *next_tokens, uint32_t T, uint32_t idx) {
+    if (!g->mtp_R || !T || T > 3u || idx > g->mtp_pos || idx > g->ctx_cap ||
+        T > g->ctx_cap - idx || row > g->cap_tokens || T > g->cap_tokens - row) return false;
+    ds4_gpu_tensor *R = g->R;
+    bool ok = qwen4_graph_mtp_input(g, m, w, row, next_tokens, T);
+    g->R = g->mtp_R;
+    if (ok) ok = qwen4_graph_attention_cache(g, m, &w->layer[DS4_N_LAYER - 1u],
+                                             DS4_N_LAYER - 1u, idx, T, true);
+    g->R = R;
+    if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
+    g->mtp_last_rows = 0;  /* staged inputs are not recursive predictor outputs */
+    if (ok) {
+        g->mtp_pos = idx + T;
+        if (g->mtp_tail_valid && idx + T - 1u == g->mtp_tail_pos) {
+            g->mtp_tail_cached = true;
+            g->mtp_tail_next_token = next_tokens[T - 1u];
+        }
+    }
+    return ok;
+}
+
+/* Skip historical projections without exposing stale or unwritten rows to
+ * predictor attention. Zero keys still participate in its softmax: this is
+ * a cold draft prefix, not an exact replacement for the prepared history.
+ * Target caches/logits and subsequent draft verification are unchanged. */
+static bool qwen4_graph_mtp_cache_cold(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                      const ds4_weights *w, uint32_t idx, uint32_t T) {
+    if (!g->mtp_R || !T || idx > g->mtp_pos || idx > g->ctx_cap ||
+        T > g->ctx_cap - idx) return false;
+    /* Metal fills shared tensors on the host. Drain prior work before
+     * clearing them; CUDA fills are ordered before the pooling dispatch. */
+    if (!ds4_gpu_synchronize()) return false;
+    const uint32_t il = DS4_N_LAYER - 1u;
+    const uint64_t kv_bytes = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
+    const uint64_t ik_bytes = (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+    ds4_gpu_tensor *cache[] = {g->layer_k_cache[il], g->layer_v_cache[il], g->layer_ik_cache[il]};
+    const uint64_t row_bytes[] = {kv_bytes, kv_bytes, ik_bytes};
+    bool ok = true;
+    for (uint32_t i = 0; i < 3u && ok; i++) {
+        const uint64_t bytes = T * row_bytes[i];
+        ds4_gpu_tensor *view = ds4_gpu_tensor_view(cache[i], idx * row_bytes[i], bytes);
+        /* IEEE half and float share the all-zero representation. */
+        ok = view && bytes % sizeof(float) == 0 &&
+             ds4_gpu_tensor_fill_f32(view, 0.0f, bytes / sizeof(float));
+        ds4_gpu_tensor_free(view);
+    }
+    const uint32_t first_block = idx / 4u, n_blocks_after = (idx + T) / 4u;
+    if (ok && n_blocks_after > first_block) {
+        /* An append may complete a block containing real, retained keys.
+         * Re-pool it rather than erasing that part of the existing prefix. */
+        ok = glm_graph_begin_commands_if_needed() &&
+             ds4_gpu_qwen4_idx_block_key_tensor(g->layer_block_key[il], g->layer_ik_cache[il],
+                 g->pos3, m->map, m->size, w->layer[il].indexer_k_norm->abs_offset,
+                 first_block, n_blocks_after - first_block, 4u, DS4_N_INDEXER_HEAD_DIM,
+                 DS4_N_ROT, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS);
+    }
+    if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
+    g->mtp_last_rows = 0;
+    if (ok) g->mtp_pos = idx + T;
+    return ok;
+}
+
+/* Catch up one to three consecutive predictor rows. Only the final row's
+ * output feeds the head or recursive draft; earlier rows contribute KV. */
+static bool qwen4_graph_mtp_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                 uint32_t row, const int *next_tokens, uint32_t T, uint32_t idx, bool want_logits,
+                                 float *logits_out, int *draft_out) {
+    if (!g->mtp_R || T == 0u || T > 3u || idx > g->mtp_pos || idx > g->ctx_cap || T > g->ctx_cap - idx ||
+        row > g->cap_tokens || T > g->cap_tokens - row) return false;
+    const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
+    const uint32_t il = DS4_N_LAYER - 1u;
+    const ds4_layer_weights *l = &w->layer[il];
+    ds4_gpu_tensor *R_save = g->R;
+    const uint64_t emb_bytes = (uint64_t)E * sizeof(float);
+    bool ok = qwen4_graph_mtp_input(g, m, w, row, next_tokens, T);
+    g->R = g->mtp_R;
     if (ok) ok = qwen4_graph_attention(g, m, l, il, idx, T);
     if (ok) ok = ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, T, E, hc) != 0;
     if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, T);
-    if (ok) ok = qwen4_graph_moe(g, m, l, T);
+    if (ok) ok = qwen4_graph_moe_last(g, m, l, il, T);
     ds4_gpu_tensor *last = NULL;
     const char *argmax_env = getenv("DS4_QWEN4_MTP_GPU_ARGMAX");
     const bool gpu_argmax = want_logits && draft_out && !logits_out &&
@@ -61716,6 +63851,10 @@ static bool qwen4_graph_mtp_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
     if (ok) {
         g->mtp_pos = idx + T;
         g->mtp_last_rows = T;
+        if (g->mtp_tail_valid && idx + T - 1u == g->mtp_tail_pos) {
+            g->mtp_tail_cached = true;
+            g->mtp_tail_next_token = next_tokens[T - 1u];
+        }
     }
     return ok;
 }
@@ -61729,13 +63868,17 @@ static bool qwen4_graph_mtp_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
 static bool qwen4_graph_mtp_chain_step(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                        int next_token, uint32_t idx, int *draft_out) {
     if (!g->mtp_R || g->mtp_last_rows == 0u || g->mtp_last_rows > 3u || !draft_out ||
-        idx >= g->ctx_cap || next_token < 0 || next_token >= (int)DS4_N_VOCAB) return false;
+        idx > g->mtp_pos || idx >= g->ctx_cap || next_token < 0 || next_token >= (int)DS4_N_VOCAB) return false;
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
     const uint32_t il = DS4_N_LAYER - 1u;
     const ds4_layer_weights *l = &w->layer[il];
     const uint64_t emb_bytes = (uint64_t)E * sizeof(float);
     const uint64_t cat_bytes = (hc + 1u) * 2u * emb_bytes;
     const uint64_t proj_bytes = (hc + 1u) * emb_bytes;
+    uint32_t next_pos[4] = {0};
+    int32_t delta = g->mrope_delta;
+    qwen4_mrope_pos(NULL, 0, idx, &delta, next_pos);
+    if (!ds4_gpu_tensor_write(g->pos3, (uint64_t)idx * sizeof(next_pos), next_pos, sizeof(next_pos))) return false;
     qwen4_ref_row(m, w->token_embd, (uint64_t)next_token, g->host_row);
     if (!ds4_gpu_tensor_write(g->mtp_e, 0, g->host_row, emb_bytes) ||
         !glm_graph_begin_commands_if_needed()) return false;
@@ -61755,7 +63898,7 @@ static bool qwen4_graph_mtp_chain_step(ds4_qwen4_gpu_graph *g, const ds4_model *
         ds4_gpu_tensor_free(R_row);
         ds4_gpu_tensor_free(e_row);
     }
-    if (ok) ok = qwen4_gemv(g->mtp_proj, m, l->nextn_eh_proj, g->mtp_cat, hc + 1u);
+    if (ok) ok = qwen4_graph_mtp_project(g, m, l, 1u);
     if (ok) {
         ds4_gpu_tensor *proj_row = ds4_gpu_tensor_view(g->mtp_proj, 0, proj_bytes);
         ds4_gpu_tensor *R_row = ds4_gpu_tensor_view(g->mtp_R, 0, hc * emb_bytes);
@@ -61768,7 +63911,7 @@ static bool qwen4_graph_mtp_chain_step(ds4_qwen4_gpu_graph *g, const ds4_model *
     if (ok) ok = qwen4_graph_attention(g, m, l, il, idx, 1);
     if (ok) ok = ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, 1, E, hc) != 0;
     if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, 1);
-    if (ok) ok = qwen4_graph_moe(g, m, l, 1);
+    if (ok) ok = qwen4_graph_moe(g, m, l, il, 1);
     /* the chained draft only needs its argmax; DS4_QWEN4_MTP_DRAFT_ROWS can
      * score the frequent-token prefix exactly like the first draft's head */
     const uint32_t chain_head_rows = qwen4_mtp_draft_rows();
@@ -61801,6 +63944,269 @@ static bool qwen4_graph_mtp_step(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
     return qwen4_graph_mtp_steps(g, m, w, row, &next_token, 1u, idx, want_logits, logits_out, draft_out);
 }
 
+static bool dfl_upload_bf16(ds4_gpu_tensor **dst, const uint16_t *src, uint64_t numel) {
+    const uint64_t bytes = numel * 2ull;
+    *dst = ds4_gpu_tensor_alloc(bytes);
+    return *dst != NULL && ds4_gpu_tensor_write(*dst, 0, src, bytes) != 0;
+}
+
+static void ds4_dflash2_gpu_weights_free(ds4_engine *e) {
+    if (!e) return;
+    ds4_gpu_tensor_free(e->dfl_gpu.fc);
+    ds4_gpu_tensor_free(e->dfl_gpu.hidden_norm);
+    ds4_gpu_tensor_free(e->dfl_gpu.final_norm);
+    ds4_gpu_tensor_free(e->dfl_gpu.sel_hp);
+    ds4_gpu_tensor_free(e->dfl_gpu.sel_pred);
+    ds4_gpu_tensor_free(e->dfl_gpu.sel_succ);
+    ds4_gpu_tensor_free(e->dfl_gpu.rope_inv);
+    ds4_gpu_tensor_free(e->dfl_gpu.suppress_bits);
+    for (uint32_t l = 0; l < DS4_DFLASH2_LAYERS; l++) {
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].ln1);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].ln2);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].q_norm);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].k_norm);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].abase);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].mbase);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].akp);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].mkp);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].qkv);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].o);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].gate);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].up);
+        ds4_gpu_tensor_free(e->dfl_gpu.layers[l].down);
+    }
+    free(e->dfl_gpu.mask_emb);
+    memset(&e->dfl_gpu, 0, sizeof(e->dfl_gpu));
+}
+
+static bool ds4_dflash2_gpu_weights_upload(ds4_engine *e) {
+    if (!e || !e->dflash2) return true;
+    const ds4_dflash2_model *m = e->dflash2;
+    const uint64_t H = m->cfg.hidden_size;
+    const uint64_t I = m->cfg.intermediate_size;
+    const uint64_t V = m->cfg.vocab_size;
+    const uint64_t Qdim = (uint64_t)m->cfg.num_heads * m->cfg.head_dim;
+    const uint64_t KVdim = (uint64_t)m->cfg.num_kv_heads * m->cfg.head_dim;
+    const uint64_t HD = m->cfg.head_dim;
+    const uint64_t DYN = m->cfg.conv_dyn;
+    const uint64_t RK = m->cfg.selector_rank;
+
+    bool ok = true;
+    ok = ok && dfl_upload_bf16(&e->dfl_gpu.fc, m->fc, H * 5u * H);
+    ok = ok && dfl_upload_bf16(&e->dfl_gpu.hidden_norm, m->hidden_norm, H);
+    ok = ok && dfl_upload_bf16(&e->dfl_gpu.final_norm, m->final_norm, H);
+    ok = ok && dfl_upload_bf16(&e->dfl_gpu.sel_hp, m->sel_hp, RK * H);
+    ok = ok && dfl_upload_bf16(&e->dfl_gpu.sel_pred, m->sel_pred, V * RK);
+    ok = ok && dfl_upload_bf16(&e->dfl_gpu.sel_succ, m->sel_succ, V * RK);
+    if (ok) {
+        const uint64_t rb = (uint64_t)(HD / 2u) * sizeof(float);
+        e->dfl_gpu.rope_inv = ds4_gpu_tensor_alloc(rb);
+        ok = e->dfl_gpu.rope_inv != NULL &&
+             ds4_gpu_tensor_write(e->dfl_gpu.rope_inv, 0, m->rope_inv, rb) != 0;
+    }
+    for (uint32_t l = 0; l < m->cfg.num_layers && ok; l++) {
+        const ds4_dflash2_layer_host *lw = &m->layers[l];
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].ln1, lw->ln1, H);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].ln2, lw->ln2, H);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].q_norm, lw->q_norm, HD);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].k_norm, lw->k_norm, HD);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].abase, lw->abase, 4u * H);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].mbase, lw->mbase, 4u * H);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].akp, lw->akp, DYN * H);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].mkp, lw->mkp, DYN * H);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].qkv, lw->qkv, (Qdim + 2u * KVdim) * H);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].o, lw->o, H * Qdim);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].gate, lw->gate, I * H);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].up, lw->up, I * H);
+        ok = ok && dfl_upload_bf16(&e->dfl_gpu.layers[l].down, lw->down, H * I);
+    }
+    if (ok && e->weights.token_embd != NULL && m->cfg.mask_token_id >= 0 &&
+        (uint32_t)m->cfg.mask_token_id < DS4_N_VOCAB) {
+        e->dfl_gpu.mask_emb = xmalloc((size_t)H * sizeof(float));
+        qwen4_ref_row(&e->model, e->weights.token_embd, (uint64_t)m->cfg.mask_token_id,
+                      e->dfl_gpu.mask_emb);
+    } else {
+        ok = false;
+    }
+    if (ok && e->n_suppress_tokens > 0u && e->suppress_tokens) {
+        const uint32_t words = (DS4_N_VOCAB + 31u) / 32u;
+        uint32_t *bits = xcalloc(words, sizeof(uint32_t));
+        for (size_t i = 0; i < e->n_suppress_tokens; i++) {
+            const uint32_t tid = e->suppress_tokens[i];
+            if (tid < DS4_N_VOCAB) bits[tid >> 5] |= (1u << (tid & 31u));
+        }
+        e->dfl_gpu.suppress_bits = ds4_gpu_tensor_alloc((uint64_t)words * sizeof(uint32_t));
+        e->dfl_gpu.suppress_words = words;
+        ok = e->dfl_gpu.suppress_bits != NULL &&
+             ds4_gpu_tensor_write(e->dfl_gpu.suppress_bits, 0, bits, (uint64_t)words * sizeof(uint32_t)) != 0;
+        free(bits);
+    }
+    if (!ok) {
+        ds4_dflash2_gpu_weights_free(e);
+        return false;
+    }
+    e->dfl_gpu.loaded = true;
+    return true;
+}
+
+static bool qwen4_graph_enable_dflash2(ds4_qwen4_gpu_graph *g, ds4_engine *e) {
+    if (!g || !e || !e->dflash2 || !e->dfl_gpu.loaded) return false;
+    const ds4_dflash2_model *dm = e->dflash2;
+    const uint32_t B = dm->cfg.block_size;
+    const uint64_t hc_dim = (uint64_t)DS4_N_EMBD * DS4_N_HC;
+    const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
+
+    ds4_gpu_tensor_free(g->logits);
+    g->logits = qwen4_graph_alloc_f32((uint64_t)B * DS4_N_VOCAB);
+    free(g->host_logits);
+    g->host_logits = xmalloc((size_t)B * DS4_N_VOCAB * sizeof(float));
+    if (!g->logits) return false;
+    g->n_logit_rows = B;
+
+    g->dfl_state = ds4_dflash2_gpu_state_alloc(dm);
+    if (!g->dfl_state) return false;
+    g->dfl_model = dm;
+    g->dfl_engine = e;
+    g->dfl_argmax_ids = ds4_gpu_tensor_alloc((uint64_t)B * sizeof(int32_t));
+    g->dfl_argmax_scratch = ds4_gpu_tensor_alloc((uint64_t)B * ((DS4_N_VOCAB + 4095u) / 4096u) * 8u);
+    if (!g->dfl_argmax_ids || !g->dfl_argmax_scratch) return false;
+
+    bool ok = true;
+    if (DS4_N_PLE_LAYER < DS4_N_LAYER) {
+        g->dfl_ver_ple_normed = qwen4_graph_alloc_f32((uint64_t)B * hc_dim);
+        ok = g->dfl_ver_ple_normed != NULL;
+    }
+    for (uint32_t il = 0; il < DS4_N_LAYER && ok; il++) {
+        if (!ds4_qwen4_layer_is_linear(il)) continue;
+        g->dfl_ver_raw_qkv[il] = qwen4_graph_alloc_f32((uint64_t)B * conv_dim);
+        g->dfl_ver_qkv[il] = qwen4_graph_alloc_f32((uint64_t)B * conv_dim);
+        g->dfl_ver_ga[il] = qwen4_graph_alloc_f32((uint64_t)B * DS4_N_LIN_V_HEAD);
+        g->dfl_ver_gb[il] = qwen4_graph_alloc_f32((uint64_t)B * DS4_N_LIN_V_HEAD);
+        ok = g->dfl_ver_raw_qkv[il] && g->dfl_ver_qkv[il] &&
+             g->dfl_ver_ga[il] && g->dfl_ver_gb[il];
+    }
+    return ok;
+}
+
+static bool qwen4_dflash2_commit_kv_encoded(ds4_qwen4_gpu_graph *g, uint32_t n_tokens, int32_t pos0) {
+    if (!g || !g->dfl_model || !g->dfl_engine || !g->dfl_state || !g->dfl_engine->dfl_gpu.loaded) {
+        return false;
+    }
+    if (n_tokens == 0u) return true;
+    const ds4_dflash2_model *dm = g->dfl_model;
+    const uint32_t H = dm->cfg.hidden_size;
+    const uint32_t NH = dm->cfg.num_heads;
+    const uint32_t NKV = dm->cfg.num_kv_heads;
+    const uint32_t HD = dm->cfg.head_dim;
+    const uint32_t WIN = dm->cfg.sliding_window;
+    const uint32_t Qdim = NH * HD;
+    const uint32_t KVdim = NKV * HD;
+    const float eps = dm->cfg.rms_norm_eps;
+    const uint64_t kv_w_off = (uint64_t)Qdim * H * 2u;
+    ds4_dflash2_gpu_state *dst = g->dfl_state;
+
+    for (uint32_t off = 0u; off < n_tokens; off += DS4_DFLASH2_BLOCK_SIZE) {
+        const uint32_t mc = (n_tokens - off > DS4_DFLASH2_BLOCK_SIZE) ? DS4_DFLASH2_BLOCK_SIZE : (n_tokens - off);
+        const uint64_t tap_byte_off = (uint64_t)off * 5u * H * 2u;
+        if (!ds4_gpu_dflash2_linear_bf16_tensor(dst->yfc, g->dfl_engine->dfl_gpu.fc, dst->tap_buf,
+                                                1u, mc, H, 5u * H, 0u, tap_byte_off) ||
+            !ds4_gpu_dflash2_rmsnorm_bf16_tensor(dst->ctx_h, dst->yfc, g->dfl_engine->dfl_gpu.hidden_norm,
+                                                 mc, H, eps)) {
+            return false;
+        }
+        for (uint32_t l = 0u; l < dm->cfg.num_layers; l++) {
+            if (!ds4_gpu_dflash2_linear_bf16_tensor(dst->kv_tmp, g->dfl_engine->dfl_gpu.layers[l].qkv,
+                                                    dst->ctx_h, 0u, mc, 2u * KVdim, H, kv_w_off, 0u) ||
+                !ds4_gpu_dflash2_qkv_norm_rope_tensor(NULL, dst->rk[l], dst->rv[l], dst->kv_tmp,
+                                                      NULL, g->dfl_engine->dfl_gpu.layers[l].k_norm,
+                                                      g->dfl_engine->dfl_gpu.rope_inv, 1u, mc,
+                                                      pos0 + (int32_t)off, NH, NKV, HD, WIN, eps)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool qwen4_dflash2_draft_block(
+        ds4_qwen4_gpu_graph *g,
+        const ds4_model *m,
+        const ds4_weights *w,
+        int first_token,
+        int32_t pos0,
+        int32_t *draft_out) {
+    if (!g || !g->dfl_model || !g->dfl_engine || !g->dfl_state || !g->dfl_engine->dfl_gpu.loaded ||
+        first_token < 0 || (uint32_t)first_token >= DS4_N_VOCAB || !draft_out) {
+        return false;
+    }
+    const ds4_dflash2_model *dm = g->dfl_model;
+    const ds4_engine *e = g->dfl_engine;
+    ds4_dflash2_gpu_state *dst = g->dfl_state;
+    const uint32_t B = dm->cfg.block_size;
+    const uint32_t ND = dm->cfg.n_draft;
+    const uint32_t H = dm->cfg.hidden_size;
+    const uint32_t I = dm->cfg.intermediate_size;
+    const uint32_t NH = dm->cfg.num_heads;
+    const uint32_t NKV = dm->cfg.num_kv_heads;
+    const uint32_t HD = dm->cfg.head_dim;
+    const uint32_t WIN = dm->cfg.sliding_window;
+    const uint32_t Qdim = NH * HD;
+    const uint32_t KVdim = NKV * HD;
+    const uint32_t QKVdim = Qdim + 2u * KVdim;
+    const uint32_t GS = dm->cfg.conv_group_size;
+    const uint32_t DYN = dm->cfg.conv_dyn;
+    const uint32_t RK = dm->cfg.selector_rank;
+    const uint32_t TK = dm->cfg.selector_top_k;
+    const float eps = dm->cfg.rms_norm_eps;
+
+    qwen4_ref_row(m, w->token_embd, (uint64_t)first_token, g->host_row);
+    for (uint32_t t = 1u; t < B; t++) {
+        memcpy(g->host_row + (uint64_t)t * H, e->dfl_gpu.mask_emb, (size_t)H * sizeof(float));
+    }
+    if (!ds4_gpu_tensor_write(dst->h, 0, g->host_row, (uint64_t)B * H * sizeof(float)) ||
+        !glm_graph_begin_commands_if_needed()) {
+        return false;
+    }
+
+    bool ok = ds4_gpu_dflash2_rmsnorm_bf16_tensor(dst->x1, dst->h, e->dfl_gpu.layers[0].ln1, B, H, eps) != 0;
+    for (uint32_t l = 0u; l < dm->cfg.num_layers && ok; l++) {
+        const ds4_gpu_tensor *next_ln = (l + 1u == dm->cfg.num_layers) ? e->dfl_gpu.final_norm : e->dfl_gpu.layers[l + 1u].ln1;
+        ok = ds4_gpu_dflash2_linear_bf16_tensor(dst->dyn, e->dfl_gpu.layers[l].akp, dst->x1, 0u, B, DYN, H, 0u, 0u) &&
+             ds4_gpu_dflash2_gconv_in_tensor(dst->xin, dst->x1, dst->dyn, e->dfl_gpu.layers[l].abase, B, H, GS) &&
+             ds4_gpu_dflash2_linear_bf16_tensor(dst->qkv, e->dfl_gpu.layers[l].qkv, dst->xin, 0u, B, QKVdim, H, 0u, 0u) &&
+             ds4_gpu_dflash2_qkv_norm_rope_tensor(dst->q, dst->kb, dst->vb, dst->qkv,
+                                                  e->dfl_gpu.layers[l].q_norm, e->dfl_gpu.layers[l].k_norm,
+                                                  e->dfl_gpu.rope_inv, 0u, B, pos0, NH, NKV, HD, WIN, eps) &&
+             ds4_gpu_dflash2_attn_tensor(dst->att, dst->apart, dst->q, dst->kb, dst->vb, dst->rk[l], dst->rv[l],
+                                         pos0, dm->cfg.is_causal ? 1u : 0u, B, NH, NKV, HD, WIN) &&
+             ds4_gpu_dflash2_linear_bf16_tensor(dst->proj, e->dfl_gpu.layers[l].o, dst->att, 0u, B, H, Qdim, 0u, 0u) &&
+             ds4_gpu_dflash2_gconv_res_norm_tensor(dst->h, dst->x1, dst->proj, dst->dyn,
+                                                   e->dfl_gpu.layers[l].abase, e->dfl_gpu.layers[l].ln2,
+                                                   B, H, GS, eps, 0u) &&
+             ds4_gpu_dflash2_linear_bf16_tensor(dst->dyn, e->dfl_gpu.layers[l].mkp, dst->x1, 0u, B, DYN, H, 0u, 0u) &&
+             ds4_gpu_dflash2_gconv_in_tensor(dst->xin, dst->x1, dst->dyn, e->dfl_gpu.layers[l].mbase, B, H, GS) &&
+             ds4_gpu_dflash2_gate_up_swiglu_bf16_tensor(dst->act, e->dfl_gpu.layers[l].gate, e->dfl_gpu.layers[l].up,
+                                                       dst->xin, B, I, H) &&
+             ds4_gpu_dflash2_linear_bf16_tensor(dst->proj, e->dfl_gpu.layers[l].down, dst->act, 0u, B, H, I, 0u, 0u) &&
+             ds4_gpu_dflash2_gconv_res_norm_tensor(dst->h, (l + 1u == dm->cfg.num_layers) ? dst->hf : dst->x1,
+                                                   dst->proj, dst->dyn, e->dfl_gpu.layers[l].mbase, next_ln,
+                                                   B, H, GS, eps, (l + 1u == dm->cfg.num_layers) ? 1u : 0u);
+    }
+    if (ok) ok = qwen4_gemv(g->logits, m, w->output, dst->hf, ND);
+    if (ok) {
+        ok = ds4_gpu_dflash2_logits_top16_tensor(dst->top_vals, dst->top_ids, dst->part_vals, dst->part_ids,
+                                                 g->logits, e->dfl_gpu.suppress_bits, e->dfl_gpu.suppress_words,
+                                                 ND, DS4_N_VOCAB, dm->cfg.output_multiplier, TK) &&
+             ds4_gpu_dflash2_linear_bf16_tensor(dst->hp, e->dfl_gpu.sel_hp, dst->hf, 0u, ND, RK, H, 0u, 0u) &&
+             ds4_gpu_dflash2_sel_walk_tensor(dst->out_toks, dst->hp, dst->top_vals, dst->top_ids,
+                                             e->dfl_gpu.sel_pred, e->dfl_gpu.sel_succ,
+                                             first_token, ND, DS4_N_VOCAB, RK, TK);
+    }
+    if (!ds4_gpu_end_commands()) ok = false;
+    if (!ok) return false;
+    return ds4_gpu_tensor_read(dst->out_toks, 0, draft_out, (uint64_t)ND * sizeof(int32_t)) != 0;
+}
+
 static int generate_qwen4_metal_argmax(
         const ds4_model   * model,
         const ds4_vocab   * vocab,
@@ -61808,6 +64214,8 @@ static int generate_qwen4_metal_argmax(
         const token_vec   * prompt,
         int                 n_predict,
         int                 ctx_size,
+        bool                ssd_streaming,
+        uint32_t            prefill_chunk,
         const char        * directional_steering_file,
         float               directional_steering_attn,
         float               directional_steering_ffn,
@@ -61821,10 +64229,12 @@ static int generate_qwen4_metal_argmax(
         return 1;
     }
     ds4_qwen4_gpu_graph *g = xcalloc(1, sizeof(*g));
-    if (!qwen4_graph_alloc(g, weights, (uint32_t)ctx_size, qwen4_prefill_chunk_tokens((uint32_t)ctx_size), false, NULL, NULL, NULL, 0)) {
+    const uint32_t cap = qwen4_prefill_chunk_resolve((uint32_t)ctx_size, prefill_chunk);
+    if (!qwen4_graph_alloc(g, weights, (uint32_t)ctx_size, cap, false, NULL, NULL, NULL, 0)) {
         free(g);
         return 1;
     }
+    g->ssd_streaming = ssd_streaming;
     if (!qwen4_graph_load_steering(g, directional_steering_file,
                                   directional_steering_attn, directional_steering_ffn)) {
         qwen4_graph_free(g);
@@ -61871,7 +64281,8 @@ static int generate_qwen4_metal_argmax(
     if (done) done(emit_ud);
     const double prefill_s = t_prefill1 - t_prefill0;
     const double decode_s = t_decode1 - t_decode0;
-    ds4_log(stderr, DS4_LOG_TIMING, "ds4: Qwen3.8 prefill: %.2f t/s, generation: %.2f t/s\n",
+    ds4_log(stderr, DS4_LOG_TIMING, "ds4: %s prefill: %.2f t/s, generation: %.2f t/s\n",
+            DS4_MODEL_SHAPE_NAME,
             prefill_s > 0.0 ? (double)prompt->len / prefill_s : 0.0,
             decode_s > 0.0 ? (double)n_generated / decode_s : 0.0);
     free(logits);
@@ -61917,7 +64328,8 @@ static int generate_metal_graph_raw_swa(
     }
 #ifdef DS4_HAS_QWEN4_GPU
     if (ds4_model_is_qwen4()) {
-        return generate_qwen4_metal_argmax(model, vocab, weights, prompt, n_predict, ctx_size,
+        return generate_qwen4_metal_argmax(model, vocab, weights, prompt, n_predict, ctx_size, ssd_streaming,
+                                           prefill_chunk,
                                            directional_steering_file,
                                            directional_steering_attn, directional_steering_ffn,
                                            emit, done, emit_ud, progress, progress_ud);
@@ -62090,6 +64502,8 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
     (void)ssd_streaming;
     ds4_context_memory m = {0};
     uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
+    if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen4())
+        return qwen4_graph_memory_estimate(ctx, prefill_chunk);
 
     m.raw_cap = ds4_default_raw_cap(ctx);
     m.raw_bytes = (uint64_t)DS4_N_LAYER *
@@ -62687,7 +65101,7 @@ uint32_t ds4_think_max_min_context(void) {
 }
 
 ds4_think_mode ds4_think_mode_for_context(ds4_think_mode mode, int ctx_size) {
-    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 &&
+    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 && DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B &&
         mode == DS4_THINK_MAX && (uint32_t)(ctx_size > 0 ? ctx_size : 0) < DS4_THINK_MAX_MIN_CONTEXT) {
         return DS4_THINK_HIGH;
     }
@@ -62825,12 +65239,21 @@ struct ds4_session {
     bool glm_graph_ready;
 #ifdef DS4_HAS_QWEN4_GPU
     ds4_qwen4_gpu_graph qwen4_graph;
+    uint64_t qwen4_reserved_graph_bytes;
     bool qwen4_graph_ready;
     int qwen4_slot;   /* -1 when the session holds private recurrent state */
     bool qwen4_rewound;
     float *qwen4_verify_logits;
     uint64_t qwen4_spec_cycles;
     uint64_t qwen4_spec_accepted;
+    uint64_t dfl_cycles;
+    uint64_t dfl_drafted;
+    uint64_t dfl_accepted;
+    uint64_t dfl_hist[DS4_DFLASH2_BLOCK_SIZE + 1u];
+    ds4_dflash2_lookup dfl_lookup;
+    int qwen4_pending_sample_tok;
+    int qwen4_pending_sample_pos;
+    bool qwen4_has_pending_sample;
 #endif
     uint32_t glm_dense_cache_len;
     /* GLM MTP speculative state.  parent is the token that conditioned the
@@ -62872,6 +65295,11 @@ struct ds4_session {
     token_vec greedy_splitkv_segment;
     float *logits;
     float *sample_probs;
+    float presence_penalty;
+    float *presence_bias, *penalized_logits;
+    uint32_t *test_suppress_tokens;
+    size_t n_test_suppress_tokens;
+    uint8_t *test_suppress_mask;
     float *mtp_logits;
     int greedy_splitkv_anchor_len;
 #ifndef DS4_NO_GPU
@@ -62922,6 +65350,18 @@ struct ds4_session {
     bool mtp_draft_valid;
     bool greedy_splitkv_anchor_valid;
 };
+
+static inline void ds4_session_clear_pending_sample(ds4_session *s) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (s) {
+        s->qwen4_has_pending_sample = false;
+        s->qwen4_pending_sample_tok = -1;
+        s->qwen4_pending_sample_pos = -1;
+    }
+#else
+    (void)s;
+#endif
+}
 
 static bool ds4_session_tp_leader(const ds4_session *s);
 
@@ -64829,12 +67269,18 @@ bool ds4_engine_has_mtp(ds4_engine *e) {
            e->mtp_ready;
 }
 
+bool ds4_engine_has_dflash2(const ds4_engine *e) {
+    return e && e->backend != DS4_BACKEND_CPU && e->dflash2 != NULL;
+}
+
 bool ds4_engine_mtp_exact_sampling(ds4_engine *e) {
     return e && e->dspark_exact_sampling;
 }
 
 int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
+    if (e && e->verify_rows == DS4_VERIFY_ROWS_OFF) return 0;
     if (e && ds4_model_is_qwen4()) {
+        if (e->dflash2 && e->backend != DS4_BACKEND_CPU) return (int)DS4_DFLASH2_BLOCK_SIZE;
         return e->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && e->backend != DS4_BACKEND_CPU ? 2 : 0;
     }
     if (e && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
@@ -65141,6 +67587,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
             for (uint32_t i = 0; i < 3 && i < pos; i++)
                 g->history.tail[i] = (int32_t)g->token_map[tokens.v[pos - 1u - i]];
             g->pos = pos;
+            ds41_index_bf16_restore(g, pos);
             ds4_tokens_copy(&s->checkpoint, &tokens);
             s->checkpoint_valid = true;
         }
@@ -65150,7 +67597,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 }
 #endif
 #ifdef DS4_HAS_QWEN4_GPU
-static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows);
+static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail);
 #endif
 
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
@@ -65164,8 +67611,11 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
         bytes += (uint64_t)s->checkpoint.len * sizeof(uint32_t);
         bytes += (uint64_t)DS4_N_VOCAB * sizeof(float);
         const uint32_t rows = (uint32_t)s->checkpoint.len;
-        const uint32_t mtp_rows = s->qwen4_graph.mtp_pos < rows ? s->qwen4_graph.mtp_pos : rows;
-        bytes += qwen4_payload_tensor_bytes(rows, mtp_rows);
+        const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+        const bool tail = g->mtp_R && rows && g->mtp_tail_valid &&
+            g->mtp_tail_pos == rows - 1u && g->mtp_pos >= rows - 1u;
+        const uint32_t mtp_rows = tail ? rows - 1u : 0u;
+        bytes += qwen4_payload_tensor_bytes(rows, mtp_rows, tail);
         return bytes;
 #endif
     }
@@ -65309,7 +67759,10 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
  * pooled block keys (attention layers, incl. the MTP block), then the PLE
  * conv history and n-gram context.  The header's raw_live field carries the
  * family tag so a DeepSeek payload is never read as a Qwen one. */
-#define DS4_QWEN4_PAYLOAD_TAG 0x51573802u
+/* v3 stores the initialized MTP prefix (prepared or cold) and its pending
+ * trunk row. Restoring a prefix preserves its actual cache contents. */
+#define DS4_QWEN4_PAYLOAD_V2  0x51573802u
+#define DS4_QWEN4_PAYLOAD_TAG 0x51573803u
 
 static uint64_t qwen4_payload_lin_state_bytes(void) {
     return (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM * DS4_N_LIN_HEAD_DIM * sizeof(float);
@@ -65331,8 +67784,9 @@ static uint64_t qwen4_payload_ple_hist_bytes(void) {
     return (uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * DS4_N_EMBD * DS4_N_HC * sizeof(float);
 }
 
-static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows) {
-    uint64_t bytes = sizeof(uint32_t);   /* mtp_rows */
+static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail) {
+    uint64_t bytes = 2u * sizeof(uint32_t);   /* canonical mtp_rows, tail present */
+    if (tail) bytes += (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float);
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         if (ds4_qwen4_layer_is_linear(il)) {
             bytes += qwen4_payload_lin_state_bytes() + qwen4_payload_lin_hist_bytes();
@@ -65387,8 +67841,18 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
     if (payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), err, errlen) != 0) return 1;
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
     int rc = 0;
-    const uint32_t mtp_rows = g->mtp_pos < rows ? g->mtp_pos : rows;
+    const bool tail = g->mtp_R && rows && g->mtp_tail_valid &&
+        g->mtp_tail_pos == rows - 1u && g->mtp_pos >= rows - 1u;
+    const uint32_t mtp_rows = tail ? rows - 1u : 0u;
+    if (g->mtp_R && rows && !tail) {
+        free(buf);
+        payload_set_err(err, errlen, "Qwen3.8 predictor prefix requires replay before snapshot");
+        return 1;
+    }
     if (rc == 0) rc = payload_write_u32(fp, mtp_rows, err, errlen);
+    if (rc == 0) rc = payload_write_u32(fp, tail ? 1u : 0u, err, errlen);
+    if (rc == 0 && tail) rc = payload_write_tensor_span(fp, g->mtp_tail_R, 0,
+        (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float), buf, DS4_SESSION_IO_CHUNK, err, errlen);
     for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
         if (ds4_qwen4_layer_is_linear(il)) {
             rc = payload_write_tensor_span(fp, g->layer_lin_state[il], 0, qwen4_payload_lin_state_bytes(),
@@ -65433,7 +67897,8 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     }
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     const uint32_t rows = h[7];
-    if (h[12] != DS4_QWEN4_PAYLOAD_TAG || h[8] != DS4_N_LAYER || h[9] != DS4_N_HEAD_DIM ||
+    const bool legacy = h[12] == DS4_QWEN4_PAYLOAD_V2;
+    if ((!legacy && h[12] != DS4_QWEN4_PAYLOAD_TAG) || h[8] != DS4_N_LAYER || h[9] != DS4_N_HEAD_DIM ||
         h[10] != DS4_N_INDEXER_HEAD_DIM || h[11] != DS4_N_VOCAB || h[6] != DS4_N_EMBD * DS4_N_HC) {
         payload_set_err(err, errlen, "KV checkpoint was written by a different model family or shape");
         return 1;
@@ -65463,6 +67928,8 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     s->glm_mtp_have = 0;
     s->glm_mtp_have2 = false;
     g->snap_valid = g->snap2_valid = g->snap0_valid = false;
+    g->mtp_tail_valid = g->mtp_tail_cached = false;
+    g->mtp_last_rows = 0;
     if (payload_read_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), remaining, err, errlen) != 0) {
         token_vec_free(&new_checkpoint);
         return 1;
@@ -65472,13 +67939,22 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
         payload_set_err(err, errlen, "failed to synchronize accelerator before Qwen3.8 restore");
         return 1;
     }
-    uint32_t mtp_rows = 0;
+    uint32_t mtp_rows = 0, tail = 0;
     int rc = payload_read_u32(fp, &mtp_rows, remaining, err, errlen);
-    if (rc == 0 && mtp_rows > rows) {
-        payload_set_err(err, errlen, "KV checkpoint MTP rows exceed the token count");
+    if (!rc && !legacy) rc = payload_read_u32(fp, &tail, remaining, err, errlen);
+    if (!rc && (mtp_rows > rows || tail > 1u ||
+                (tail && (!rows || mtp_rows != rows - 1u || !g->mtp_tail_R)) ||
+                (!tail && !legacy && mtp_rows != 0u))) {
+        payload_set_err(err, errlen, "KV checkpoint predictor prefix or pending row is invalid");
+        rc = 1;
+    }
+    if (!rc && *remaining != qwen4_payload_tensor_bytes(rows, mtp_rows, tail != 0) - 2u * sizeof(uint32_t)) {
+        payload_set_err(err, errlen, "Qwen3.8 checkpoint tensor lengths do not match its layout");
         rc = 1;
     }
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    if (!rc && tail) rc = payload_read_tensor_span(fp, g->mtp_tail_R, 0,
+        (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float), buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
     for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
         if (ds4_qwen4_layer_is_linear(il)) {
             rc = payload_read_tensor_span(fp, g->layer_lin_state[il], 0, qwen4_payload_lin_state_bytes(),
@@ -65529,7 +68005,12 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
         return 1;
     }
     g->pos = rows;
-    g->mtp_pos = mtp_rows;
+    /* V2 lacks the pending trunk row. An MTP-enabled session rebuilds its
+     * predictor on first use, just as it does for a plain V3 checkpoint. */
+    g->mtp_pos = legacy ? 0u : mtp_rows;
+    g->mtp_tail_valid = tail != 0;
+    g->mtp_tail_pos = rows ? rows - 1u : 0u;
+    g->mtp_tail_cached = false;
     token_vec_free(&s->checkpoint);
     s->checkpoint = new_checkpoint;
     s->checkpoint_valid = true;
@@ -66640,6 +69121,7 @@ int ds4_dump_chat_tokenization(const char *model_path,
     }
     think_mode = ds4_think_mode_for_context(think_mode, ctx_size);
     vocab_load(&vocab, &model);
+    if (!system && DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B) system = "You are a helpful assistant";
     encode_chat_prompt(&vocab, system, prompt ? prompt : "", think_mode,
                        &tokens);
 
@@ -67733,6 +70215,10 @@ static int ds4_session_eval_splitkv_spec_after_first(
  * 4. fall back to ordinary one-token decode if the fast verifier cannot prove
  *    the target stream. */
 
+#ifdef DS4_HAS_QWEN4_METAL
+static bool qwen4_streaming_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cache);
+#endif
+
 int ds4_engine_generate_argmax(
         ds4_engine        *e,
         const ds4_tokens  *prompt,
@@ -67810,7 +70296,22 @@ int ds4_engine_generate_argmax(
             ds4_session_free(s);
             return rc;
         }
-        return generate_metal_graph_raw_swa(model, vocab, weights, prompt,
+#ifdef DS4_HAS_QWEN4_METAL
+        uint64_t qwen4_reserved = 0;
+        if (ds4_model_is_qwen4() && e->ssd_streaming) {
+            if (ctx_size <= 0) return 1;
+            const uint32_t cap = qwen4_prefill_chunk_resolve((uint32_t)ctx_size, e->prefill_chunk);
+            const ds4_context_memory memory = ds4_context_memory_estimate_with_prefill_mode(
+                e->backend, ctx_size, cap, true);
+            if (!qwen4_streaming_memory_admit(e,
+                    ds4_add_sat_u64(e->qwen4_session_bytes, memory.total_bytes), false)) return 1;
+            /* This API owns a temporary graph; reserve it across callbacks
+             * as well, so sessions created there include the live graph. */
+            qwen4_reserved = memory.total_bytes;
+            e->qwen4_session_bytes += qwen4_reserved;
+        }
+#endif
+        const int result = generate_metal_graph_raw_swa(model, vocab, weights, prompt,
                                             n_predict, ctx_size, e->quality,
                                             e->ssd_streaming,
                                             e->ssd_streaming_cold,
@@ -67824,6 +70325,10 @@ int ds4_engine_generate_argmax(
                                             e->directional_steering_ffn_scale,
                                             emit, done, emit_ud,
                                             progress, progress_ud);
+#ifdef DS4_HAS_QWEN4_METAL
+        e->qwen4_session_bytes -= qwen4_reserved;
+#endif
+        return result;
 #else
         fprintf(stderr, "ds4: %s generation requested but this build has no graph backend support\n",
                 ds4_backend_name(e->backend));
@@ -70018,7 +72523,7 @@ static void qwen4_ref_ple(const ds4_model *m, const ds4_layer_weights *l,
     /* depthwise conv, kernel K dilated by the n-gram size: tap k reads (K-1-k)*dil back */
     float *cw_f16 = NULL;
     const float *cw;
-    if (l->ple_conv->type == DS4_TENSOR_F16) {
+    if (l->ple_conv->type != DS4_TENSOR_F32) {
         cw_f16 = xmalloc((size_t)hc_dim * DS4_N_PLE_CONV * sizeof(float));
         for (uint32_t c = 0; c < hc_dim; c++) qwen4_ref_row(m, l->ple_conv, c, cw_f16 + (uint64_t)c * DS4_N_PLE_CONV);
         cw = cw_f16;
@@ -70277,7 +72782,8 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
 
 /* one trunk-layer step on the wide residual R */
 static void qwen4_ref_layer(const ds4_model *m, const ds4_weights *w, uint32_t il,
-                            qwen4_ref_state *st, int token, uint32_t pos, float *R) {
+                            qwen4_ref_state *st, int token, uint32_t pos, float *R,
+                            const ds4_steer_bank *steer) {
     const ds4_layer_weights *l = &w->layer[il];
     float mixed[DS4_MAX_EMBD], blk[DS4_MAX_EMBD], inj[DS4_MAX_HC];
 
@@ -70285,9 +72791,11 @@ static void qwen4_ref_layer(const ds4_model *m, const ds4_weights *w, uint32_t i
     qwen4_ref_hc_mix(m, R, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, mixed, inj);
     if (ds4_qwen4_layer_is_linear(il)) qwen4_ref_linear(m, l, il, st, mixed, blk);
     else qwen4_ref_attention(m, l, il, st, mixed, pos, blk);
+    ds4_steer_apply_cpu(steer, blk, 1u, il, DS4_STEER_SITE_ATTN, NULL, NULL);
     qwen4_ref_hc_combine(R, blk, inj);
     qwen4_ref_hc_mix(m, R, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, mixed, inj);
     qwen4_ref_moe(m, l, mixed, blk);
+    ds4_steer_apply_cpu(steer, blk, 1u, il, DS4_STEER_SITE_FFN, NULL, NULL);
     qwen4_ref_hc_combine(R, blk, inj);
 }
 
@@ -70298,7 +72806,8 @@ static void qwen4_ref_output(const ds4_model *m, const ds4_weights *w, const flo
 /* Forward `token` at `pos`; R_out (optional) receives the pre-mixer stream,
  * streams (optional) the stream after every trunk layer. */
 static void qwen4_ref_forward_token(const ds4_model *m, const ds4_weights *w, qwen4_ref_state *st,
-                                    int token, uint32_t pos, float *logits, float *R_out, float *streams) {
+                                    int token, uint32_t pos, float *logits, float *R_out, float *streams,
+                                    const ds4_steer_bank *steer) {
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     float *R = xmalloc(hc_dim * sizeof(float));
@@ -70311,7 +72820,7 @@ static void qwen4_ref_forward_token(const ds4_model *m, const ds4_weights *w, qw
     for (uint32_t s = 1; s < hc; s++) memcpy(R + (uint64_t)s * E, R, E * sizeof(float));
     qwen4_mrope_pos(fake, n_fake, pos, &st->mrope_delta, st->pos3 + (uint64_t)pos * 3u);
     for (uint32_t il = 0; il < n_trunk; il++) {
-        qwen4_ref_layer(m, w, il, st, token, pos, R);
+        qwen4_ref_layer(m, w, il, st, token, pos, R, steer);
         if (streams) memcpy(streams + (uint64_t)il * hc_dim, R, hc_dim * sizeof(float));
     }
     if (R_out) memcpy(R_out, R, hc_dim * sizeof(float));
@@ -70395,7 +72904,21 @@ static void qwen4_dump_f32(const char *path, const float *v, uint64_t n) {
  * streams, DS4_QWEN4_MTP_OUT the [n-1][vocab] teacher-forced MTP drafts.
  * DS4_QWEN4_MTP_BATCH_CHECK also compares sequential and paired GPU drafts
  * (requires MTP_OUT, GPU=1, and GPU_CHUNK >= 2). */
-static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab,
+#ifdef DS4_HAS_QWEN4_GPU
+static void qwen4_attach_engine_steer(ds4_qwen4_gpu_graph *g, const ds4_engine *e) {
+    if (!g || !e) return;
+    g->steer_bank = e->steer_bank;
+    g->steer_sub_in = e->steer_gpu.sub_in;
+    g->steer_sub_out = e->steer_gpu.sub_out;
+    g->steer_sub_scale = e->steer_gpu.sub_scale;
+    g->steer_cast_gate = e->steer_gpu.cast_gate;
+    g->steer_cast_add = e->steer_gpu.cast_add;
+    g->steer_cast_params = e->steer_gpu.cast_params;
+    g->steer_stats = e->steer_gpu.stats;
+}
+#endif
+
+static int qwen4_first_token_test(const ds4_engine *engine, const ds4_model *model, const ds4_vocab *vocab,
                                   const ds4_weights *weights, const ds4_tokens *prompt, bool metal) {
     /* DS4_QWEN4_FT_LIST=<file>: batch mode.  Each line is
      * "<comma ids>\t<out path>"; every sequence runs through the Metal graph
@@ -70420,6 +72943,7 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
             fclose(lf);
             return 1;
         }
+        qwen4_attach_engine_steer(g, engine);
         ds4_gpu_tensor_free(g->logits);
         g->n_logit_rows = g->cap_tokens;
         g->logits = qwen4_graph_alloc_f32((uint64_t)g->n_logit_rows * DS4_N_VOCAB);
@@ -70460,8 +72984,8 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
                 p += n;
             }
             for (uint32_t t = 0; bar && t + 1u < ln && fok; t++) {
-                fok = qwen4_graph_forward_tokens(g, model, weights, lseq + p_len + t, 1u,
-                                                 out + (uint64_t)(t + 1u) * DS4_N_VOCAB, false);
+                fok = qwen4_graph_forward_token(g, model, weights, lseq[p_len + t],
+                                                out + (uint64_t)(t + 1u) * DS4_N_VOCAB);
             }
             if (!fok) {
                 fprintf(stderr, "ds4: FT_LIST forward failed (%u tokens)\n", ln);
@@ -70520,7 +73044,8 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
         qwen4_ref_forward_token(model, weights, &st, seq[t], t,
                                 logits + (uint64_t)t * V,
                                 streams + (uint64_t)t * hc_dim,
-                                layer_streams ? layer_streams + (uint64_t)t * n_trunk * hc_dim : NULL);
+                                layer_streams ? layer_streams + (uint64_t)t * n_trunk * hc_dim : NULL,
+                                engine ? engine->steer_bank : NULL);
     }
     qwen4_ref_state_free(&st);
 
@@ -70557,6 +73082,7 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
             free(g);
             return 1;
         }
+        qwen4_attach_engine_steer(g, engine);
         qwen4_graph_reset(g);
         float *gpu = xmalloc((uint64_t)V * sizeof(float));
         float worst = 0.0f, mtp_worst = 0.0f;
@@ -70706,7 +73232,7 @@ int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
     const ds4_weights *weights = &e->weights;
 
     if (ds4_model_is_qwen4()) {
-        return qwen4_first_token_test(model, vocab, weights, prompt, ds4_backend_uses_graph(e->backend));
+        return qwen4_first_token_test(e, model, vocab, weights, prompt, ds4_backend_uses_graph(e->backend));
     }
 
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
@@ -73304,27 +75830,161 @@ static bool engine_warm_full_model(const ds4_engine_options *opt) {
            opt->distributed.role == DS4_DISTRIBUTED_NONE;
 }
 
+/* Keep two full trunk windows for prefill. Predictor prefix catch-up only
+ * builds KV; draft and chain MoE consume one row (N_EXPERT_USED experts).
+ * Compact staging also owns three full expert-ID address tables.
+ *
+ * Retain one full predictor layer for the no-gpuAddress/older-Metal fallback
+ * and any multirow diagnostic caller. The streamed MoE wrapper drains prior
+ * commands and releases their transient buffers before allocating weights;
+ * the address fallback releases compact payloads before allocating the full
+ * layer. Thus a full predictor fallback cannot overlap earlier staging. */
+static DS4_MAYBE_UNUSED bool qwen4_streaming_staging_bytes(
+        const ds4_weights *weights, bool mtp, uint64_t *bytes_out) {
+    if (!bytes_out) return false;
+    *bytes_out = 0;
+    if (!weights || DS4_N_LAYER == 0 || DS4_N_LAYER > DS4_MAX_LAYER ||
+        DS4_N_NEXTN_PREDICT >= DS4_N_LAYER || DS4_N_EXPERT == 0 ||
+        DS4_N_EXPERT_USED == 0 || DS4_N_EXPERT_USED > DS4_N_EXPERT) return false;
+    const uint32_t trunk_layers = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
+    const uint32_t layers = mtp ? DS4_N_LAYER : trunk_layers;
+    const uint64_t addresses = ds4_mul_sat_u64(DS4_N_EXPERT, 3u * sizeof(uint64_t));
+    uint64_t staging = 0;
+    for (uint32_t il = 0; il < layers; il++) {
+        uint64_t expert = 0;
+        if (!streaming_layer_routed_expert_bytes(&weights->layer[il], &expert)) return false;
+        const uint64_t full = ds4_mul_sat_u64(expert, DS4_N_EXPERT);
+        uint64_t window = ds4_mul_sat_u64(full, 2u);
+        if (il >= trunk_layers) {
+            const uint64_t compact = ds4_add_sat_u64(
+                ds4_mul_sat_u64(expert, DS4_N_EXPERT_USED), addresses);
+            window = ds4_mul_sat_u64(compact, 2u);
+            if (window < full) window = full;
+        }
+        if (staging < window) staging = window;
+    }
+    *bytes_out = staging;
+    return true;
+}
+
+/* Leave host headroom while respecting Metal's working-set recommendation.
+ * Do not discount that recommendation again: admission separately reserves
+ * graph/staging storage and another 2 GiB for the runtime. */
+static DS4_MAYBE_UNUSED uint64_t qwen4_streaming_memory_budget(
+        uint64_t host, uint64_t recommended) {
+    const uint64_t host_budget = host / 8u * 7u;
+    return host_budget < recommended ? host_budget : recommended;
+}
+
+#ifdef DS4_HAS_QWEN4_METAL
+/* Dense/GDN/HC weights stay mapped; bound routed staging before assigning the
+ * remaining working set to the persistent expert cache. */
+static bool qwen4_streaming_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cache) {
+    if (!e->ssd_streaming) return true;
+    const uint64_t gib = UINT64_C(1073741824);
+    const uint64_t host = glm_graph_host_memory_bytes();
+    const uint64_t recommended = ds4_gpu_recommended_working_set_size();
+    if (!host || !recommended) {
+        fprintf(stderr, "ds4: cannot determine Qwen SSD memory budget\n");
+        return false;
+    }
+    const uint64_t budget = qwen4_streaming_memory_budget(host, recommended);
+    uint64_t statics = 0, expert_bytes = 0, max_experts = 0, staging = 0;
+    if (!weights_streaming_non_routed_bytes(&e->weights, &statics) ||
+        !ds4_streaming_routed_expert_bytes(&e->weights, &expert_bytes) ||
+        !ds4_streaming_cacheable_expert_count(&e->weights, &max_experts, NULL) ||
+        !qwen4_streaming_staging_bytes(&e->weights, e->glm_mtp, &staging)) return false;
+    const uint64_t fixed = ds4_add_sat_u64(ds4_add_sat_u64(statics, e->vision_model.size),
+        ds4_add_sat_u64(graph_bytes, ds4_add_sat_u64(staging, 2u * gib)));
+    if (fixed >= budget || budget - fixed < expert_bytes) {
+        fprintf(stderr, "ds4: Qwen SSD needs %.2f GiB before the expert cache; safe budget %.2f GiB. "
+                        "Reduce context or prefill chunk.\n",
+                ds4_bytes_to_gib(fixed), ds4_bytes_to_gib(budget));
+        return false;
+    }
+    uint64_t count = (budget - fixed) / expert_bytes;
+    if (count > max_experts) count = max_experts;
+    if (!fit_cache) {
+        if (e->ssd_streaming_cache_experts > count) {
+            fprintf(stderr, "ds4: no room for another Qwen SSD session; reduce context or expert cache\n");
+            return false;
+        }
+        return true;
+    }
+    uint64_t requested = e->ssd_streaming_cache_experts;
+    if (e->ssd_streaming_cache_bytes) {
+        if (e->ssd_streaming_cache_bytes <= staging ||
+            e->ssd_streaming_cache_bytes - staging < expert_bytes) {
+            fprintf(stderr, "ds4: Qwen SSD cache target must exceed %.2f GiB for prefill staging\n",
+                    ds4_bytes_to_gib(staging + expert_bytes));
+            return false;
+        }
+        requested = (e->ssd_streaming_cache_bytes - staging) / expert_bytes;
+    }
+    if (requested && requested < count) count = requested;
+    if (requested > count) fprintf(stderr, "ds4: Qwen SSD cache capped from %llu to %llu experts\n",
+                                  (unsigned long long)requested, (unsigned long long)count);
+    e->ssd_streaming_cache_experts = (uint32_t)count;
+    e->ssd_streaming_cache_bytes = count * expert_bytes;
+    e->ssd_streaming_prefill_headroom_bytes = staging;
+    e->ssd_streaming_static_decode_map = true;
+    e->ssd_streaming_decode_map_bytes = statics;
+    fprintf(stderr, "ds4: Qwen SSD: %.2f GiB static weights, %.2f GiB graph reserve, "
+                    "%.2f GiB staging, %u cached experts (%.2f GiB)\n",
+            ds4_bytes_to_gib(statics), ds4_bytes_to_gib(graph_bytes), ds4_bytes_to_gib(staging),
+            e->ssd_streaming_cache_experts, ds4_bytes_to_gib(e->ssd_streaming_cache_bytes));
+    return true;
+}
+#endif
+
 #ifdef DS4_HAS_DEEPSEEK41_GPU
+static uint64_t ds41_memory_budget(uint64_t host, uint64_t recommended) {
+    const uint64_t budget = host / 8u * 7u;
+    return budget < recommended ? budget : recommended;
+}
+
+static uint64_t ds41_fixed_memory(const ds4_engine *e, uint64_t weights, uint64_t graph) {
+    weights = ds4_add_sat_u64(weights, e->vision_model.size);
+    weights = ds4_add_sat_u64(weights, e->mtp_model.size);
+    if (e->dspark) graph = ds4_add_sat_u64(graph,
+        ds4_mul_sat_u64(UINT64_C(64) << 20, engine_placement_session_count(e)));
+    return ds4_add_sat_u64(weights, ds4_add_sat_u64(graph,
+        ds4_add_sat_u64(UINT64_C(2) << 30, e->ssd_streaming_prefill_headroom_bytes)));
+}
+
 /* Bytes V4.1 needs before any expert cache for `graph_bytes` of session
  * graphs, the safe budget, and the routed expert size when streaming. */
 static bool ds41_memory_need(ds4_engine *e, uint64_t graph_bytes, uint64_t host,
                              uint64_t recommended, uint64_t *fixed, uint64_t *budget,
                              uint64_t *expert) {
-    const uint64_t gib = UINT64_C(1073741824);
     if (!host || !recommended) return false;
-    *budget = host / 8u * 7u;
-    if (*budget > recommended) *budget = recommended;
+    *budget = ds41_memory_budget(host, recommended);
     uint64_t weights = g_tp_shard_model_bytes ? g_tp_shard_model_bytes : e->model.size;
     if (e->ssd_streaming && !weights_streaming_non_routed_bytes(&e->weights, &weights)) return false;
-    weights = ds4_add_sat_u64(weights, e->vision_model.size);
-    weights = ds4_add_sat_u64(weights, e->mtp_model.size);
-    if (e->dspark) graph_bytes = ds4_add_sat_u64(graph_bytes,
-        ds4_mul_sat_u64(UINT64_C(64) << 20, engine_placement_session_count(e)));
-    *fixed = ds4_add_sat_u64(weights,
-        ds4_add_sat_u64(graph_bytes, 2u * gib + e->ssd_streaming_prefill_headroom_bytes));
+    *fixed = ds41_fixed_memory(e, weights, graph_bytes);
     *expert = 0;
     return !e->ssd_streaming || ds4_streaming_routed_expert_bytes(&e->weights, expert);
 }
+
+#ifdef __APPLE__
+/* A rank may replicate experts only if its model, optional sidecars and requested
+ * sessions fit. The two ranks agree on the route once their maps are ready. */
+static bool ds41_tp_can_replicate_experts(const ds4_engine *e, const ds4_engine_options *opt) {
+    if (!ds41_tp_balanced_requested()) return false;
+    const uint32_t ctx = opt->context_size > 0 ? (uint32_t)opt->context_size : 4096u;
+    uint64_t fixed = ds41_fixed_memory(e, e->model.size,
+        ds4_mul_sat_u64(ds41_graph_bytes(ctx), engine_placement_session_count(e)));
+    const char *sidecars[] = {opt->vision_path, opt->mtp_path};
+    for (size_t i = 0; i < sizeof(sidecars) / sizeof(sidecars[0]); i++) {
+        if (!sidecars[i] || !sidecars[i][0]) continue;
+        struct stat st;
+        if (stat(sidecars[i], &st) || st.st_size < 0) return false;
+        fixed = ds4_add_sat_u64(fixed, (uint64_t)st.st_size);
+    }
+    return fixed < ds41_memory_budget(glm_graph_host_memory_bytes(),
+                                       ds4_gpu_recommended_working_set_size());
+}
+#endif
 
 static bool ds41_memory_admit_for_host(ds4_engine *e, uint64_t graph_bytes,
                                       bool fit_cache, uint64_t host,
@@ -73425,6 +76085,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->dspark = opt->dspark;
     e->dspark_strict = opt->dspark_strict;
     e->dspark_exact_sampling = opt->dspark_exact_sampling;
+    e->verify_rows = opt->verify_rows;
     e->cuda_tensor_parallel = opt->cuda_tensor_parallel;
     e->glm_tp_token_prefill = opt->tp.glm_token_prefill;
     e->ssd_streaming = opt->ssd_streaming;
@@ -73542,6 +76203,12 @@ static int ds4_engine_open_internal(ds4_engine **out,
     const bool graph_backend = ds4_backend_uses_graph(opt->backend);
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
     model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
+    if (e->model.fd < 0 && opt->ssd_streaming && !opt->inspect_only) {
+        fprintf(stderr, "ds4: routed-expert SSD streaming requires a single GGUF. "
+                        "The split BF16 model reads n-grams from disk by default.\n");
+        ds4_engine_close(e);
+        return 1;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 &&
         opt->vision_path && opt->vision_path[0] && e->backend != DS4_BACKEND_METAL) {
         fprintf(stderr, "ds4: V4.1 vision requires Metal\n");
@@ -73550,7 +76217,22 @@ static int ds4_engine_open_internal(ds4_engine **out,
         return 1;
     }
     config_validate_model(&e->model);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    /* V4.1's model views are read-only to the GPU: untracked by default */
+    if (e->backend == DS4_BACKEND_METAL)
+        ds4_gpu_set_model_untracked_default(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41);
+#endif
+    /* A sampled Qwen4 reply must use the same target distribution with MTP. */
+    if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B && e->glm_mtp)
+        e->dspark_exact_sampling = true;
     if (ds4_model_is_qwen4() && !opt->inspect_only) {
+        if (e->ssd_streaming && (e->ssd_streaming_full_layers || e->ssd_streaming_preload_experts)) {
+            fprintf(stderr, "ds4: Qwen SSD fills its expert cache on demand; full resident layers "
+                            "and popularity preload are not supported\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
         const bool backend_ok =
 #ifdef DS4_HAS_QWEN4_GPU
             e->backend == DS4_BACKEND_METAL || e->backend == DS4_BACKEND_CUDA ||
@@ -73559,10 +76241,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
         if (!backend_ok || opt->tp.role != DS4_TP_NONE || opt->cuda_tensor_parallel ||
             (gpu_cfg && gpu_cfg->n_gpus > 1) ||
             opt->distributed.role != DS4_DISTRIBUTED_NONE || load_slice ||
-            e->ssd_streaming || opt->dspark || e->power_percent != 100 ||
+            (e->ssd_streaming && (opt->first_token_test || e->backend != DS4_BACKEND_METAL)) || opt->dspark || e->power_percent != 100 ||
             (opt->mtp_path && opt->mtp_path[0])) {
-            fprintf(stderr, "ds4: Qwen3.8 requires Metal or single-GPU CUDA (or --cpu --first-token-test); "
-                            "tensor parallelism, pipeline execution, SSD streaming, DSpark, "
+            fprintf(stderr, "ds4: Qwen requires Metal or single-GPU CUDA/ROCm (or --cpu --first-token-test); "
+                            "tensor parallelism, pipeline execution, SSD first-token tests/CUDA/ROCm streaming, DSpark, "
                             "external MTP models and power throttling are not supported\n");
             ds4_engine_close(e);
             *out = NULL;
@@ -73751,9 +76433,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
                  load_layer_end,
                  load_output,
                  load_output_optional);
+    if (opt->ngrams_in_ram && !opt->inspect_only && !model_preload_ngrams(&e->model)) {
+        fprintf(stderr, "ds4: could not preload Qwen n-grams into host RAM\n");
+        ds4_engine_close(e);
+        return 1;
+    }
     if (e->model.ngram_tensor) {
-        fprintf(stderr, "ds4: Qwen BF16 n-grams: %.2f GiB, disk reads only\n",
-                (double)e->model.ngram_tensor->bytes / (1024.0 * 1024.0 * 1024.0));
+        fprintf(stderr, "ds4: Qwen BF16 n-grams: %.2f GiB, %s\n",
+                (double)e->model.ngram_tensor->bytes / (1024.0 * 1024.0 * 1024.0),
+                e->model.ngram_memory ? "resident in host RAM" : "disk reads only");
     }
     if (e->vision_ready && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
@@ -73770,9 +76458,11 @@ static int ds4_engine_open_internal(ds4_engine **out,
      * immediately after binding so memory guards account only the bytes this
      * rank owns (replicated dense weights plus its expert shard). */
 #ifndef DS4_NO_GPU
-    const bool tp_shard =
-        opt->tp.role != DS4_TP_NONE &&
-        !e->ssd_streaming && !ds41_tp_balanced_route();
+    const bool resident_tp = opt->tp.role != DS4_TP_NONE && !e->ssd_streaming;
+#ifdef __APPLE__
+    e->v41_full_experts = resident_tp && ds41_tp_can_replicate_experts(e, opt);
+#endif
+    const bool tp_shard = resident_tp && !e->v41_full_experts;
     const int tp_shard_rank = opt->tp.role == DS4_TP_WORKER ? 1 : 0;
     bool tp_expert_split_active = false;
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
@@ -73852,7 +76542,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         }
         if (opt->first_token_test) {
             if (e->backend != DS4_BACKEND_CPU && e->backend != DS4_BACKEND_METAL && e->backend != DS4_BACKEND_CUDA) {
-                fprintf(stderr, "ds4: Qwen3.8 first-token test needs CPU, Metal or CUDA\n");
+                fprintf(stderr, "ds4: Qwen3.8 first-token test needs CPU, Metal, CUDA or ROCm\n");
                 ds4_engine_close(e);
                 *out = NULL;
                 return 1;
@@ -74006,7 +76696,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
         *out = NULL;
         return 1;
     }
-    if (e->ssd_streaming && e->ssd_streaming_cache_bytes != 0) {
+#ifdef DS4_HAS_QWEN4_METAL
+    const bool qwen4_ssd = e->ssd_streaming &&
+        e->backend == DS4_BACKEND_METAL && ds4_model_is_qwen4();
+#else
+    const bool qwen4_ssd = false;
+#endif
+    /* Qwen admission below fits explicit and automatic cache requests against
+     * one complete budget, including static weights and every session graph. */
+    if (!qwen4_ssd && e->ssd_streaming && e->ssd_streaming_cache_bytes != 0) {
         const uint64_t requested_cache_bytes = e->ssd_streaming_cache_bytes;
         const uint64_t safe_cache_bytes =
             ds4_streaming_manual_cache_safe_bytes(e->backend,
@@ -74050,8 +76748,88 @@ static int ds4_engine_open_internal(ds4_engine **out,
         *out = NULL;
         return 1;
     }
+    if (!opt->inspect_only) {
+        char steer_err[512] = {0};
+        const uint32_t steer_layers = ds4_model_is_qwen4() ? directional_steering_layer_count() : 0u;
+        const uint32_t steer_embd = ds4_model_is_qwen4() ? DS4_N_EMBD : 0u;
+        e->steer_bank = ds4_steer_bank_load_with_env(
+                opt->steer_specs, opt->n_steer_specs, steer_layers, steer_embd,
+                steer_err, sizeof(steer_err));
+        if (steer_err[0] != '\0') {
+            fprintf(stderr, "ds4: %s\n", steer_err);
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (e->steer_bank && !ds4_model_is_qwen4()) {
+            fprintf(stderr, "ds4: --steer stackable steering is currently supported for Qwen4 models\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+    }
+    if (!opt->inspect_only && opt->suppress_tokens_path && opt->suppress_tokens_path[0]) {
+        char sup_err[512] = {0};
+        const uint32_t n_vocab = e->vocab.n_vocab > 0 ? (uint32_t)e->vocab.n_vocab : DS4_N_VOCAB;
+        if (ds4_load_suppress_tokens_file(opt->suppress_tokens_path, n_vocab,
+                                          &e->suppress_tokens, &e->n_suppress_tokens,
+                                          &e->suppress_mask, sup_err, sizeof(sup_err)) != 0) {
+            fprintf(stderr, "ds4: %s\n", sup_err[0] ? sup_err : "failed to load --suppress-tokens");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        fprintf(stderr, "ds4: token suppression enabled (count=%zu, path=%s)\n",
+                e->n_suppress_tokens, opt->suppress_tokens_path);
+    }
+    {
+        const char *dfl_path = (opt->dflash2_path && opt->dflash2_path[0]) ?
+            opt->dflash2_path : getenv("DS4_DFLASH2");
+        if (!opt->inspect_only && dfl_path && dfl_path[0]) {
+            if (!ds4_model_is_qwen4()) {
+                fprintf(stderr, "ds4: --dflash2 is currently supported for Qwen4 models only\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            if (e->backend == DS4_BACKEND_CPU ||
+                opt->distributed.role != DS4_DISTRIBUTED_NONE ||
+                opt->tp.role != DS4_TP_NONE) {
+                fprintf(stderr, "ds4: --dflash2 requires single-host Metal or CUDA execution\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            char dfl_err[512] = {0};
+            e->dflash2 = ds4_dflash2_load(dfl_path, dfl_err, sizeof(dfl_err));
+            if (!e->dflash2) {
+                fprintf(stderr, "ds4: %s\n", dfl_err[0] ? dfl_err : "failed to load --dflash2");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            if (e->dflash2->cfg.hidden_size != DS4_N_EMBD ||
+                e->dflash2->cfg.vocab_size != DS4_N_VOCAB ||
+                e->dflash2->cfg.mask_token_id < 0 ||
+                (uint32_t)e->dflash2->cfg.mask_token_id >= DS4_N_VOCAB) {
+                fprintf(stderr, "ds4: --dflash2 geometry/vocab mismatch (H=%u V=%u mask=%d vs %u/%u)\n",
+                        e->dflash2->cfg.hidden_size, e->dflash2->cfg.vocab_size,
+                        e->dflash2->cfg.mask_token_id, DS4_N_EMBD, DS4_N_VOCAB);
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            e->glm_mtp = false;
+        }
+    }
     if (engine_classify_multi_tier(e, gpu_cfg) != 0) {
         fprintf(stderr, "ds4: failed to classify multi-tier placement\n");
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+    }
+    if (e->dflash2 && e->multi_tier) {
+        fprintf(stderr, "ds4: --dflash2 is not compatible with multi-GPU placement\n");
         ds4_engine_close(e);
         *out = NULL;
         return 1;
@@ -74313,12 +77091,21 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 e->dspark_confidence_threshold = 0.4f;
         }
 #endif
-        if (!ds4_engine_configure_streaming_auto_cache(e, opt->context_size)) {
-            ds4_engine_close(e);
-            *out = NULL;
-            return 1;
-        }
-        if (!ds4_engine_configure_streaming_cache_budget(e)) {
+#ifdef DS4_HAS_QWEN4_METAL
+        if (qwen4_ssd) {
+            const ds4_context_memory memory = ds4_context_memory_estimate_with_prefill_mode(
+                e->backend, opt->context_size > 0 ? opt->context_size : 4096, e->prefill_chunk, true);
+            const uint32_t sessions = e->placement_session_count_hint > 0 ?
+                (uint32_t)e->placement_session_count_hint : 1u;
+            if (!qwen4_streaming_memory_admit(e, ds4_mul_sat_u64(memory.total_bytes, sessions), true)) {
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+        } else
+#endif
+        if (!ds4_engine_configure_streaming_auto_cache(e, opt->context_size) ||
+            !ds4_engine_configure_streaming_cache_budget(e)) {
             ds4_engine_close(e);
             *out = NULL;
             return 1;
@@ -74362,16 +77149,20 @@ static int ds4_engine_open_internal(ds4_engine **out,
         if (e->ssd_streaming && !load_slice && !tp_shard &&
             getenv("DS4_METAL_DISABLE_STREAMING_STATIC_LOCK") == NULL) {
             ds4_model_map_span_vec spans;
-            uint64_t static_bytes = 0;
-            const uint64_t budget = ds4_streaming_manual_cache_safe_bytes(
-                    e->backend, opt->context_size, e->prefill_chunk, true);
-            const uint64_t experts = ds4_add_sat_u64(
-                    ds4_engine_dynamic_expert_cache_bytes(e),
-                    ds4_add_sat_u64(e->ssd_streaming_prefill_headroom_bytes,
-                                   e->ssd_streaming_full_layer_bytes));
-            const bool fits =
-                weights_streaming_non_routed_bytes(&e->weights, &static_bytes) &&
-                static_bytes <= budget && experts <= budget - static_bytes;
+            /* Qwen's admission already includes these static bytes. Applying
+             * the generic cache cap again would make admitted weights pageable. */
+            bool fits = qwen4_ssd;
+            if (!fits) {
+                uint64_t static_bytes = 0;
+                const uint64_t budget = ds4_streaming_manual_cache_safe_bytes(
+                        e->backend, opt->context_size, e->prefill_chunk, true);
+                const uint64_t experts = ds4_add_sat_u64(
+                        ds4_engine_dynamic_expert_cache_bytes(e),
+                        ds4_add_sat_u64(e->ssd_streaming_prefill_headroom_bytes,
+                                       e->ssd_streaming_full_layer_bytes));
+                fits = weights_streaming_non_routed_bytes(&e->weights, &static_bytes) &&
+                    static_bytes <= budget && experts <= budget - static_bytes;
+            }
             if (!fits) {
                 fprintf(stderr, "ds4: Metal SSD static weights remain pageable"
                         " to preserve runtime headroom\n");
@@ -74399,6 +77190,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                         off += len;
                     }
                 }
+                e->model.non_routed_weights_locked = locked != 0 && failed == 0;
                 fprintf(stderr, "ds4: Metal SSD static weights locked %.2f GiB"
                         "; pageable %.2f GiB\n", locked / 1073741824.0,
                         failed / 1073741824.0);
@@ -74423,7 +77215,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     routed++;
                     if (!weights_streaming_layer_experts_uniform(&e->weights, il)) boosted++;
                 }
-                if (boosted > 0) {
+                if (boosted > 0 && !ds4_model_is_qwen4()) {
                     fprintf(stderr,
                             "ds4: SSD streaming mixed-precision model: %u/%u routed layers "
                             "off the slab size class will bypass the expert cache and read "
@@ -74500,7 +77292,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                                       weights_have_output_head(&e->weights)));
             ds4_model_map_span_vec spans;
             bool spans_ok = false;
-            if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {
+            if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 || ds4_model_is_qwen4()) {
                 spans_ok = weights_model_map_decode_static_spans(&e->weights, true, true, &spans);
             } else if (load_slice) {
                 if (e->ssd_streaming_static_decode_map) {
@@ -74812,6 +77604,66 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 return 1;
             }
         }
+        if (e->steer_bank) {
+            const ds4_steer_bank *sb = e->steer_bank;
+            const size_t D = sb->n_embd;
+            bool up_ok = true;
+            if (sb->n_sub_total > 0u) {
+                const uint64_t v_bytes = (uint64_t)sb->n_sub_total * D * sizeof(float);
+                const uint64_t s_bytes = (uint64_t)sb->n_sub_total * sizeof(float);
+                e->steer_gpu.sub_in = ds4_gpu_tensor_alloc(v_bytes);
+                e->steer_gpu.sub_out = ds4_gpu_tensor_alloc(v_bytes);
+                e->steer_gpu.sub_scale = ds4_gpu_tensor_alloc(s_bytes);
+                up_ok = e->steer_gpu.sub_in && e->steer_gpu.sub_out && e->steer_gpu.sub_scale &&
+                        ds4_gpu_tensor_write(e->steer_gpu.sub_in, 0, sb->sub_in, v_bytes) != 0 &&
+                        ds4_gpu_tensor_write(e->steer_gpu.sub_out, 0, sb->sub_out, v_bytes) != 0 &&
+                        ds4_gpu_tensor_write(e->steer_gpu.sub_scale, 0, sb->sub_scale, s_bytes) != 0;
+            }
+            if (up_ok && sb->n_cast_total > 0u) {
+                const uint64_t v_bytes = (uint64_t)sb->n_cast_total * D * sizeof(float);
+                const uint64_t p_bytes = (uint64_t)sb->n_cast_total * 4ull * sizeof(float);
+                const uint32_t zeros[4] = { 0u, 0u, 0u, 0u };
+                e->steer_gpu.cast_gate = ds4_gpu_tensor_alloc(v_bytes);
+                e->steer_gpu.cast_add = ds4_gpu_tensor_alloc(v_bytes);
+                e->steer_gpu.cast_params = ds4_gpu_tensor_alloc(p_bytes);
+                e->steer_gpu.stats = ds4_gpu_tensor_alloc(sizeof(zeros));
+                up_ok = e->steer_gpu.cast_gate && e->steer_gpu.cast_add &&
+                        e->steer_gpu.cast_params && e->steer_gpu.stats &&
+                        ds4_gpu_tensor_write(e->steer_gpu.cast_gate, 0, sb->cast_gate, v_bytes) != 0 &&
+                        ds4_gpu_tensor_write(e->steer_gpu.cast_add, 0, sb->cast_add, v_bytes) != 0 &&
+                        ds4_gpu_tensor_write(e->steer_gpu.cast_params, 0, sb->cast_params, p_bytes) != 0 &&
+                        ds4_gpu_tensor_write(e->steer_gpu.stats, 0, zeros, sizeof(zeros)) != 0;
+            }
+            if (!up_ok) {
+                fprintf(stderr, "ds4: failed to upload stackable steering buffers to GPU\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            uint32_t n_attn_layers = 0, n_ffn_layers = 0;
+            for (uint32_t l = 0; l < sb->n_layers; l++) {
+                if (sb->layer_has_attn[l]) n_attn_layers++;
+                if (sb->layer_has_ffn[l]) n_ffn_layers++;
+            }
+            fprintf(stderr,
+                    "ds4: stackable steering enabled (specs=%u, stages=%u, attn_layers=%u, "
+                    "ffn_layers=%u, sub=%u, cast=%u, vram=%.2f MiB)\n",
+                    sb->n_specs, sb->n_stages, n_attn_layers, n_ffn_layers,
+                    sb->n_sub_total, sb->n_cast_total,
+                    (double)sb->total_host_bytes / (1024.0 * 1024.0));
+        }
+        if (e->dflash2 && ds4_model_is_qwen4()) {
+            if (!ds4_dflash2_gpu_weights_upload(e)) {
+                fprintf(stderr, "ds4: failed to upload DFlash2 weights to GPU\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            fprintf(stderr,
+                    "ds4: DFlash2 drafter enabled (layers=%u block=%u mask=%d tap_mode=%d)\n",
+                    e->dflash2->cfg.num_layers, e->dflash2->cfg.block_size,
+                    e->dflash2->cfg.mask_token_id, dfl_tap_mode_val());
+        }
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
     }
@@ -74852,6 +77704,338 @@ void ds4_engine_summary(ds4_engine *e) {
                    e->dspark_weights.metadata_errors);
         }
     }
+}
+
+static const char *sup_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
+
+static bool sup_skip_string(const char **pp) {
+    const char *p = *pp;
+    if (*p != '"') return false;
+    p++;
+    while (*p) {
+        if (*p == '\\') {
+            p++;
+            if (!*p) return false;
+            p++;
+        } else if (*p == '"') {
+            *pp = p + 1;
+            return true;
+        } else {
+            p++;
+        }
+    }
+    return false;
+}
+
+static bool sup_skip_value(const char **pp, int depth);
+
+static bool sup_skip_array(const char **pp, int depth) {
+    if (depth > 64) return false;
+    const char *p = sup_skip_ws(*pp);
+    if (*p != '[') return false;
+    p = sup_skip_ws(p + 1);
+    if (*p == ']') { *pp = p + 1; return true; }
+    for (;;) {
+        if (!sup_skip_value(&p, depth + 1)) return false;
+        p = sup_skip_ws(p);
+        if (*p == ']') { *pp = p + 1; return true; }
+        if (*p != ',') return false;
+        p = sup_skip_ws(p + 1);
+    }
+}
+
+static bool sup_skip_object(const char **pp, int depth) {
+    if (depth > 64) return false;
+    const char *p = sup_skip_ws(*pp);
+    if (*p != '{') return false;
+    p = sup_skip_ws(p + 1);
+    if (*p == '}') { *pp = p + 1; return true; }
+    for (;;) {
+        p = sup_skip_ws(p);
+        if (!sup_skip_string(&p)) return false;
+        p = sup_skip_ws(p);
+        if (*p != ':') return false;
+        p = sup_skip_ws(p + 1);
+        if (!sup_skip_value(&p, depth + 1)) return false;
+        p = sup_skip_ws(p);
+        if (*p == '}') { *pp = p + 1; return true; }
+        if (*p != ',') return false;
+        p = sup_skip_ws(p + 1);
+    }
+}
+
+static bool sup_skip_value(const char **pp, int depth) {
+    const char *p = sup_skip_ws(*pp);
+    if (*p == '"') { *pp = p; return sup_skip_string(pp); }
+    if (*p == '{') { *pp = p; return sup_skip_object(pp, depth + 1); }
+    if (*p == '[') { *pp = p; return sup_skip_array(pp, depth + 1); }
+    if (strncmp(p, "true", 4) == 0) { *pp = p + 4; return true; }
+    if (strncmp(p, "false", 5) == 0) { *pp = p + 5; return true; }
+    if (strncmp(p, "null", 4) == 0) { *pp = p + 4; return true; }
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        char *end = NULL;
+        (void)strtod(p, &end);
+        if (end == p) return false;
+        *pp = end;
+        return true;
+    }
+    return false;
+}
+
+static bool sup_parse_u32_array(
+        const char **pp,
+        uint32_t n_vocab,
+        uint32_t **out_ids,
+        size_t *out_n,
+        uint8_t **out_mask,
+        char *err,
+        size_t errlen) {
+    const char *p = sup_skip_ws(*pp);
+    if (*p != '[') {
+        if (err && errlen) snprintf(err, errlen, "suppress-tokens array must start with '['");
+        return false;
+    }
+    p = sup_skip_ws(p + 1);
+    uint8_t *mask = n_vocab > 0 ? xcalloc(n_vocab, 1u) : NULL;
+    uint32_t *ids = NULL;
+    size_t len = 0, cap = 0;
+
+    if (*p != ']') {
+        for (;;) {
+            p = sup_skip_ws(p);
+            if (*p < '0' || *p > '9') {
+                free(ids);
+                free(mask);
+                if (err && errlen) snprintf(err, errlen, "suppress-tokens IDs must be non-negative integers");
+                return false;
+            }
+            uint64_t val = 0;
+            while (*p >= '0' && *p <= '9') {
+                val = val * 10ull + (uint64_t)(*p - '0');
+                if (val > UINT32_MAX) {
+                    free(ids);
+                    free(mask);
+                    if (err && errlen) snprintf(err, errlen, "suppress-tokens ID exceeds uint32");
+                    return false;
+                }
+                p++;
+            }
+            if (*p == '.' || *p == 'e' || *p == 'E') {
+                free(ids);
+                free(mask);
+                if (err && errlen) snprintf(err, errlen, "suppress-tokens IDs must be integers");
+                return false;
+            }
+            if (n_vocab > 0 && val < (uint64_t)n_vocab && !mask[val]) {
+                mask[val] = 1u;
+                if (len == cap) {
+                    cap = cap ? cap * 2u : 64u;
+                    ids = xrealloc(ids, cap * sizeof(ids[0]));
+                }
+                ids[len++] = (uint32_t)val;
+            }
+            p = sup_skip_ws(p);
+            if (*p == ']') break;
+            if (*p != ',') {
+                free(ids);
+                free(mask);
+                if (err && errlen) snprintf(err, errlen, "expected ',' or ']' in suppress-tokens array");
+                return false;
+            }
+            p++;
+        }
+    }
+    p++; /* ']' */
+    *pp = p;
+    if (len == 0) {
+        free(ids);
+        ids = NULL;
+    }
+    *out_ids = ids;
+    *out_n = len;
+    *out_mask = mask;
+    return true;
+}
+
+int ds4_parse_verify_rows_arg(const char *s, ds4_verify_rows_mode *out) {
+    if (!s || !out) return 1;
+    if (strcmp(s, "auto") == 0) { *out = DS4_VERIFY_ROWS_AUTO; return 0; }
+    if (strcmp(s, "all") == 0) { *out = DS4_VERIFY_ROWS_ALL; return 0; }
+    if (strcmp(s, "exact") == 0) { *out = DS4_VERIFY_ROWS_EXACT; return 0; }
+    if (strcmp(s, "off") == 0) { *out = DS4_VERIFY_ROWS_OFF; return 0; }
+    return 1;
+}
+
+ds4_verify_rows_mode ds4_engine_verify_rows(const ds4_engine *e) {
+    return e ? e->verify_rows : DS4_VERIFY_ROWS_AUTO;
+}
+
+size_t ds4_engine_suppress_tokens_count(const ds4_engine *e) {
+    return e ? e->n_suppress_tokens : 0u;
+}
+
+int ds4_load_suppress_tokens_file(
+        const char *path,
+        uint32_t n_vocab,
+        uint32_t **out_ids,
+        size_t *out_n,
+        uint8_t **out_mask,
+        char *err,
+        size_t errlen) {
+    if (out_ids) *out_ids = NULL;
+    if (out_n) *out_n = 0;
+    if (out_mask) *out_mask = NULL;
+    if (err && errlen) err[0] = '\0';
+    if (!path || !path[0] || !out_ids || !out_n || !out_mask) {
+        if (err && errlen) snprintf(err, errlen, "invalid arguments to ds4_load_suppress_tokens_file");
+        return 1;
+    }
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        if (err && errlen) snprintf(err, errlen, "failed to open suppress-tokens file: %s", path);
+        return 1;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        if (err && errlen) snprintf(err, errlen, "failed to seek suppress-tokens file: %s", path);
+        return 1;
+    }
+    long fsize = ftell(fp);
+    if (fsize <= 0 || fsize > (long)(64u * 1024u * 1024u)) {
+        fclose(fp);
+        if (err && errlen) snprintf(err, errlen, "invalid size for suppress-tokens file: %s", path);
+        return 1;
+    }
+    rewind(fp);
+    char *json = xmalloc((size_t)fsize + 1u);
+    if (fread(json, 1, (size_t)fsize, fp) != (size_t)fsize) {
+        free(json);
+        fclose(fp);
+        if (err && errlen) snprintf(err, errlen, "failed to read suppress-tokens file: %s", path);
+        return 1;
+    }
+    fclose(fp);
+    json[fsize] = '\0';
+
+    const char *p = sup_skip_ws(json);
+    bool ok = false;
+    if (*p == '[') {
+        ok = sup_parse_u32_array(&p, n_vocab, out_ids, out_n, out_mask, err, errlen);
+    } else if (*p == '{') {
+        p = sup_skip_ws(p + 1);
+        bool found = false;
+        ok = true;
+        if (*p != '}') {
+            for (;;) {
+                p = sup_skip_ws(p);
+                const char *kstart = p;
+                if (!sup_skip_string(&p)) { ok = false; break; }
+                size_t klen = (size_t)(p - kstart);
+                bool is_target = (klen == strlen("\"target_token_ids\"") &&
+                                  memcmp(kstart, "\"target_token_ids\"", klen) == 0);
+                p = sup_skip_ws(p);
+                if (*p != ':') { ok = false; break; }
+                p = sup_skip_ws(p + 1);
+                if (is_target) {
+                    if (found) {
+                        free(*out_ids); *out_ids = NULL;
+                        free(*out_mask); *out_mask = NULL;
+                        *out_n = 0;
+                    }
+                    if (!sup_parse_u32_array(&p, n_vocab, out_ids, out_n, out_mask, err, errlen)) {
+                        ok = false;
+                        break;
+                    }
+                    found = true;
+                } else if (!sup_skip_value(&p, 1)) {
+                    ok = false;
+                    break;
+                }
+                p = sup_skip_ws(p);
+                if (*p == '}') { p++; break; }
+                if (*p != ',') { ok = false; break; }
+                p++;
+            }
+        } else {
+            p++;
+        }
+        if (ok && !found) {
+            if (err && errlen) {
+                snprintf(err, errlen, "suppress-tokens JSON object missing 'target_token_ids' array");
+            }
+            ok = false;
+        }
+    } else {
+        if (err && errlen) snprintf(err, errlen, "suppress-tokens must be JSON array or object");
+    }
+
+    if (ok) {
+        p = sup_skip_ws(p);
+        if (*p != '\0') {
+            free(*out_ids); *out_ids = NULL;
+            free(*out_mask); *out_mask = NULL;
+            *out_n = 0;
+            if (err && errlen) snprintf(err, errlen, "trailing data in suppress-tokens JSON");
+            ok = false;
+        }
+    } else {
+        free(*out_ids); *out_ids = NULL;
+        free(*out_mask); *out_mask = NULL;
+        *out_n = 0;
+        if (err && errlen && err[0] == '\0') {
+            snprintf(err, errlen, "malformed JSON in suppress-tokens file: %s", path);
+        }
+    }
+
+    free(json);
+    return ok ? 0 : 1;
+}
+
+void ds4_suppress_apply_logits(
+        float *logits,
+        uint32_t n_vocab,
+        const uint32_t *ids,
+        size_t n_ids) {
+    if (!logits || !ids || n_ids == 0u || n_vocab == 0u) return;
+    for (size_t i = 0; i < n_ids; i++) {
+        uint32_t id = ids[i];
+        if (id < n_vocab) logits[id] = DS4_SUPPRESS_LOGIT;
+    }
+}
+
+int ds4_session_set_test_suppress_tokens(
+        ds4_session *s,
+        const uint32_t *ids,
+        size_t n) {
+    if (!s) return 1;
+    free(s->test_suppress_tokens);
+    free(s->test_suppress_mask);
+    s->test_suppress_tokens = NULL;
+    s->test_suppress_mask = NULL;
+    s->n_test_suppress_tokens = 0u;
+    if (!ids || n == 0u) return 0;
+    const uint32_t n_vocab = DS4_N_VOCAB;
+    uint32_t max_id = 0u;
+    for (size_t i = 0; i < n; i++) {
+        if (ids[i] > max_id) max_id = ids[i];
+    }
+    const size_t mask_n = n_vocab > 0u ? (size_t)n_vocab : (size_t)max_id + 1u;
+    s->test_suppress_mask = xcalloc(mask_n, 1u);
+    s->test_suppress_tokens = xmalloc(n * sizeof(s->test_suppress_tokens[0]));
+    size_t kept = 0u;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t id = ids[i];
+        if (id < mask_n && !s->test_suppress_mask[id]) {
+            s->test_suppress_mask[id] = 1u;
+            s->test_suppress_tokens[kept++] = id;
+        }
+    }
+    s->n_test_suppress_tokens = kept;
+    return 0;
 }
 
 int ds4_engine_vocab_size(ds4_engine *e) {
@@ -74939,6 +78123,22 @@ bool ds4_engine_is_glm53(ds4_engine *e) {
     return ds4_model_is_glm53();
 }
 
+bool ds4_engine_is_qwen4_35b(ds4_engine *e) {
+    (void)e;
+    return DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B;
+}
+
+void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode mode,
+                                       ds4_sampling_options *options) {
+    if (!ds4_engine_is_qwen4_35b(e)) return;
+    const bool thinking = ds4_think_mode_enabled(mode);
+    if (!options->temperature_set) options->temperature = thinking ? 1.0f : 0.7f;
+    if (!options->top_p_set) options->top_p = thinking ? 0.95f : 0.8f;
+    if (!options->top_k_set) options->top_k = 20;
+    if (!options->min_p_set) options->min_p = 0.0f;
+    if (!options->presence_penalty_set) options->presence_penalty = thinking ? 0.0f : 1.5f;
+}
+
 bool ds4_engine_is_qwen4(ds4_engine *e) {
     (void)e;
     return ds4_model_is_qwen4();
@@ -74946,6 +78146,14 @@ bool ds4_engine_is_qwen4(ds4_engine *e) {
 
 /* The official template's default effort is xhigh; medium adds no text. */
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode) {
+    if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B) {
+        switch (mode) {
+        case DS4_THINK_MAX:  return "Reasoning effort is set to xhigh.";
+        case DS4_THINK_LOW:  return "Reasoning effort is set to low.";
+        case DS4_THINK_NONE: return "Reasoning effort is set to off.";
+        default:             return "Reasoning effort is set to high.";
+        }
+    }
     switch (mode) {
     case DS4_THINK_HIGH:
     case DS4_THINK_MAX:  return DS4_QWEN4_REASONING_XHIGH;
@@ -75016,6 +78224,10 @@ uint64_t ds4_engine_model_bytes(ds4_engine *e) {
 
 bool ds4_engine_has_vision(ds4_engine *e) {
     return e && e->vision_ready;
+}
+
+int ds4_engine_steer_count(const ds4_engine *e) {
+    return (e && e->steer_bank) ? (int)e->steer_bank->n_specs : 0;
 }
 
 void ds4_vision_embedding_free(ds4_vision_embedding *embedding) {
@@ -75222,12 +78434,19 @@ int ds4_chat_append_multimodal_message(
     }
     const bool tool = !strcmp(role, "tool") || !strcmp(role, "function");
     const bool user = !strcmp(role, "user");
+    if (!tool && !user) {
+        if (error && error_cap)
+            snprintf(error, error_cap,
+                     "multimodal messages require a supported user or tool role");
+        return 0;
+    }
+    /* Text-only tool results do not require vision support and must retain
+     * the model's normal wrapper and payload escaping. */
+    if (image_count == 0) {
+        ds4_chat_append_message(e, tokens, role, text_parts[0]);
+        return 1;
+    }
     if (ds4_model_is_qwen4()) {
-        if (!tool && !user) {
-            if (error && error_cap)
-                snprintf(error, error_cap, "multimodal messages require a user or tool role");
-            return 0;
-        }
         for (size_t i = 0; i < image_count; i++) {
             if (!embeddings[i].data || embeddings[i].token_count == 0) {
                 if (error && error_cap) snprintf(error, error_cap, "invalid image embedding");
@@ -75236,12 +78455,13 @@ int ds4_chat_append_multimodal_message(
         }
         const int old_len = tokens->len;
         ds4_vocab *vocab = &e->vocab;
-        qwen4_chat_open(vocab, "user", tokens);
-        if (tool) bpe_tokenize_text(vocab, "<tool_response>\n", tokens);
+        const bool native_tool = tool && DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B;
+        qwen4_chat_open(vocab, native_tool ? "tool" : "user", tokens);
+        if (tool && !native_tool) bpe_tokenize_text(vocab, "<tool_response>\n", tokens);
         size_t moved = 0;
         for (size_t i = 0; i <= image_count; i++) {
             const char *text = text_parts[i] ? text_parts[i] : "";
-            if (tool) bpe_tokenize_tool_response_text(vocab, text, tokens);
+            if (tool && !native_tool) bpe_tokenize_tool_response_text(vocab, text, tokens);
             else bpe_tokenize_text(vocab, text, tokens);
             if (i == image_count) break;
             if (!ds4_prompt_append_vision(e, tokens, &spans[i], &embeddings[i], error, error_cap)) {
@@ -75254,20 +78474,8 @@ int ds4_chat_append_multimodal_message(
             }
             moved++;
         }
-        if (tool) bpe_tokenize_text(vocab, "\n</tool_response>", tokens);
+        if (tool) bpe_tokenize_text(vocab, native_tool ? "\n" : "\n</tool_response>", tokens);
         qwen4_chat_close(vocab, tokens);
-        return 1;
-    }
-    if (!tool && !user) {
-        if (error && error_cap)
-            snprintf(error, error_cap,
-                     "multimodal messages require a supported user or tool role");
-        return 0;
-    }
-    /* Text-only tool results do not require vision support and must retain
-     * the model's normal wrapper and payload escaping. */
-    if (image_count == 0) {
-        ds4_chat_append_message(e, tokens, role, text_parts[0]);
         return 1;
     }
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM_DSA &&
@@ -75608,7 +78816,8 @@ int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errle
         execution_mode |= DS4_TP_MODE_V41_SHARED_OWNER;
         if (ds41_shared_balance_enabled()) execution_mode |= DS4_TP_MODE_V41_SHARED_BALANCE;
     }
-    if (!ds4_tp_agree_execution_mode(tp, execution_mode, err, errlen)) return 0;
+    e->tp.v41_balanced_route = e->v41_full_experts;
+    if (!ds4_tp_agree_execution_mode(tp, execution_mode, &e->tp.v41_balanced_route, err, errlen)) return 0;
     const uint32_t slots = (uint32_t)DS4_N_LAYER * DS4_TP_GATES_PER_LAYER;
     const uint64_t vec_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
     const uint64_t slab_bytes = ds4_tp_slab_bytes((uint32_t)DS4_N_LAYER, (uint32_t)DS4_N_EMBD);
@@ -75727,7 +78936,8 @@ int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errle
     e->tp.active = true;
     ds4_log(stderr, DS4_LOG_OK,
             "tensor parallelism bound: rank %d, %s, %s transport\n",
-            e->tp.rank, e->cuda_tp_expert_split ? "MXFP4 expert intermediate split" :
+            e->tp.rank, e->tp.v41_balanced_route ? "balanced selected experts" :
+                        e->cuda_tp_expert_split ? "MXFP4 expert intermediate split" :
                                                "50/50 expert ownership",
             ds4_tp_is_rdma(tp) ? "rdma" : "tcp");
     return 1;
@@ -75792,6 +79002,9 @@ void ds4_engine_close(ds4_engine *e) {
     }
 #endif
     ds4_expert_profile_close();
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    ds41_narrow_free();
+#endif
     weights_free(&e->weights);
     vocab_free(&e->vocab);
     ds4_threads_shutdown();
@@ -75811,10 +79024,30 @@ void ds4_engine_close(ds4_engine *e) {
         metal_graph_free_prefill_workspace(&e->shared_prefill_workspace);
         e->shared_prefill_workspace_ready = false;
     }
+    ds4_gpu_tensor_free(e->steer_gpu.sub_in);
+    ds4_gpu_tensor_free(e->steer_gpu.sub_out);
+    ds4_gpu_tensor_free(e->steer_gpu.sub_scale);
+    ds4_gpu_tensor_free(e->steer_gpu.cast_gate);
+    ds4_gpu_tensor_free(e->steer_gpu.cast_add);
+    ds4_gpu_tensor_free(e->steer_gpu.cast_params);
+    ds4_gpu_tensor_free(e->steer_gpu.stats);
+    memset(&e->steer_gpu, 0, sizeof(e->steer_gpu));
+#ifdef DS4_HAS_QWEN4_GPU
+    ds4_dflash2_gpu_weights_free(e);
+#endif
     ds4_gpu_cleanup();
 #endif
     ds4_ssd_memory_lock_release(&e->simulated_memory);
     ds4_release_instance_lock();
+    ds4_dflash2_free(e->dflash2);
+    e->dflash2 = NULL;
+    ds4_steer_bank_free(e->steer_bank);
+    e->steer_bank = NULL;
+    free(e->suppress_tokens);
+    e->suppress_tokens = NULL;
+    free(e->suppress_mask);
+    e->suppress_mask = NULL;
+    e->n_suppress_tokens = 0u;
     free(e->directional_steering_dirs);
     free(e->directional_steering_file);
     free(e->model_path);
@@ -75966,7 +79199,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             return 1;
         }
         if (ds4_model_is_qwen4()) {
-            fprintf(stderr, "ds4: Qwen3.8 sessions require Metal or CUDA\n");
+            fprintf(stderr, "ds4: Qwen3.8 sessions require Metal, CUDA or ROCm\n");
             return 1;
         }
         if (e->distributed.role == DS4_DISTRIBUTED_COORDINATOR) {
@@ -76026,6 +79259,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         }
         if (e->tp.active) {
             s->ds41_graph.tp_world = 2;
+            s->ds41_graph.tp_balanced_route = e->tp.v41_balanced_route;
             s->ds41_graph.tp_rank = (uint32_t)e->tp.rank;
             s->ds41_graph.tp_out = e->tp.out_views;
             s->ds41_graph.tp_in = e->tp.in_views;
@@ -76059,12 +79293,20 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     if (ds4_model_is_qwen4()) {
         if ((e->backend != DS4_BACKEND_METAL && e->backend != DS4_BACKEND_CUDA) ||
             e->distributed.role != DS4_DISTRIBUTED_NONE) {
-            fprintf(stderr, "ds4: Qwen3.8 sessions require single-host Metal or CUDA\n");
+            fprintf(stderr, "ds4: Qwen3.8 sessions require single-host Metal, CUDA or ROCm\n");
             free(s);
             return 1;
         }
-        const uint32_t cap_tokens = e->prefill_chunk && e->prefill_chunk < (uint32_t)ctx_size ?
-            e->prefill_chunk : qwen4_prefill_chunk_tokens((uint32_t)ctx_size);
+        const uint32_t cap_tokens = qwen4_prefill_chunk_resolve((uint32_t)ctx_size, e->prefill_chunk);
+        const ds4_context_memory memory = ds4_context_memory_estimate_with_prefill_mode(
+            e->backend, ctx_size, cap_tokens, e->ssd_streaming);
+#ifdef DS4_HAS_QWEN4_METAL
+        if (!qwen4_streaming_memory_admit(e,
+                ds4_add_sat_u64(e->qwen4_session_bytes, memory.total_bytes), false)) {
+            free(s);
+            return 1;
+        }
+#endif
         /* Every slot of a batched server has the same shape, so one arena of
          * transients serves them all and each extra session then costs only
          * its own caches.  A session that needs a wider arena replaces it
@@ -76072,7 +79314,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
          * previous sessions closed) and keeps private transients otherwise. */
         const uint32_t block_cap = (uint32_t)ctx_size / 4u + 1u;
         const bool share = e->share_session_prefill_workspace &&
-                           e->backend == DS4_BACKEND_METAL;
+                           e->backend == DS4_BACKEND_METAL && !e->ssd_streaming;
         const bool arena_fits = e->qwen4_shared_workspace &&
             e->qwen4_shared_workspace->cap_tokens >= cap_tokens &&
             e->qwen4_shared_workspace->n_block_cap >= block_cap;
@@ -76085,7 +79327,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         const ds4_qwen4_gpu_graph *shared =
             share && arena_fits ? e->qwen4_shared_workspace : NULL;
         s->qwen4_slot = -1;
-        if (share && !e->glm_mtp &&
+        if (share && !e->glm_mtp && !e->dflash2 &&
             getenv("DS4_QWEN4_NO_STATE_POOL") == NULL &&
             qwen4_state_pool_ensure(e, (uint32_t)(e->placement_session_count_hint > 0
                                                   ? e->placement_session_count_hint : 0))) {
@@ -76109,6 +79351,17 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
                     "each further session costs its caches only\n",
                     cap_tokens, (double)arena / (1024.0 * 1024.0 * 1024.0));
         }
+        qwen4_attach_engine_steer(&s->qwen4_graph, e);
+        if (e->qwen4_shared_workspace) {
+            qwen4_attach_engine_steer(e->qwen4_shared_workspace, e);
+        }
+        if (e->dflash2 && !qwen4_graph_enable_dflash2(&s->qwen4_graph, e)) {
+            if (s->qwen4_slot >= 0) e->qwen4_pool_used &= ~(UINT64_C(1) << s->qwen4_slot);
+            qwen4_graph_free(&s->qwen4_graph);
+            free(s);
+            return 1;
+        }
+        s->qwen4_graph.ssd_streaming = e->ssd_streaming;
         qwen4_graph_reset(&s->qwen4_graph);
         if (!qwen4_graph_load_steering(&s->qwen4_graph,
                                        e->directional_steering_file,
@@ -76120,6 +79373,8 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             return 1;
         }
         s->qwen4_graph_ready = true;
+        s->qwen4_reserved_graph_bytes = memory.total_bytes;
+        e->qwen4_session_bytes += memory.total_bytes;
         if (!s->qwen4_graph.owns_scratch) e->qwen4_arena_users++;
         s->prefill_cap = (uint32_t)ctx_size;
         s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
@@ -76445,6 +79700,65 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 #endif
 }
 
+void ds4_session_begin_sampling(ds4_session *s, float presence_penalty) {
+    s->presence_penalty = presence_penalty;
+    if (presence_penalty == 0.0f) return;
+    const size_t bytes = DS4_N_VOCAB * sizeof(float);
+    if (!s->presence_bias) s->presence_bias = xmalloc(bytes);
+    if (!s->penalized_logits) s->penalized_logits = xmalloc(bytes);
+    memset(s->presence_bias, 0, bytes);
+}
+
+void ds4_session_note_output(ds4_session *s, int token) {
+    if (s->presence_penalty != 0.0f && (uint32_t)token < DS4_N_VOCAB)
+        s->presence_bias[token] = s->presence_penalty;
+}
+
+static const uint32_t *session_suppress_ids(
+        const ds4_session *s,
+        size_t *n_out,
+        const uint8_t **mask_out) {
+    if (s && s->n_test_suppress_tokens > 0u && s->test_suppress_tokens) {
+        if (n_out) *n_out = s->n_test_suppress_tokens;
+        if (mask_out) *mask_out = s->test_suppress_mask;
+        return s->test_suppress_tokens;
+    }
+    if (s && s->engine && s->engine->n_suppress_tokens > 0u && s->engine->suppress_tokens) {
+        if (n_out) *n_out = s->engine->n_suppress_tokens;
+        if (mask_out) *mask_out = s->engine->suppress_mask;
+        return s->engine->suppress_tokens;
+    }
+    if (n_out) *n_out = 0u;
+    if (mask_out) *mask_out = NULL;
+    return NULL;
+}
+
+/* Logprobs, checkpoint logits and draft rollback snapshots stay unmodified.
+ * A verifier row also conditions on earlier tokens in the uncommitted block. */
+static const float *session_sampling_logits(ds4_session *s, const float *raw,
+                                            const int *pending, int n_pending) {
+    size_t n_sup = 0u;
+    const uint32_t *sup_ids = session_suppress_ids(s, &n_sup, NULL);
+    if (s->presence_penalty == 0.0f && n_sup == 0u) return raw;
+    if (!s->penalized_logits) {
+        s->penalized_logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
+    }
+    float *out = s->penalized_logits;
+    if (s->presence_penalty != 0.0f) {
+        for (uint32_t i = 0; i < DS4_N_VOCAB; i++) out[i] = raw[i] - s->presence_bias[i];
+        for (int i = 0; i < n_pending; i++) {
+            const int id = pending[i];
+            out[id] = raw[id] - s->presence_penalty;
+        }
+    } else {
+        memcpy(out, raw, (size_t)DS4_N_VOCAB * sizeof(float));
+    }
+    if (n_sup > 0u) {
+        ds4_suppress_apply_logits(out, DS4_N_VOCAB, sup_ids, n_sup);
+    }
+    return out;
+}
+
 void ds4_session_free(ds4_session *s) {
     if (!s) return;
     if (s->glm_reserved_graph_bytes && s->engine) {
@@ -76481,10 +79795,25 @@ void ds4_session_free(ds4_session *s) {
 #endif
 #ifdef DS4_HAS_QWEN4_GPU
         if (ds4_session_is_qwen4(s)) {
+            s->engine->qwen4_session_bytes -= s->qwen4_reserved_graph_bytes;
             if (s->engine && s->engine->glm_mtp_timing && s->qwen4_spec_cycles) {
-                fprintf(stderr, "ds4: Qwen3.8 mtp: %" PRIu64 " verify cycles, %" PRIu64 " drafts accepted (%.1f%%)\n",
-                        s->qwen4_spec_cycles, s->qwen4_spec_accepted,
+                fprintf(stderr, "ds4: %s mtp: %" PRIu64 " verify cycles, %" PRIu64 " first drafts accepted (%.1f%%)\n",
+                        DS4_MODEL_SHAPE_NAME, s->qwen4_spec_cycles, s->qwen4_spec_accepted,
                         100.0 * (double)s->qwen4_spec_accepted / (double)s->qwen4_spec_cycles);
+            }
+            if (s->engine && s->dfl_cycles &&
+                (s->engine->glm_mtp_timing ||
+                 (getenv("DS4_QWEN4_DFLASH2_STATS") && getenv("DS4_QWEN4_DFLASH2_STATS")[0] != '\0'))) {
+                const double tau = 1.0 + (double)s->dfl_accepted / (double)s->dfl_cycles;
+                fprintf(stderr, "ds4: %s dflash2: %" PRIu64 " cycles, %" PRIu64 "/%" PRIu64
+                        " drafts accepted (%.1f%%), tau=%.2f [",
+                        DS4_MODEL_SHAPE_NAME, s->dfl_cycles, s->dfl_accepted, s->dfl_drafted,
+                        s->dfl_drafted ? (100.0 * (double)s->dfl_accepted / (double)s->dfl_drafted) : 0.0,
+                        tau);
+                for (uint32_t k = 0u; k <= DS4_DFLASH2_BLOCK_SIZE; k++) {
+                    if (s->dfl_hist[k]) fprintf(stderr, " %u:%" PRIu64, k, s->dfl_hist[k]);
+                }
+                fprintf(stderr, " ]\n");
             }
             free(s->qwen4_verify_logits);
             if (s->qwen4_slot >= 0 && s->engine) {
@@ -76505,6 +79834,10 @@ void ds4_session_free(ds4_session *s) {
     token_vec_free(&s->greedy_splitkv_segment);
     free(s->checkpoint_images);
     free(s->logits);
+    free(s->presence_bias);
+    free(s->penalized_logits);
+    free(s->test_suppress_tokens);
+    free(s->test_suppress_mask);
     free(s->sample_probs);
 #ifndef DS4_NO_GPU
     free(s->glm_mtp_hc);
@@ -76830,6 +80163,7 @@ static int ds4_session_glm_spec_cycle_impl(
         s->glm_mtp_have = 0;
     }
     if (!s->glm_mtp_have || accepted_cap < 2 ||
+        glm_graph_mtp_needs_boundary_step(g, pos) ||
         pos + 2 > g->ctx_size ||
         (g->compact_cache_cap != 0 && pos + 1 >= g->compact_cache_cap)) {
         /* Plain step, then seed the first draft from g->cur. */
@@ -77011,13 +80345,13 @@ static int ds4_session_glm_spec_cycle_impl(
         n_committed = 2;
         /* s->logits already holds row1 (position pos+1) logits. */
         const int n2 = glm_session_logits_argmax(s->logits);
-        int dummy = -1, nd = -1;
+        int nd = -1;
         ds4_gpu_tensor *target_hidden = g->glm53 ? g->hc_cur : g->cur;
         const bool cu =
             ds4_gpu_tensor_write(target_hidden, 0, s->glm_mtp_hc,
                                  hc_row_bytes) != 0 &&
             glm_graph_mtp_step(g, &e->model, &e->weights, d, pos,
-                               s->glm_mtp_min_pos, &dummy) &&
+                               s->glm_mtp_min_pos, NULL) &&
             ds4_gpu_tensor_write(target_hidden,
                                  0,
                                  s->glm_mtp_hc + hc_row_values,
@@ -77082,8 +80416,7 @@ static int ds4_session_glm_spec_cycle_impl(
                                    &e->weights,
                                    next,
                                    pos + 1u,
-                                   s->glm_mtp_min_pos,
-                                   &nd)) {
+                                   s->glm_mtp_min_pos, &nd)) {
                 s->glm_mtp_draft = nd;
                 s->glm_mtp_parent = next;
                 s->glm_mtp_have = 1;
@@ -77183,7 +80516,11 @@ static int ds4_session_glm_spec_cycle(ds4_session *s, int first_token,
 /* after a rewind past the verify snapshot the graph was reset: re-prefill the
  * kept transcript so the state matches the checkpoint again */
 static int qwen4_session_replay_if_stale(ds4_session *s, char *err, size_t errlen) {
-    if (!s->qwen4_graph_ready || s->qwen4_graph.pos == (uint32_t)s->checkpoint.len) return 0;
+    if (!s->qwen4_graph_ready) return 0;
+    if (s->qwen4_graph.pos == (uint32_t)s->checkpoint.len &&
+        (!s->qwen4_graph.dfl_state || s->qwen4_graph.dfl_state->kv_pos == (uint32_t)s->checkpoint.len) &&
+        (!s->qwen4_graph.mtp_R || !s->checkpoint.len ||
+         (s->qwen4_graph.mtp_tail_valid && s->qwen4_graph.mtp_pos + 1u >= (uint32_t)s->checkpoint.len))) return 0;
     if (s->checkpoint_image_count) {
         if (errlen) snprintf(err, errlen, "Qwen3.8 image rewind requires multimodal sync");
         s->checkpoint_valid = false;
@@ -77275,7 +80612,23 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     const uint32_t V = DS4_N_VOCAB;
     const int depth = (exact_sampling && temperature > 0.0f) || getenv("DS4_QWEN4_NO_MTP_BATCH") != NULL
         ? 2 : qwen4_spec_depth(s);
-    if (s->glm_mtp_have && first_token != s->glm_mtp_parent) s->glm_mtp_have = 0;
+    if (s->glm_mtp_have && first_token != s->glm_mtp_parent) {
+        s->glm_mtp_have = 0;
+        s->glm_mtp_have2 = false;
+    }
+    if (!s->glm_mtp_have && accepted_cap >= 2 && pos && pos + 2u <= g->ctx_cap &&
+        g->cap_tokens >= 2u && g->mtp_R && g->mtp_tail_valid && qwen4_graph_fused(g, 2u)) {
+        ds4_gpu_tensor *R = g->R;
+        g->R = g->mtp_tail_R;
+        int draft = -1;
+        const bool drafted = qwen4_graph_mtp_step(g, m, w, 0, first_token, pos - 1u, true, NULL, &draft);
+        g->R = R;
+        if (drafted) {
+            s->glm_mtp_parent = first_token;
+            s->glm_mtp_draft = draft;
+            s->glm_mtp_have = 1;
+        }
+    }
     if (depth == 3 && s->glm_mtp_have && s->glm_mtp_have2 && !g->snap2_ple_hist &&
         accepted_cap >= 3 && pos + 3u <= g->ctx_cap && g->cap_tokens >= 3u) {
         (void)qwen4_graph_ensure_snap2(g);
@@ -77289,7 +80642,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         const int rc = ds4_session_eval_internal(s, first_token, false, err, errlen);
         s->glm_spec_inside = 0;
         if (rc != 0) return -1;
-        const int parent = sample_argmax(s->logits, V);
+        const int parent = ds4_session_argmax(s);
         int draft = -1;
         s->glm_mtp_have2 = false;
         if (qwen4_graph_mtp_step(&s->qwen4_graph, m, w, 0, parent, pos, true, NULL, &draft)) {
@@ -77326,6 +80679,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
      * it the rewind resets the recurrent state and the next eval replays
      * the whole kept context. */
     g->snap0_valid = s->engine->dspark_exact_sampling &&
+        (DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B || temperature > 0.0f) &&
         qwen4_graph_ensure_snap0(g) &&
         qwen4_graph_state_copy0(g, true);
     if (g->snap0_valid) memcpy(rows + (size_t)3u * V, s->logits, (size_t)V * sizeof(float));
@@ -77353,15 +80707,17 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     token_vec_push(&s->checkpoint, first_token);
     s->checkpoint_valid = true;
     s->mtp_draft_valid = false;
-    bool accept = sample_argmax(rows, V) == d || qwen4_spec_force_accept();
+    const float *target = session_sampling_logits(s, rows, toks, 1);
+    bool accept = sample_argmax(target, V) == d || qwen4_spec_force_accept();
     bool accept2 = false;
     if (deep) {
-        accept2 = accept && (sample_argmax(rows + V, V) == d2 || qwen4_spec_force_accept());
+        const float *second = session_sampling_logits(s, rows + V, toks, 2);
+        accept2 = accept && (sample_argmax(second, V) == d2 || qwen4_spec_force_accept());
     }
     int replacement = -1;
     if (exact_sampling && temperature > 0.0f) {
         if (!s->sample_probs) s->sample_probs = xmalloc((size_t)V * sizeof(s->sample_probs[0]));
-        if (!rng || !sample_build_probabilities(rows, V, temperature, top_k, top_p, min_p, s->sample_probs)) {
+        if (!rng || !sample_build_probabilities(target, V, temperature, top_k, top_p, min_p, s->sample_probs)) {
             if (errlen) snprintf(err, errlen, "Qwen3.8 mtp: target distribution failed");
             s->checkpoint_valid = false;
             return -1;
@@ -77389,7 +80745,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         token_vec_push(&s->checkpoint, d);
         if (deep) token_vec_push(&s->checkpoint, d2);
         memcpy(s->logits, rows + (T - 1u) * V, (size_t)V * sizeof(float));
-        const int parent = sample_argmax(s->logits, V);
+        const int parent = ds4_session_argmax(s);
         bool have_next = false;
         int draft = -1;
         if (deep) {
@@ -77433,7 +80789,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         s->checkpoint.len = pos + 1;
         token_vec_push(&s->checkpoint, d);
         memcpy(s->logits, rows + V, (size_t)V * sizeof(float));
-        const int parent = sample_argmax(s->logits, V);
+        const int parent = ds4_session_argmax(s);
         const int next_tokens[2] = {d, parent};
         int draft = -1;
         if (qwen4_graph_mtp_steps(g, m, w, 0, next_tokens, 2u, pos, true, NULL, &draft)) {
@@ -77460,20 +80816,20 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     }
     if (replacement >= 0) {
         /* the residual sample stands in for the draft: run it from the restored state */
-        if (!qwen4_graph_forward_tokens(g, m, w, &replacement, 1, s->logits, false)) {
+        if (!qwen4_graph_forward_token(g, m, w, replacement, s->logits)) {
             if (errlen) snprintf(err, errlen, "Qwen3.8 mtp: replacement replay failed");
             s->checkpoint_valid = false;
             return -1;
         }
         token_vec_push(&s->checkpoint, replacement);
-        qwen4_session_draft(s, 0, sample_argmax(s->logits, V), pos + 1u);
+        qwen4_session_draft(s, 0, ds4_session_argmax(s), pos + 1u);
         accepted[0] = first_token;
         accepted[1] = replacement;
         return 2;
     }
     memcpy(s->logits, rows, (size_t)V * sizeof(float));
     {
-        const int parent = sample_argmax(s->logits, V);
+        const int parent = ds4_session_argmax(s);
         int draft = -1;
         if (qwen4_graph_mtp_step(g, m, w, 0, parent, pos, true, NULL, &draft)) {
             s->glm_mtp_draft = draft;
@@ -77490,6 +80846,230 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     }
     accepted[0] = first_token;
     return 1;
+}
+
+static int ds4_session_qwen4_dflash2_cycle(
+        ds4_session *s, int first_token, int max_tokens, int eos_token,
+        bool ignore_eos, ds4_think_mode think_mode,
+        float temperature, int top_k, float top_p, float min_p, uint64_t *rng,
+        int *accepted, int accepted_cap, char *err, size_t errlen) {
+    ds4_engine *e = s->engine;
+    const ds4_model *m = &e->model;
+    const ds4_weights *w = &e->weights;
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    if (!g->dfl_state || !g->dfl_model || !e->dfl_gpu.loaded ||
+        max_tokens <= 1 || accepted_cap <= 1 || (!ignore_eos && first_token == eos_token) ||
+        g->pos == 0u || g->pos + DS4_DFLASH2_BLOCK_SIZE > g->ctx_cap ||
+        g->cap_tokens < DS4_DFLASH2_BLOCK_SIZE) {
+        if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        return 1;
+    }
+    if (qwen4_session_replay_if_stale(s, err, errlen) != 0) return -1;
+    if (g->pos == 0u || g->pos + DS4_DFLASH2_BLOCK_SIZE > g->ctx_cap) {
+        if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        return 1;
+    }
+
+    if (s->dfl_lookup.max_ngram == 0u) ds4_dflash2_lookup_init(&s->dfl_lookup);
+    const uint32_t V = DS4_N_VOCAB;
+    const uint32_t B = g->dfl_model->cfg.block_size;
+    const uint32_t ND = g->dfl_model->cfg.n_draft;
+    const uint32_t pos0 = g->pos;
+    const uint32_t cap_avail = (uint32_t)(accepted_cap < max_tokens ? accepted_cap : max_tokens);
+    const uint32_t want_drafts = cap_avail > 1u && (cap_avail - 1u) < ND ? (cap_avail - 1u) : ND;
+    int32_t drafts[DS4_DFLASH2_BLOCK_SIZE];
+    int lookup_buf[DS4_DFLASH2_BLOCK_SIZE];
+    const uint32_t n_lk = ds4_dflash2_lookup_propose(
+        &s->dfl_lookup, s->checkpoint.v, (size_t)s->checkpoint.len,
+        first_token, eos_token, ignore_eos, lookup_buf, want_drafts);
+    const bool used_lookup = n_lk > 0u;
+    if (used_lookup) {
+        for (uint32_t k = 0u; k < n_lk; k++) drafts[k] = lookup_buf[k];
+        if (n_lk < ND) drafts[n_lk] = -1;
+    } else if (!qwen4_dflash2_draft_block(g, m, w, first_token, (int32_t)pos0, drafts)) {
+        if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        return 1;
+    }
+
+    uint32_t T_ver = cap_avail < B ? cap_avail : B;
+    int block_toks[DS4_DFLASH2_BLOCK_SIZE];
+    block_toks[0] = first_token;
+    for (uint32_t k = 0u; k < ND && (k + 1u) < T_ver; k++) {
+        const int dt = drafts[k];
+        if (dt < 0 || (uint32_t)dt >= V) {
+            T_ver = k + 1u;
+            break;
+        }
+        block_toks[k + 1u] = dt;
+        if (!ignore_eos && dt == eos_token) {
+            T_ver = k + 2u;
+            break;
+        }
+    }
+    if (T_ver < 2u) {
+        if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        return 1;
+    }
+
+    const bool use_gpu_argmax =
+        temperature <= 0.0f && !ignore_eos && s->presence_penalty == 0.0f &&
+        s->n_test_suppress_tokens == 0u && g->dfl_argmax_ids && g->dfl_argmax_scratch;
+    float *rows = NULL;
+    int32_t verify_argmax[DS4_DFLASH2_BLOCK_SIZE] = {0};
+    if (!use_gpu_argmax) {
+        if (!s->qwen4_verify_logits) {
+            s->qwen4_verify_logits = xmalloc((size_t)B * V * sizeof(float));
+        }
+        rows = s->qwen4_verify_logits;
+    }
+    g->dfl_verify_ro = true;
+    g->dfl_capture_explicit = true;
+    g->dfl_capture_skip = 0u;
+    g->dfl_capture_count = T_ver;
+    ds4_gpu_qwen4_set_verify_ro(true);
+    const bool ok_ver = use_gpu_argmax
+        ? qwen4_graph_forward_tokens_argmax(g, m, w, block_toks, T_ver, verify_argmax)
+        : qwen4_graph_forward_tokens(g, m, w, block_toks, T_ver, rows, true);
+    ds4_gpu_qwen4_set_verify_ro(false);
+    g->dfl_capture_explicit = false;
+    g->dfl_verify_ro = false;
+    if (!ok_ver) {
+        if (errlen) snprintf(err, errlen, "Qwen4 DFlash2: verify failed");
+        s->checkpoint_valid = false;
+        return -1;
+    }
+
+    uint32_t n_acc = 1u;
+    accepted[0] = first_token;
+    int replacement = -1;
+    for (uint32_t i = 0u; i + 1u < T_ver; i++) {
+        const int d = block_toks[i + 1u];
+        if (use_gpu_argmax) {
+            if (verify_argmax[i] == d || qwen4_spec_force_accept()) {
+                accepted[n_acc++] = d;
+                if (d == eos_token) break;
+            } else {
+                break;
+            }
+            continue;
+        }
+        const float *target = session_sampling_logits(s, rows + (size_t)i * V, block_toks, (int)(i + 1u));
+        if (temperature <= 0.0f) {
+            int target_tok = -1;
+            if (ignore_eos) {
+                float bv = DS4_NEG_INF;
+                for (uint32_t v = 0u; v < V; v++) {
+                    if (ds4_token_is_stop_for_think_mode(e, (int)v, think_mode)) continue;
+                    if (target_tok < 0 || target[v] > bv) {
+                        bv = target[v];
+                        target_tok = (int)v;
+                    }
+                }
+            } else {
+                target_tok = sample_argmax(target, V);
+            }
+            if (target_tok == d || qwen4_spec_force_accept()) {
+                accepted[n_acc++] = d;
+                if (!ignore_eos && d == eos_token) break;
+            } else {
+                break;
+            }
+        } else {
+            if (!s->sample_probs) s->sample_probs = xmalloc((size_t)V * sizeof(s->sample_probs[0]));
+            if (!rng || !sample_build_probabilities(target, V, temperature, top_k, top_p, min_p, s->sample_probs)) {
+                if (errlen) snprintf(err, errlen, "Qwen4 DFlash2: target distribution failed");
+                s->checkpoint_valid = false;
+                return -1;
+            }
+            if (speculative_point_accept(s->sample_probs[d], 1.0f, rng)) {
+                accepted[n_acc++] = d;
+                if (!ignore_eos && d == eos_token) break;
+            } else {
+                replacement = speculative_point_replacement(s, d, rng);
+                if (replacement < 0) {
+                    if (errlen) snprintf(err, errlen, "Qwen4 DFlash2: replacement sampling failed");
+                    s->checkpoint_valid = false;
+                    return -1;
+                }
+                break;
+            }
+        }
+    }
+
+    const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
+    const uint32_t ple_h = (DS4_N_PLE_CONV > 1u) ? (DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM : 0u;
+    bool ok_commit = glm_graph_begin_commands_if_needed();
+    if (ok_commit && ple_h > 0u && g->dfl_ver_ple_normed) {
+        ok_commit = ds4_gpu_qwen4_hist_advance_tensor(
+            g->ple_hist, g->dfl_ver_ple_normed, n_acc, hc_dim, ple_h) != 0;
+    }
+    for (uint32_t il = 0u; il < DS4_N_LAYER && ok_commit; il++) {
+        if (!ds4_qwen4_layer_is_linear(il)) continue;
+        if (DS4_N_LIN_CONV > 1u && g->dfl_ver_raw_qkv[il]) {
+            ok_commit = ds4_gpu_qwen4_hist_advance_tensor(
+                g->layer_lin_hist[il], g->dfl_ver_raw_qkv[il], n_acc,
+                DS4_N_LIN_CONV_DIM, DS4_N_LIN_CONV - 1u) != 0;
+        }
+        if (ok_commit) {
+            ok_commit = ds4_gpu_qwen4_gdn_scan_tensor(
+                g->lin_o, g->layer_lin_state[il], g->dfl_ver_qkv[il], g->dfl_ver_ga[il], g->dfl_ver_gb[il],
+                n_acc, DS4_N_LIN_K_HEAD, DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM,
+                NULL, 0u, NULL, 0u) != 0;
+        }
+    }
+    if (ok_commit) {
+        ok_commit = qwen4_dflash2_commit_kv_encoded(g, n_acc, (int32_t)pos0);
+    }
+    if (!ds4_gpu_end_commands()) ok_commit = false;
+    if (ok_commit && use_gpu_argmax) {
+        ok_commit = ds4_gpu_tensor_read(g->logits, (uint64_t)(n_acc - 1u) * V * sizeof(float),
+                                        s->logits, (size_t)V * sizeof(float)) != 0;
+    }
+    if (!ok_commit) {
+        if (errlen) snprintf(err, errlen, "Qwen4 DFlash2: state commit failed");
+        s->checkpoint_valid = false;
+        return -1;
+    }
+
+    for (uint32_t i = 0u; i < n_acc; i++) {
+        uint32_t dummy_ids[DS4_MAX_PLE_HEADS];
+        uint32_t dummy_p3[4];
+        qwen4_ple_step(block_toks[i], g->ple_prev, dummy_ids);
+        qwen4_mrope_pos(NULL, 0, pos0 + i, &g->mrope_delta, dummy_p3);
+        token_vec_push(&s->checkpoint, block_toks[i]);
+    }
+    g->pos = pos0 + n_acc;
+    g->dfl_state->kv_pos = pos0 + n_acc;
+    s->checkpoint_valid = true;
+    s->qwen4_rewound = false;
+    s->mtp_draft_valid = false;
+    if (!use_gpu_argmax) {
+        memcpy(s->logits, rows + (size_t)(n_acc - 1u) * V, (size_t)V * sizeof(float));
+    }
+
+    if (used_lookup) ds4_dflash2_lookup_note_result(&s->dfl_lookup, n_acc - 1u);
+    s->dfl_cycles++;
+    s->dfl_drafted += (T_ver - 1u);
+    s->dfl_accepted += (n_acc - 1u);
+    if (n_acc <= DS4_DFLASH2_BLOCK_SIZE) s->dfl_hist[n_acc - 1u]++;
+
+    if (qwen4_spec_trace()) {
+        fprintf(stderr, "ds4: dflash2 pos %u drafted=%u accepted=%u repl=%d%s\n",
+                pos0, T_ver - 1u, n_acc - 1u, replacement, used_lookup ? " (lookup)" : "");
+    }
+
+    if (replacement >= 0 && (ignore_eos || accepted[n_acc - 1u] != eos_token)) {
+        s->qwen4_pending_sample_tok = replacement;
+        s->qwen4_pending_sample_pos = s->checkpoint.len;
+        s->qwen4_has_pending_sample = true;
+    } else {
+        ds4_session_clear_pending_sample(s);
+    }
+    return (int)n_acc;
 }
 #endif
 #endif
@@ -78467,11 +82047,20 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
 #ifdef DS4_HAS_QWEN4_GPU
     if (ds4_session_is_qwen4(s)) {
         ds4_engine *e = s->engine;
+        const int prepare_mtp = qwen4_mtp_prefill_resolve(s->qwen4_graph.mtp_R != NULL,
+            s->qwen4_graph.ssd_streaming, getenv("DS4_QWEN4_MTP_PREFILL"));
+        if (prepare_mtp < 0) {
+            snprintf(err, errlen, "DS4_QWEN4_MTP_PREFILL must be on, off, or auto");
+            return 1;
+        }
         int start = 0;
         s->glm_mtp_have = 0;
         s->glm_mtp_have2 = false;
         if (s->checkpoint_valid &&
             s->qwen4_graph.pos == (uint32_t)s->checkpoint.len &&
+            (!s->qwen4_graph.dfl_state || s->qwen4_graph.dfl_state->kv_pos == (uint32_t)s->checkpoint.len) &&
+            (!s->qwen4_graph.mtp_R || !s->checkpoint.len ||
+             (s->qwen4_graph.mtp_tail_valid && s->qwen4_graph.mtp_pos + 1u >= (uint32_t)s->checkpoint.len)) &&
             (!s->qwen4_rewound || prompt->len > s->checkpoint.len) &&
             prompt->len >= s->checkpoint.len &&
             ds4_tokens_starts_with(prompt, &s->checkpoint)) {
@@ -78492,6 +82081,18 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         /* A one-token prefill tail is still a prompt row. Speculative verify
          * batches, despite having multiple rows, must never overwrite dumps. */
         s->qwen4_graph.dump_prompt_rows = true;
+        qwen4_ple_prefetch prefetch = {0};
+        const uint64_t prefetch_bytes = (uint64_t)s->qwen4_graph.cap_tokens *
+                                        DS4_N_EMBD * sizeof(float);
+        /* One next-chunk buffer at most; skip tiny chunks where thread startup
+         * outweighs the disk read and large chunks that add memory pressure. */
+        if (!getenv("DS4_QWEN4_NO_PLE_PREFETCH") &&
+            prompt->len - start > (int)s->qwen4_graph.cap_tokens &&
+            s->qwen4_graph.cap_tokens >= 256u && prefetch_bytes <= 128u * 1024u * 1024u) {
+            prefetch.rows = malloc((size_t)prefetch_bytes);
+            if (!prefetch.rows) fprintf(stderr, "ds4: Qwen PLE prefetch buffer allocation failed\n");
+        }
+        bool prefetch_ready = false;
         int prefill_rc = 0;
         for (int i = start; i < prompt->len;) {
             if (ds4_session_cancelled(s)) {
@@ -78502,16 +82103,95 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             }
             uint32_t chunk = (uint32_t)(prompt->len - i);
             if (chunk > s->qwen4_graph.cap_tokens) chunk = s->qwen4_graph.cap_tokens;
+            if (s->qwen4_graph.dfl_state) {
+                const int keep_from = prompt->len > (int)DS4_DFLASH2_WIN ?
+                    (prompt->len - (int)DS4_DFLASH2_WIN) : 0;
+                const int c_end = i + (int)chunk;
+                s->qwen4_graph.dfl_capture_explicit = true;
+                if (c_end <= keep_from) {
+                    s->qwen4_graph.dfl_capture_skip = chunk;
+                    s->qwen4_graph.dfl_capture_count = 0u;
+                } else {
+                    const uint32_t skip = (i < keep_from) ? (uint32_t)(keep_from - i) : 0u;
+                    s->qwen4_graph.dfl_capture_skip = skip;
+                    s->qwen4_graph.dfl_capture_count = chunk - skip;
+                }
+            }
             /* Progress callbacks may persist this frontier, and cancellation
              * may leave it as the live session. Every completed chunk needs
              * its own logits as well as recurrent/KV state. */
             s->checkpoint_valid = false;
-            if (!qwen4_graph_forward_tokens(&s->qwen4_graph, &e->model, &e->weights,
-                                            prompt->v + i, chunk, s->logits, false)) {
+            bool ok;
+            if (prefetch.rows) {
+                const double stage_start = now_sec();
+                ok = qwen4_graph_stage_inputs(&s->qwen4_graph, &e->model, &e->weights,
+                                              prompt->v + i, chunk,
+                                              prefetch_ready ? prefetch.rows : NULL);
+                prefetch_ready = false;
+                bool reading = false;
+                if (ok && i + (int)chunk < prompt->len) {
+                    prefetch.model = &e->model;
+                    prefetch.tokens = prompt->v + i + (int)chunk;
+                    prefetch.count = (uint32_t)(prompt->len - i - (int)chunk);
+                    if (prefetch.count > s->qwen4_graph.cap_tokens)
+                        prefetch.count = s->qwen4_graph.cap_tokens;
+                    memcpy(prefetch.ple_prev, s->qwen4_graph.ple_prev, sizeof(prefetch.ple_prev));
+                    prefetch.ok = false;
+                    prefetch.error = 0;
+                    reading = pthread_create(&prefetch.thread, NULL, qwen4_ple_prefetch_run,
+                                             &prefetch) == 0;
+                    if (!reading) fprintf(stderr, "ds4: Qwen PLE prefetch thread unavailable\n");
+                }
+                if (ok) ok = qwen4_graph_forward_tokens_impl(&s->qwen4_graph, &e->model,
+                    &e->weights, prompt->v + i, chunk, s->logits, false, true, stage_start, NULL);
+                /* Join before the progress callback can expose this frontier.
+                 * A failed read falls back to synchronous staging next chunk. */
+                if (reading) {
+                    const double join_start = now_sec();
+                    if (pthread_join(prefetch.thread, NULL)) ds4_die("cannot join Qwen PLE prefetch");
+                    prefetch_ready = prefetch.ok;
+                    if (!prefetch.ok) fprintf(stderr,
+                        "ds4: Qwen PLE prefetch failed at token %d: %s; retrying synchronously\n",
+                        i + (int)chunk, strerror(prefetch.error));
+                    if (getenv("DS4_QWEN4_PLE_PREFETCH_TRACE")) fprintf(stderr,
+                        "ds4: Qwen PLE prefetch pos=%d count=%u read_ms=%.3f join_ms=%.3f ready=%d\n",
+                        i + (int)chunk, prefetch.count, 1e3 * prefetch.read_sec,
+                        1e3 * (now_sec() - join_start), prefetch_ready ? 1 : 0);
+                }
+            } else {
+                ok = qwen4_graph_forward_tokens(&s->qwen4_graph, &e->model, &e->weights,
+                                                prompt->v + i, chunk, s->logits, false);
+            }
+            if (!ok) {
                 snprintf(err, errlen, "Qwen3.8 prefill failed at token %d", i);
                 s->checkpoint_valid = false;
                 prefill_rc = 1;
                 break;
+            }
+            if (s->qwen4_graph.mtp_R) {
+                /* Full preparation uses lookahead across chunk boundaries.
+                 * Cold preparation defers each chunk's final row: snapshots
+                 * store that hidden tail separately and repair it on resume,
+                 * so uninterrupted prefill must use the same real boundary. */
+                uint32_t known = chunk;
+                if (!prepare_mtp || i + (int)chunk == prompt->len) known--;
+                if (!prepare_mtp && known &&
+                    !qwen4_graph_mtp_cache_cold(&s->qwen4_graph, &e->model, &e->weights,
+                        (uint32_t)i, known)) {
+                    snprintf(err, errlen, "Qwen3.8 cold predictor cache prefill failed at token %d", i);
+                    prefill_rc = 1;
+                }
+                for (uint32_t row = 0; prepare_mtp && row < known;) {
+                    const uint32_t n = known - row > 3u ? 3u : known - row;
+                    if (!qwen4_graph_mtp_cache_steps(&s->qwen4_graph, &e->model, &e->weights,
+                            row, prompt->v + i + row + 1u, n, (uint32_t)i + row)) {
+                        snprintf(err, errlen, "Qwen3.8 predictor cache prefill failed at token %u", (uint32_t)i + row);
+                        prefill_rc = 1;
+                        break;
+                    }
+                    row += n;
+                }
+                if (prefill_rc) break;
             }
             for (uint32_t j = 0; j < chunk; j++) token_vec_push(&s->checkpoint, prompt->v[i + (int)j]);
             i += (int)chunk;
@@ -78520,9 +82200,11 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->mtp_draft_valid = false;
             if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }
+        free(prefetch.rows);
         s->qwen4_graph.vis_spans = NULL;
         s->qwen4_graph.vis_span_count = 0;
         s->qwen4_graph.dump_prompt_rows = false;
+        s->qwen4_graph.dfl_capture_explicit = false;
         if (prefill_rc != 0) return prefill_rc;
         s->checkpoint_valid = true;
         s->mtp_draft_valid = false;
@@ -79635,20 +83317,33 @@ int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt) {
     return i;
 }
 
-int ds4_session_argmax(ds4_session *s) {
+static int session_argmax_internal(ds4_session *s, int excluded_id, bool use_excluded) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
-    return sample_argmax(s->logits, DS4_N_VOCAB);
-}
-
-int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
-    if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    const uint32_t V = DS4_N_VOCAB;
+    size_t n_sup = 0u;
+    const uint8_t *mask = NULL;
+    (void)session_suppress_ids(s, &n_sup, &mask);
+    if (n_sup > 0u && mask) {
+        int best = -1;
+        float best_logit = DS4_SUPPRESS_LOGIT;
+        for (uint32_t i = 0; i < V; i++) {
+            if (use_excluded && (int)i == excluded_id) continue;
+            if (mask[i]) continue;
+            const float v = s->logits[i];
+            if (best < 0 || v > best_logit) {
+                best = (int)i;
+                best_logit = v;
+            }
+        }
+        if (best >= 0) return best;
+    }
+    if (!use_excluded) return sample_argmax(s->logits, V);
     if (getenv("DS4_CPU_DISABLE_UNROLLED_ARGMAX") == NULL) {
-        return argmax_f32_excluding_unrolled8(
-                s->logits, DS4_N_VOCAB, excluded_id);
+        return argmax_f32_excluding_unrolled8(s->logits, V, excluded_id);
     }
     int best = -1;
     float best_logit = DS4_NEG_INF;
-    for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
+    for (uint32_t i = 0; i < V; i++) {
         if ((int)i == excluded_id) continue;
         const float v = s->logits[i];
         if (best < 0 || v > best_logit) {
@@ -79659,9 +83354,18 @@ int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
     return best;
 }
 
+int ds4_session_argmax(ds4_session *s) {
+    return session_argmax_internal(s, -1, false);
+}
+
+int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
+    return session_argmax_internal(s, excluded_id, true);
+}
+
 int ds4_session_argmax_ignoring_eos(ds4_session *s,
                                     ds4_think_mode think_mode) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    const float *logits = session_sampling_logits(s, s->logits, NULL, 0);
     int best = -1;
     float best_logit = DS4_NEG_INF;
     for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
@@ -79669,7 +83373,7 @@ int ds4_session_argmax_ignoring_eos(ds4_session *s,
                                              think_mode)) {
             continue;
         }
-        const float v = s->logits[i];
+        const float v = logits[i];
         if (best < 0 || v > best_logit) {
             best = (int)i;
             best_logit = v;
@@ -79691,7 +83395,18 @@ int ds4_sample_logits(const float *logits, int n_vocab, float temperature,
 
 int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
-    return sample_top_p_min_p(s->logits, DS4_N_VOCAB, temperature, top_k,
+#ifdef DS4_HAS_QWEN4_GPU
+    if (s->qwen4_has_pending_sample) {
+        const bool match = (s->qwen4_pending_sample_pos == s->checkpoint.len && temperature > 0.0f);
+        const int tok = s->qwen4_pending_sample_tok;
+        ds4_session_clear_pending_sample(s);
+        if (match && tok >= 0 && tok < (int)DS4_N_VOCAB) {
+            return tok;
+        }
+    }
+#endif
+    return sample_top_p_min_p(session_sampling_logits(s, s->logits, NULL, 0),
+                              DS4_N_VOCAB, temperature, top_k,
                               top_p, min_p, rng, s->sample_probs);
 }
 
@@ -79758,6 +83473,17 @@ int ds4_session_copy_logits(ds4_session *s, float *out, int cap) {
     if (!s || !out || cap < (int)DS4_N_VOCAB) return 0;
     memcpy(out, s->logits, (size_t)DS4_N_VOCAB * sizeof(out[0]));
     return (int)DS4_N_VOCAB;
+}
+
+int ds4_session_read_logits_at(const ds4_session *s, const int *token_ids, int count, float *out) {
+    if (!s || !s->logits || count < 0 || (count > 0 && (!token_ids || !out))) return -1;
+    for (int i = 0; i < count; i++) {
+        if (token_ids[i] < 0 || token_ids[i] >= (int)DS4_N_VOCAB) return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        out[i] = s->logits[token_ids[i]];
+    }
+    return count;
 }
 
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n) {
@@ -80632,6 +84358,7 @@ static void ds4_session_prepare_support_draft(ds4_session *s,
 static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
                                      char *err, size_t errlen) {
     if (!s) return 1;
+    ds4_session_clear_pending_sample(s);
 #ifndef DS4_NO_GPU
     s->dspark_rewind_end = 0;
 #endif
@@ -81877,7 +85604,6 @@ static bool qwen4_batch_attention_rows(int count, ds4_qwen4_gpu_graph *rowg,
 static bool qwen4_batch_attention(int count, ds4_qwen4_gpu_graph *rowg,
                                   ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                   const ds4_layer_weights *l, uint32_t il, uint32_t T) {
-    const uint32_t ratio = 4u;
     bool ok = qwen4_gemv(g->qg, m, l->attn_q, g->mixed, T) &&
               qwen4_gemv(g->kp, m, l->attn_k, g->mixed, T) &&
               qwen4_gemv(g->vp, m, l->attn_v, g->mixed, T) &&
@@ -81892,28 +85618,7 @@ static bool qwen4_batch_attention(int count, ds4_qwen4_gpu_graph *rowg,
      * then reads them back through its own block selection. */
     for (int i = 0; ok && i < count; i++) {
         ds4_qwen4_gpu_graph *r = &rowg[i];
-        const uint32_t pos0 = r->pos;
-        ok = ds4_gpu_qwen4_attn_prep_tensor(r->q, r->gate, r->layer_k_cache[il],
-                                            r->layer_v_cache[il], r->iqn, r->layer_ik_cache[il],
-                                            r->qg, r->kp, r->vp, r->iq, r->ik, r->pos3,
-                                            m->map, m->size, l->attn_q_norm->abs_offset,
-                                            l->attn_k_norm->abs_offset,
-                                            l->indexer_q_norm->abs_offset, 1u, DS4_N_HEAD,
-                                            DS4_N_HEAD_KV, DS4_N_HEAD_DIM, DS4_N_ROT,
-                                            DS4_N_INDEXER_HEAD, DS4_N_INDEXER_HEAD_DIM,
-                                            pos0, r->ctx_cap, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS);
-        const uint32_t first_block = pos0 / ratio;
-        const uint32_t n_blocks_after = (pos0 + 1u) / ratio;
-        if (ok && n_blocks_after > first_block) {
-            ok = ds4_gpu_qwen4_idx_block_key_tensor(r->layer_block_key[il], r->layer_ik_cache[il],
-                                                    r->pos3, m->map, m->size,
-                                                    l->indexer_k_norm->abs_offset, first_block,
-                                                    n_blocks_after - first_block, ratio,
-                                                    DS4_N_INDEXER_HEAD_DIM, DS4_N_ROT,
-                                                    DS4_ROPE_FREQ_BASE, DS4_RMS_EPS);
-        }
-        if (ok) ok = qwen4_graph_attention_core(r, il, r->q, r->gate, r->iqn, r->attn_o,
-                                                n_blocks_after, pos0, 1u);
+        ok = qwen4_graph_attention_tail(r, m, l, il, r->pos, 1u);
     }
     return ok && qwen4_gemv(g->blk, m, l->attn_output, g->attn_o, T);
 }
@@ -81925,9 +85630,12 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
     const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
 
-    qwen4_batch_row *views = xmalloc((size_t)count * sizeof(*views));
+    qwen4_batch_row *views = xcalloc((size_t)count, sizeof(*views));
     ds4_qwen4_gpu_graph *rowg = xmalloc((size_t)count * sizeof(*rowg));
-    bool ok = qwen4_batch_rows_build(views, count, g);
+    bool ok = true;
+    for (int i = 0; ok && i < count; i++)
+        ok = qwen4_graph_mtp_boundary(&items[i].session->qwen4_graph, m, w, items[i].token);
+    if (ok) ok = glm_graph_begin_commands_if_needed() && qwen4_batch_rows_build(views, count, g);
     for (int i = 0; ok && i < count; i++) {
         qwen4_batch_row_graph(&rowg[i], items[i].session, &views[i]);
     }
@@ -81998,13 +85706,22 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
                 : qwen4_batch_attention(count, rowg, g, m, l, il, T);
         }
         QWEN4_BATCH_PROF(ds4_qwen4_layer_is_linear(il) ? 3 : 4);
+        if (ok) ok = qwen4_graph_apply_steering_attn(g, il, T);
         if (ok) ok = ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, T,
                                                      DS4_N_EMBD, DS4_N_HC) != 0;
         if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_ffn_norm, l->hc_ffn_down,
                                         l->hc_ffn_up, l->hc_ffn_inject, T);
         QWEN4_BATCH_PROF(5);
-        if (ok) ok = qwen4_graph_moe(g, m, l, T);
+        if (ok) ok = qwen4_graph_moe(g, m, l, il, T);
+        if (ok) ok = qwen4_graph_apply_steering_ffn(g, il, T);
         QWEN4_BATCH_PROF(6);
+    }
+    /* Preserve each trunk stream before another session or predictor reuses
+     * the shared arena. The sampled next token completes this cache row. */
+    for (int i = 0; ok && i < count; i++) {
+        ds4_qwen4_gpu_graph *sg = &items[i].session->qwen4_graph;
+        if (sg->mtp_R) ok = ds4_gpu_tensor_copy(sg->mtp_tail_R, 0, g->R,
+                (uint64_t)i * hc_dim * sizeof(float), (uint64_t)hc_dim * sizeof(float)) != 0;
     }
     /* The output matrix is the single largest weight read of a decode step,
      * so it serves every row in one pass. */
@@ -82013,8 +85730,8 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
                  qwen4_gemv(g->batch_logits, m, w->output, g->mixed, T);
 
     if (timing) {
-        fprintf(stderr, "ds4: Qwen3.8 batch(T=%u) ms: stage %.1f ple %.1f hc_attn %.1f "
-                "gdn %.1f attn %.1f hc_ffn %.1f moe %.1f\n", T,
+        fprintf(stderr, "ds4: %s batch(T=%u) ms: stage %.1f ple %.1f hc_attn %.1f "
+                "gdn %.1f attn %.1f hc_ffn %.1f moe %.1f\n", DS4_MODEL_SHAPE_NAME, T,
                 1e3 * prof[0], 1e3 * prof[1], 1e3 * prof[2], 1e3 * prof[3],
                 1e3 * prof[4], 1e3 * prof[5], 1e3 * prof[6]);
     }
@@ -82113,10 +85830,13 @@ static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_mem
     const uint32_t T = N;
     const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
-    qwen4_batch_row *views = xmalloc((size_t)count * sizeof(*views));
+    qwen4_batch_row *views = xcalloc((size_t)count, sizeof(*views));
     ds4_qwen4_gpu_graph *rowg = xmalloc((size_t)count * sizeof(*rowg));
     uint32_t *ple_ids = xmalloc((size_t)N * DS4_MAX_PLE_HEADS * sizeof(uint32_t));
-    bool ok = qwen4_batch_rows_build_ragged(views, mem, count, g);
+    bool ok = true;
+    for (int i = 0; ok && i < count; i++)
+        ok = qwen4_graph_mtp_boundary(&mem[i].session->qwen4_graph, m, w, mem[i].tokens[0]);
+    if (ok) ok = glm_graph_begin_commands_if_needed() && qwen4_batch_rows_build_ragged(views, mem, count, g);
     for (int i = 0; ok && i < count; i++) qwen4_batch_row_graph(&rowg[i], mem[i].session, &views[i]);
     if (ok) ok = qwen4_batch_scratch_ensure(g, N > 32u ? N : 32u);
     if (ok) ok = qwen4_batch_stage_embeddings_ragged(mem, count, N, m, w, g, ple_ids);
@@ -82208,9 +85928,22 @@ static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_mem
             if (ok) ok = qwen4_batch_attention_entries(arows, T, g, m, l, il) &&
                          qwen4_gemv(g->blk, m, l->attn_output, g->attn_o, T);
         }
+        if (ok) ok = qwen4_graph_apply_steering_attn(g, il, T);
         if (ok) ok = ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, T, DS4_N_EMBD, DS4_N_HC) != 0;
         if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, T);
-        if (ok) ok = qwen4_graph_moe(g, m, l, T);
+        if (ok) ok = qwen4_graph_moe(g, m, l, il, T);
+        if (ok) ok = qwen4_graph_apply_steering_ffn(g, il, T);
+    }
+    for (int i = 0; ok && i < count; i++) {
+        ds4_qwen4_gpu_graph *sg = &mem[i].session->qwen4_graph;
+        const uint64_t row_bytes = (uint64_t)hc_dim * sizeof(float);
+        if (sg->mtp_R) {
+            ok = ds4_gpu_tensor_copy(sg->mtp_tail_R, 0, g->R,
+                    (uint64_t)(mem[i].row0 + mem[i].n - 1u) * row_bytes, row_bytes) != 0;
+            if (ok && sg->snap_after_first)
+                ok = ds4_gpu_tensor_copy(sg->snap_tail_R, 0, g->R,
+                        (uint64_t)mem[i].row0 * row_bytes, row_bytes) != 0;
+        }
     }
     if (ok) ok = qwen4_graph_hc_mix(g, m, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, T) &&
                  qwen4_gemv(g->batch_logits, m, w->output, g->mixed, T);
@@ -82292,7 +86025,7 @@ static bool qwen4_batch_mtp_drafts(qwen4_batch_member *mem, int count, const uin
                  qwen4_gemv(g->blk, m, l->attn_output, g->attn_o, N);
     if (ok) ok = ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, N, E, hc) != 0;
     if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, N);
-    if (ok) ok = qwen4_graph_moe(g, m, l, N);
+    if (ok) ok = qwen4_graph_moe(g, m, l, il, N);
     /* every session's last committed row, gathered for one pass of the head
      * mixer into the batch's head rows */
     for (int i = 0; ok && i < count; i++) {
@@ -82323,6 +86056,8 @@ static bool qwen4_batch_mtp_drafts(qwen4_batch_member *mem, int count, const uin
         drafts[i] = token;
         sg->mtp_pos = idx0[i] + committed[i];
         sg->mtp_last_rows = 0;
+        sg->mtp_tail_cached = true;
+        sg->mtp_tail_next_token = parents[i];
     }
     return ok;
 }
@@ -82330,8 +86065,8 @@ static bool qwen4_batch_mtp_drafts(qwen4_batch_member *mem, int count, const uin
 static bool qwen4_graph_native_session_batch_check(ds4_decode_item *items, int count,
                                                    const ds4_engine *e, bool speculative) {
     const char *env = getenv("DS4_QWEN4_SESSION_BATCH");
-    if ((env && env[0] && strcmp(env, "0") == 0) ||
-        count < 2 || count > QWEN4_BATCH_MAX_ROWS ||
+    if (!items || !e || (env && env[0] && strcmp(env, "0") == 0) ||
+        count < 2 || count > QWEN4_BATCH_MAX_ROWS || e->ssd_streaming ||
         !e->qwen4_shared_workspace) {
         return false;
     }
@@ -82346,13 +86081,16 @@ static bool qwen4_graph_native_session_batch_check(ds4_decode_item *items, int c
     }
     for (int i = 0; i < count; i++) {
         const ds4_session *s = items[i].session;
+        if (!s) return false;
         const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
-        if (!s || s->engine != e || s->distributed || !s->checkpoint_valid ||
+        if (s->engine != e || s->distributed || !s->checkpoint_valid ||
             !s->qwen4_graph_ready || ds4_session_is_cpu(s) ||
             g->owns_scratch || g->R != arena->R ||
             g->n_block_cap > arena->n_block_cap ||
             g->pos != (uint32_t)s->checkpoint.len ||
             g->vis_span_count != 0 || (speculative && !g->mtp_R) ||
+            (g->mtp_R && g->pos && (!g->mtp_tail_valid ||
+             g->mtp_tail_pos + 1u != g->pos || g->mtp_pos + 1u < g->pos)) ||
             g->snap_after_first || g->snap_after_second ||
             g->steer_attn_scale != 0.0f || g->steer_ffn_scale != 0.0f ||
             g->dump_prompt_rows) {
@@ -82894,6 +86632,12 @@ static int ds4_sessions_eval_batch_native(
                                      (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
             if (ok) {
                 s->qwen4_graph.pos++;
+                if (s->qwen4_graph.mtp_R) {
+                    s->qwen4_graph.mtp_tail_pos = s->qwen4_graph.pos - 1u;
+                    s->qwen4_graph.mtp_tail_valid = true;
+                    s->qwen4_graph.mtp_tail_cached = false;
+                    s->qwen4_graph.mtp_last_rows = 0;
+                }
                 s->qwen4_rewound = false;
                 s->glm_mtp_have = 0;
                 s->glm_mtp_have2 = false;
@@ -83249,6 +86993,9 @@ static float qwen4_ema(float avg, float sample, uint32_t n_prior) {
 }
 
 static bool qwen4_batch_spec_next(const ds4_engine *e) {
+    if (e && (e->verify_rows == DS4_VERIFY_ROWS_ALL || e->verify_rows == DS4_VERIFY_ROWS_EXACT)) {
+        return true;
+    }
     const uint32_t cycle = e->qwen4_batch_cycles;
     const float p = e->qwen4_batch_p, cp = e->qwen4_batch_ms[0], cs = e->qwen4_batch_ms[1];
     if (cp <= 0.0f || cs <= 0.0f) return cycle % 32u < 8u;
@@ -83354,7 +87101,8 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
             committed[i] = 1u;
             if (mem[i].n == 2u) {
                 s->qwen4_spec_cycles++;
-                const bool accept = sample_argmax(rows, V) == mem[i].tokens[1] || qwen4_spec_force_accept();
+                const float *target = session_sampling_logits(s, rows, mem[i].tokens, 1);
+                const bool accept = sample_argmax(target, V) == mem[i].tokens[1] || qwen4_spec_force_accept();
                 qwen4_spec_note_first_draft(s, accept);
                 n_draft++;
                 n_acc += accept;
@@ -83380,10 +87128,14 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
                 memcpy(s->logits, rows, (size_t)V * sizeof(float));
                 g->pos = pos0[i] + 1u;
             }
+            g->mtp_tail_pos = g->pos - 1u;
+            g->mtp_tail_valid = true;
+            g->mtp_tail_cached = false;
+            g->mtp_last_rows = 0;
             s->checkpoint_valid = true;
             s->mtp_draft_valid = false;
             s->qwen4_rewound = false;
-            parents[i] = sample_argmax(s->logits, V);
+            parents[i] = ds4_session_argmax(s);
             n_accepted[i] = (int)committed[i];
             accepted[i][0] = mem[i].tokens[0];
             accepted[i][1] = committed[i] == 2u ? mem[i].tokens[1] : -1;
@@ -83397,6 +87149,30 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
         bool room = qwen4_batch_spec_next(e) && getenv("DS4_QWEN4_NO_BATCH_DRAFT") == NULL;
         for (int i = 0; i < count; i++) {
             if (items[i].session->qwen4_graph.pos + 2u > items[i].session->qwen4_graph.ctx_cap) room = false;
+        }
+        if (!room) {
+            /* An accepted two-row verify still has one known next token.
+             * Complete that historical cache row even when policy skips
+             * drafting, so the next batch can finish only the current tail. */
+            const uint64_t row_bytes = (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float);
+            for (int i = 0; i < count; i++) {
+                if (committed[i] < 2u) continue;
+                ds4_qwen4_gpu_graph *sg = &items[i].session->qwen4_graph;
+                ds4_gpu_tensor *saved_R = sg->R;
+                ds4_gpu_tensor *row = ds4_gpu_tensor_view(arena->R,
+                        (uint64_t)mem[i].row0 * row_bytes, row_bytes);
+                sg->R = row;
+                const bool cached = row && qwen4_graph_mtp_cache_steps(sg, m, w, 0,
+                        &mem[i].tokens[1], 1u, pos0[i]);
+                sg->R = saved_R;
+                ds4_gpu_tensor_free(row);
+                if (!cached) {
+                    (void)ds4_gpu_end_commands();
+                    for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+                    if (err && errlen) snprintf(err, errlen, "metal speculative batch: cache catch-up failed");
+                    return 1;
+                }
+            }
         }
         if (room) {
             if (!qwen4_batch_mtp_drafts(mem, count, committed, parents, pos0, N, arena, m, w, drafts)) {
@@ -87948,6 +91724,12 @@ static int ds4_session_eval_speculative_argmax_impl(
         return -1;
     }
     if (accepted_cap > max_tokens) accepted_cap = max_tokens;
+    if (s->presence_penalty != 0.0f && (ignore_eos || !ds4_session_is_qwen4(s))) {
+        if (!accepted) return 0;
+        if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        return 1;
+    }
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ds4_session_is_ds41(s))
         return ds41_session_speculate(s, first_token, accepted_cap, eos_token, ignore_eos,
@@ -87968,10 +91750,14 @@ static int ds4_session_eval_speculative_argmax_impl(
         return 1;
     }
     if (ds4_session_is_qwen4(s)) {
-        (void)max_tokens;
-        (void)eos_token;
         if (!accepted || accepted_cap <= 0) return 0;
 #ifdef DS4_HAS_QWEN4_GPU
+        if (s->engine->dflash2 && s->qwen4_graph_ready && s->qwen4_graph.dfl_state) {
+            return ds4_session_qwen4_dflash2_cycle(s, first_token, max_tokens, eos_token,
+                                                   ignore_eos, think_mode,
+                                                   0.0f, 0, 0.0f, 0.0f, NULL,
+                                                   accepted, accepted_cap, err, errlen);
+        }
         if (s->engine->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && s->qwen4_graph_ready) {
             return ds4_session_qwen4_spec_cycle(s, first_token, 0.0f, 0, 0.0f, 0.0f, NULL, false,
                                                 accepted, accepted_cap, err, errlen);
@@ -88830,6 +92616,12 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
         return -1;
     }
     if (accepted_cap > max_tokens) accepted_cap = max_tokens;
+    if (s->presence_penalty != 0.0f && !ds4_session_is_qwen4(s)) {
+        if (!accepted) return 0;
+        if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        return 1;
+    }
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ds4_session_is_ds41(s))
         return ds41_session_speculate(s, first_token, accepted_cap, eos_token, false,
@@ -88842,6 +92634,12 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
     }
     if (ds4_session_is_qwen4(s)) {
 #ifdef DS4_HAS_QWEN4_GPU
+        if (s->engine->dflash2 && s->qwen4_graph_ready && s->qwen4_graph.dfl_state) {
+            return ds4_session_qwen4_dflash2_cycle(s, first_token, max_tokens, eos_token,
+                                                   false, DS4_THINK_HIGH,
+                                                   temperature, top_k, top_p, min_p, rng,
+                                                   accepted, accepted_cap, err, errlen);
+        }
         if (s->engine->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && s->qwen4_graph_ready) {
             return ds4_session_qwen4_spec_cycle(s, first_token, temperature, top_k, top_p, min_p, rng,
                                                 s->engine->dspark_exact_sampling,
@@ -88963,6 +92761,10 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
 
 void ds4_session_invalidate(ds4_session *s) {
     if (!s) return;
+    ds4_session_clear_pending_sample(s);
+#ifdef DS4_HAS_QWEN4_GPU
+    ds4_dflash2_lookup_reset(&s->dfl_lookup);
+#endif
     if (ds4_session_tp_leader(s) &&
         !ds4_tp_failed(s->engine->tp.ctx)) {
         (void)ds4_tp_send_invalidate(s->engine->tp.ctx, s->tp_session_id);
@@ -89125,6 +92927,10 @@ void ds4_session_rewind(ds4_session *s, int pos) {
     if (!s) return;
     if (pos < 0) pos = 0;
     if (pos >= s->checkpoint.len) return;
+    ds4_session_clear_pending_sample(s);
+#ifdef DS4_HAS_QWEN4_GPU
+    ds4_dflash2_lookup_reset(&s->dfl_lookup);
+#endif
     if (ds4_session_rewind_speculative(s, pos)) return;
     if (ds4_session_tp_leader(s) &&
         !ds4_tp_failed(s->engine->tp.ctx)) {
@@ -89201,6 +93007,8 @@ void ds4_session_free_test_checkpoint(ds4_session *s) {
     if (!s) return;
     token_vec_free(&s->checkpoint);
     free(s->checkpoint_images);
+    free(s->test_suppress_tokens);
+    free(s->test_suppress_mask);
     free(s);
 }
 

@@ -7,6 +7,7 @@
 #include <stdio.h>
 
 #include "ds4_ssd.h"
+#include "ds4_steer.h"
 
 /* Public engine boundary.
  *
@@ -62,6 +63,19 @@ typedef struct {
 
 typedef struct ds4_engine ds4_engine;
 typedef struct ds4_session ds4_session;
+
+typedef struct {
+    float temperature, top_p, min_p, presence_penalty;
+    int top_k;
+    bool temperature_set, top_p_set, min_p_set, presence_penalty_set, top_k_set;
+} ds4_sampling_options;
+
+void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode mode,
+                                       ds4_sampling_options *options);
+/* Start a new assistant completion, then record only tokens actually emitted.
+ * Prompt tokens, cached history and rejected drafts do not count as output. */
+void ds4_session_begin_sampling(ds4_session *s, float presence_penalty);
+void ds4_session_note_output(ds4_session *s, int token);
 
 typedef void (*ds4_session_progress_fn)(void *ud, const char *event, int current, int total);
 typedef bool (*ds4_session_cancel_fn)(void *ud);
@@ -128,6 +142,13 @@ typedef struct {
     int debug_hash;             /* cross-check hidden state every N tokens */
 } ds4_tp_options;
 
+typedef enum {
+    DS4_VERIFY_ROWS_AUTO = 0,
+    DS4_VERIFY_ROWS_ALL,
+    DS4_VERIFY_ROWS_EXACT,
+    DS4_VERIFY_ROWS_OFF,
+} ds4_verify_rows_mode;
+
 typedef struct {
     const char *model_path;
     const char *mtp_path;
@@ -143,6 +164,11 @@ typedef struct {
     const char *expert_profile_path;
     float directional_steering_attn;
     float directional_steering_ffn;
+    const char *steer_specs[DS4_STEER_MAX_SPECS];
+    int n_steer_specs;
+    ds4_verify_rows_mode verify_rows;
+    const char *suppress_tokens_path;
+    const char *dflash2_path;
     int power_percent;
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
@@ -158,6 +184,7 @@ typedef struct {
     bool dspark_exact_sampling;
     bool dspark_confidence_threshold_set;
     bool cuda_tensor_parallel;
+    bool ngrams_in_ram;  /* Preload the original Qwen BF16 table into host memory. */
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -245,6 +272,26 @@ int ds4_engine_create_with_gpu_config(ds4_engine **out,
 void ds4_engine_close(ds4_engine *e);
 void ds4_engine_summary(ds4_engine *e);
 int ds4_engine_vocab_size(ds4_engine *e);
+int ds4_parse_verify_rows_arg(const char *s, ds4_verify_rows_mode *out);
+ds4_verify_rows_mode ds4_engine_verify_rows(const ds4_engine *e);
+size_t ds4_engine_suppress_tokens_count(const ds4_engine *e);
+int ds4_load_suppress_tokens_file(
+        const char *path,
+        uint32_t n_vocab,
+        uint32_t **out_ids,
+        size_t *out_n,
+        uint8_t **out_mask,
+        char *err,
+        size_t errlen);
+void ds4_suppress_apply_logits(
+        float *logits,
+        uint32_t n_vocab,
+        const uint32_t *ids,
+        size_t n_ids);
+int ds4_session_set_test_suppress_tokens(
+        ds4_session *s,
+        const uint32_t *ids,
+        size_t n);
 uint32_t ds4_engine_prefill_chunk(ds4_engine *e);
 int ds4_engine_power(ds4_engine *e);
 int ds4_engine_set_power(ds4_engine *e, int power_percent);
@@ -262,6 +309,7 @@ uint64_t ds4_engine_hidden_f32_values(ds4_engine *e);
 int ds4_engine_embd_dim(ds4_engine *e);
 uint64_t ds4_engine_model_bytes(ds4_engine *e);
 bool ds4_engine_has_vision(ds4_engine *e);
+int ds4_engine_steer_count(const ds4_engine *e);
 int ds4_engine_vision_encode_file(ds4_engine *e,
                                   const char *path,
                                   ds4_vision_embedding *out,
@@ -308,6 +356,7 @@ int ds4_engine_model_id(ds4_engine *e);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
+bool ds4_engine_is_qwen4_35b(ds4_engine *e);
 /* Qwen3.8 reasoning-effort system instruction for a think mode (NULL when none) */
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode);
 const char *ds4_backend_name(ds4_backend backend);
@@ -530,6 +579,7 @@ uint64_t ds4_test_ds41_batch_count(void);
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k);
 int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out);
 int ds4_session_copy_logits(ds4_session *s, float *out, int cap);
+int ds4_session_read_logits_at(const ds4_session *s, const int *token_ids, int count, float *out);
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n);
 /* Pay the one-time first-submission GPU cost outside any measured window;
  * used by the TP worker right after session create (no-op on CPU/GLM). */
@@ -613,6 +663,7 @@ int ds4_session_prefill_cap(ds4_session *s);
 int ds4_engine_routed_quant_bits(ds4_engine *e);
 bool ds4_engine_has_output_head(ds4_engine *e);
 bool ds4_engine_has_mtp(ds4_engine *e);
+bool ds4_engine_has_dflash2(const ds4_engine *e);
 int ds4_engine_mtp_draft_tokens(ds4_engine *e);
 bool ds4_engine_mtp_exact_sampling(ds4_engine *e);
 const ds4_tokens *ds4_session_tokens(ds4_session *s);
