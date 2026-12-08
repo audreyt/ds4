@@ -1,6 +1,7 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -17,6 +18,7 @@ layout(constant_id = 1) const uint NINJ_C = 99u;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer B { uint8_t v[]; };
 
@@ -42,6 +44,7 @@ float weight_elem(uint row, uint i) {
     uint64_t p = pc.w_inject + uint64_t(row) * uint64_t(pc.row_bytes);
     if (wtype == 0u) return F(p).v[i];
     if (wtype == 1u) return float(H(p).v[i]);
+    if (wtype == 30u) return uintBitsToFloat(uint(U16(p).v[i]) << 16u);
     uint64_t b = p + uint64_t(i >> 5u) * 34ul;
     return float(H(b).v[0]) * float(int8_t(B(b + 2ul).v[i & 31u]));
 }
