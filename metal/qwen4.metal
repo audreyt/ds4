@@ -2795,21 +2795,23 @@ static inline float qwen4_bf16_dot4(device const ushort *w, device const float *
 
 /* Issue four independent sets of loads in order. Neighboring output rows
  * use the same activations; each dot keeps its own lane accumulator. */
-template<bool PAIR>
+template<bool PAIR, bool TWO_TOKENS = false>
 static inline float2 qwen4_bf16_rows(device const ushort *w, device const float *x,
                                      uint in_dim, ushort lane) {
     float a = 0, b = 0;
+    device const ushort *w2 = PAIR && !TWO_TOKENS ? w + in_dim : w;
+    device const float *x2 = TWO_TOKENS ? x + in_dim : x;
     uint i = lane * 4;
     for (; i + 384 < in_dim; i += 512) {
         for (uint j = 0; j < 4; j++) {
             const uint k = i + j * 128;
             a += qwen4_bf16_dot4(w + k, x + k);
-            if (PAIR) b += qwen4_bf16_dot4(w + in_dim + k, x + k);
+            if (PAIR) b += qwen4_bf16_dot4(w2 + k, x2 + k);
         }
     }
     for (; i < in_dim; i += 128) {
         a += qwen4_bf16_dot4(w + i, x + i);
-        if (PAIR) b += qwen4_bf16_dot4(w + in_dim + i, x + i);
+        if (PAIR) b += qwen4_bf16_dot4(w2 + i, x2 + i);
     }
     return float2(simd_sum(a), PAIR ? simd_sum(b) : 0.0f);
 }
@@ -3016,6 +3018,19 @@ kernel void kernel_qwen4_multi_gemv(
     if (tok >= args.n_tokens) return;
     const uint total = args.out_rows[0] + args.out_rows[1] + args.out_rows[2] + args.out_rows[3];
     device const float *xt = x + (uint64_t)tok * args.in_dim;
+    /* Verification shares a weight row across the two input tokens.
+     * Each dot still visits its four-element groups in the same order. */
+    if (args.n_tokens == 2 && args.n_out == 1 && args.types[0] == 30) {
+        const uint row = tgpig.x * 4 + (uint)sgitg;
+        if (row >= total) return;
+        device const ushort *w = (device const ushort *)w0 + (uint64_t)row * args.in_dim;
+        const float2 v = qwen4_bf16_rows<true, true>(w, x, args.in_dim, tiisg);
+        if (tiisg == 0) {
+            o0[row] = v.x;
+            o0[(uint64_t)total + row] = v.y;
+        }
+        return;
+    }
     const uint r0 = (tgpig.x * 4 + (uint)sgitg) * 2;
     if (r0 + 1 < total) {
         uint i0 = 0, local0 = r0;
@@ -3989,129 +4004,55 @@ static inline void qwen4_moe_down_mxfp4_pass(
 #undef QWEN4_MXFP4_GROUPED_ROWS
 #undef QWEN4_MXFP4_GROUPED_TAIL
 
-template <uint NR, uint NJ>
+/* Each lane visits the same eight values of each Q4_K block as qwen4_row_dot.
+ * Up to four routed pairs reuse each dequantized weight, each with its own
+ * FP32 accumulator and the original SIMD reduction. */
+template <uint NJ>
 static inline void qwen4_moe_down_q4k_pass(
-        constant ds4_metal_args_qwen4_moe & args,
-        device const char *down_base, device const float *mid,
-        device float *part, device const int32_t *list,
-        uint64_t ebase, uint row0, uint nb, uint group, uint l, uint shift, ushort tiisg) {
-    device const float *ms[NJ];
-    uint pairs[NJ];
-#pragma unroll
-    for (uint j = 0; j < NJ; j++) {
-        pairs[j] = (uint)list[j];
-        ms[j] = mid + (uint64_t)pairs[j] * args.in_dim;
-    }
-    float sd_[NJ][NR];
-#pragma unroll
-    for (uint j = 0; j < NJ; j++) {
-#pragma unroll
-        for (uint r = 0; r < NR; r++) sd_[j][r] = 0.0f;
-    }
-    for (uint ib = 0; ib < nb; ib++) {
-        const uint mo = ib * 256u + group * 32u + l;
-        float y[NJ][8];
-#pragma unroll
-        for (uint j = 0; j < NJ; j++) {
-            const float4 ya = *(device const float4 *)(ms[j] + mo);
-            const float4 yb = *(device const float4 *)(ms[j] + mo + 4u);
-            y[j][0] = ya.x; y[j][1] = ya.y; y[j][2] = ya.z; y[j][3] = ya.w;
-            y[j][4] = yb.x; y[j][5] = yb.y; y[j][6] = yb.z; y[j][7] = yb.w;
-        }
-#pragma unroll
-        for (uint r = 0; r < NR; r++) {
-            if (row0 + r >= args.out_rows) break;
-            const uint64_t off = ebase + (uint64_t)(row0 + r) * args.row_bytes + (uint64_t)ib * 144u;
-            device const uchar *bd = (device const uchar *)(down_base + off);
-            const uint dd2 = *(device const uint *)bd;
-            const packed_uint3 scd = *(device const packed_uint3 *)(bd + 4u);
-            const uint2 qd2 = *(device const uint2 *)(bd + 16u + (group >> 1) * 32u + l);
-            const float dd = (float)as_type<half>((ushort)(dd2 & 0xFFFFu));
-            const float dmd = (float)as_type<half>((ushort)(dd2 >> 16));
-#define QWEN4_Q4K_SCB(W_, I_) ((((I_) < 4u ? (W_).x : (I_) < 8u ? (W_).y : (W_).z) >> (8u * ((I_) & 3u))) & 0xFFu)
-            uint sd, md;
-            if (group < 4u) {
-                sd = QWEN4_Q4K_SCB(scd, group) & 63u;
-                md = QWEN4_Q4K_SCB(scd, group + 4u) & 63u;
-            } else {
-                sd = (QWEN4_Q4K_SCB(scd, group + 4u) & 0xFu) | ((QWEN4_Q4K_SCB(scd, group - 4u) & 0xC0u) >> 2);
-                md = (QWEN4_Q4K_SCB(scd, group + 4u) >> 4) | ((QWEN4_Q4K_SCB(scd, group) & 0xC0u) >> 2);
-            }
-#undef QWEN4_Q4K_SCB
-            const float dsd = dd * (float)sd, dmin_d = dmd * (float)md;
-#pragma unroll
+        constant ds4_metal_args_qwen4_moe &args,
+        device const char *weight, device const float *mid, device float *part,
+        device const int32_t *list, uint row0, ushort lane) {
+    const uint group = lane / 4u, start = (lane % 4u) * 8u, shift = (group & 1u) * 4u;
+    uint pair[NJ];
+    for (uint j = 0; j < NJ; j++) pair[j] = (uint)list[j];
+    for (uint row = row0; row < min(row0 + 2u, args.out_rows); row++) {
+        device const block_q4_K *blocks = (device const block_q4_K *)(weight + (uint64_t)row * args.row_bytes);
+        float acc[NJ] = {0};
+        for (uint ib = 0; ib < args.in_dim / 256u; ib++) {
+            device const block_q4_K *b = blocks + ib;
+            const uchar2 sm = get_scale_min_k4_just2(group, 0, b->scales);
+            const float ds = (float)b->d * (float)sm.x, dm = (float)b->dmin * (float)sm.y;
+            device const uchar *codes = b->qs + (group / 2u) * 32u + start;
+            const uint col = ib * 256u + group * 32u + start;
             for (uint i = 0; i < 8u; i++) {
-                const uint qdi = ((i < 4u ? qd2.x : qd2.y) >> (8u * (i & 3u))) & 0xFFu;
-                const float wd = dsd * (float)((qdi >> shift) & 0xFu) - dmin_d;
-#pragma unroll
-                for (uint j = 0; j < NJ; j++) sd_[j][r] += wd * y[j][i];
+                const float w = ds * (float)((codes[i] >> shift) & 15u) - dm;
+                for (uint j = 0; j < NJ; j++) acc[j] += w * mid[(uint64_t)pair[j] * args.in_dim + col + i];
             }
         }
-    }
-#pragma unroll
-    for (uint r = 0; r < NR; r++) {
-        if (row0 + r >= args.out_rows) break;
-#pragma unroll
         for (uint j = 0; j < NJ; j++) {
-            const float d = simd_sum(sd_[j][r]);
-            if (tiisg == 0) part[(uint64_t)pairs[j] * args.out_rows + row0 + r] = d;
+            const float v = simd_sum(acc[j]);
+            if (lane == 0) part[(uint64_t)pair[j] * args.out_rows + row] = v;
         }
     }
 }
 
-template <uint NR>
-kernel void kernel_qwen4_moe_down_q4k_grouped(
-        constant ds4_metal_args_qwen4_moe & args,
-        device const char    *down_base,
-        device const int32_t *selected,
-        device const float   *mid,
-        device float         *part,
-        device const int32_t *lists,
-        device const int32_t *counts,
-        uint3 tgpig [[threadgroup_position_in_grid]],
-        ushort tiisg [[thread_index_in_simdgroup]],
-        ushort sgitg [[simdgroup_index_in_threadgroup]],
-        ushort3 ntg [[threads_per_threadgroup]]) {
-    const uint slot = tgpig.y, tok = tgpig.z;
-    const uint row0 = (tgpig.x * (ntg.x / 32u) + (uint)sgitg) * NR;
-    if (row0 >= args.out_rows || slot >= args.n_slots || tok >= args.n_tokens) return;
-    const uint pair = tok * args.n_slots + slot;
-    const int32_t expert = selected[pair];
-    if (expert < 0 || (uint)expert >= args.n_total_expert) {
-        if (tiisg == 0) {
-            for (uint r = row0; r < row0 + NR && r < args.out_rows; r++) part[(uint64_t)pair * args.out_rows + r] = 0.0f;
-        }
-        return;
-    }
-    device const int32_t *list = lists + (uint64_t)(uint)expert * args.list_cap;
-    const uint count = min((uint)counts[expert], args.list_cap);
-    if (count == 0 || (uint)list[0] != pair) return;
-    const uint64_t ebase = (uint64_t)(uint)expert * args.expert_bytes;
-    const uint nb = args.in_dim / 256u;
-    const uint group = tiisg / 4u, l = (tiisg % 4u) * 8u;
-    const uint shift = (group & 1u) * 4u;
-    for (uint j0 = 0; j0 < count; j0 += 4u) {
-        const uint nj = min(4u, count - j0);
-        switch (nj) {
-        case 1u: qwen4_moe_down_q4k_pass<NR, 1>(args, down_base, mid, part, list + j0, ebase, row0, nb, group, l, shift, tiisg); break;
-        case 2u: qwen4_moe_down_q4k_pass<NR, 2>(args, down_base, mid, part, list + j0, ebase, row0, nb, group, l, shift, tiisg); break;
-        case 3u: qwen4_moe_down_q4k_pass<NR, 3>(args, down_base, mid, part, list + j0, ebase, row0, nb, group, l, shift, tiisg); break;
-        default: qwen4_moe_down_q4k_pass<NR, 4>(args, down_base, mid, part, list + j0, ebase, row0, nb, group, l, shift, tiisg); break;
-        }
-    }
+template <bool Q4K, uint NJ>
+static inline void qwen4_moe_down_grouped_pass(
+        constant ds4_metal_args_qwen4_moe &args,
+        device const char *weight, device const float *mid, device float *part,
+        device const int32_t *list, uint64_t ebase, uint row0, ushort lane) {
+    if constexpr (Q4K) qwen4_moe_down_q4k_pass<NJ>(args, weight + ebase, mid, part, list, row0, lane);
+    else qwen4_moe_down_mxfp4_pass<NJ>(args, weight, mid, part, list, ebase, row0, args.in_dim / 32u,
+                                       lane / 8u, lane % 8u, lane);
 }
 
-template [[host_name("kernel_qwen4_moe_down_q4k_grouped")]]
-kernel void kernel_qwen4_moe_down_q4k_grouped<2>(constant ds4_metal_args_qwen4_moe &,
-        device const char *, device const int32_t *, device const float *,
-        device float *, device const int32_t *, device const int32_t *, uint3, ushort, ushort, ushort3);
-
-/* kernel_qwen4_moe_down_mxfp4_pf over the batch's distinct experts, on the
+/* Group down projections over the batch's distinct experts, on the
  * same list ownership as kernel_qwen4_moe_mid_q4k_grouped: the owning
  * threadgroup walks each of its rows once per four pairs of the list, every
  * pair with its own accumulator and the pinned chain order, so each pair's
  * rows are the per-token kernel's bit for bit. */
-kernel void kernel_qwen4_moe_down_mxfp4_grouped(
+template <bool Q4K>
+kernel void kernel_qwen4_moe_down_grouped(
         constant ds4_metal_args_qwen4_moe & args,
         device const char    *down_base,
         device const int32_t *selected,
@@ -4138,20 +4079,28 @@ kernel void kernel_qwen4_moe_down_mxfp4_grouped(
     const uint count = min((uint)counts[expert], args.list_cap);
     if (count == 0 || (uint)list[0] != pair) return;
     const uint64_t ebase = (uint64_t)(uint)expert * args.expert_bytes;
-    const uint ix = tiisg / 8, it = tiisg % 8;
-    const uint nb = args.in_dim / 32;
     /* Up to four pairs per pass, the count a template constant (see the mid
      * kernel). */
     for (uint j0 = 0; j0 < count; j0 += 4u) {
         const uint nj = min(4u, count - j0);
         switch (nj) {
-        case 1u: qwen4_moe_down_mxfp4_pass<1>(args, down_base, mid, part, list + j0, ebase, row0, nb, ix, it, tiisg); break;
-        case 2u: qwen4_moe_down_mxfp4_pass<2>(args, down_base, mid, part, list + j0, ebase, row0, nb, ix, it, tiisg); break;
-        case 3u: qwen4_moe_down_mxfp4_pass<3>(args, down_base, mid, part, list + j0, ebase, row0, nb, ix, it, tiisg); break;
-        default: qwen4_moe_down_mxfp4_pass<4>(args, down_base, mid, part, list + j0, ebase, row0, nb, ix, it, tiisg); break;
+        case 1u: qwen4_moe_down_grouped_pass<Q4K, 1>(args, down_base, mid, part, list + j0, ebase, row0, tiisg); break;
+        case 2u: qwen4_moe_down_grouped_pass<Q4K, 2>(args, down_base, mid, part, list + j0, ebase, row0, tiisg); break;
+        case 3u: qwen4_moe_down_grouped_pass<Q4K, 3>(args, down_base, mid, part, list + j0, ebase, row0, tiisg); break;
+        default: qwen4_moe_down_grouped_pass<Q4K, 4>(args, down_base, mid, part, list + j0, ebase, row0, tiisg); break;
         }
     }
 }
+
+template [[host_name("kernel_qwen4_moe_down_mxfp4_grouped")]]
+kernel void kernel_qwen4_moe_down_grouped<false>(constant ds4_metal_args_qwen4_moe &, device const char *,
+        device const int32_t *, device const float *, device float *, device const int32_t *, device const int32_t *,
+        uint3, ushort, ushort, ushort3);
+
+template [[host_name("kernel_qwen4_moe_down_q4k_grouped")]]
+kernel void kernel_qwen4_moe_down_grouped<true>(constant ds4_metal_args_qwen4_moe &, device const char *,
+        device const int32_t *, device const float *, device float *, device const int32_t *, device const int32_t *,
+        uint3, ushort, ushort, ushort3);
 
 struct ds4_metal_args_qwen4_moe_reduce {
     uint32_t n_tokens;
@@ -5355,6 +5304,33 @@ static inline void qwen4_dm_stage8(device const char *row, uint k0, uint k_end, 
 
 /* out[t][r] = w[r] . x[t] as 32-row x 32-token tiles; weights are read once
  * per 32 tokens.  Grid (rows/32, tokens/32), 128 threads. */
+#ifdef DS4_METAL_HAS_TENSOR
+/* The dense weight and activation rows already have the layout required
+ * by Metal 4. Read BF16 directly and keep the activations in FP32.
+ * The caller sends only complete output tiles here. */
+kernel void kernel_qwen4_dense_bf16_64(
+        constant ds4_metal_args_qwen4_dense_mm & args,
+        device bfloat *w, device float *x, device float *out,
+        uint2 tg [[threadgroup_position_in_grid]]) {
+    const int K = args.in_dim, M = args.out_rows, T = args.n_tokens;
+    const int r0 = tg.x * 64, t0 = tg.y * 64;
+    auto weights = tensor(w, dextents<int32_t, 2>(K, M));
+    auto inputs = tensor(x, dextents<int32_t, 2>(K, T));
+    auto outputs = tensor(out, dextents<int32_t, 2>(M, T));
+    matmul2d<matmul2d_descriptor(64, 64, dynamic_extent, false, true, false,
+             matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroups<4>> mm;
+    auto c = mm.template get_destination_cooperative_tensor<decltype(inputs), decltype(weights), float>();
+    for (uint16_t i = 0; i < c.get_capacity(); i++) {
+        if (c.is_valid_element(i)) c[i] = 0.0f;
+    }
+    auto a = inputs.slice(0, t0);
+    auto b = weights.slice(0, r0);
+    mm.run(a, b, c);
+    auto d = outputs.slice(r0, t0);
+    c.store(d);
+}
+#endif
+
 kernel void kernel_qwen4_dense_mm(
         constant ds4_metal_args_qwen4_dense_mm & args,
         device const char  *w,          /* [out_rows] rows */

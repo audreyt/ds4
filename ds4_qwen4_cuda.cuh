@@ -1070,7 +1070,7 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
     constexpr unsigned NC = NT/(8/(NR/16));
     union Tile {
         __half ab[(NR+(DOWN ? 0 : NR)+NT)*72];
-        float c[NR][NT];
+        float c[NT][NR];
     };
     __shared__ __align__(32) Tile tile;
     __half (*a)[72] = (__half (*)[72])tile.ab;
@@ -1139,18 +1139,132 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
     for (unsigned j = 0; j < NC/16; j++) {
         if (!DOWN) for (unsigned i = 0; i < acc[j].num_elements; i++)
             acc[j].x[i] = silu(acc[j].x[i])*up[j].x[i];
-        wm::store_matrix_sync(&tile.c[wr*16][wc*NC+j*16],acc[j],NT,wm::mem_row_major);
+        /* Store each token's outputs together so a warp writes consecutive
+         * features even when the expert list scatters tokens across the batch. */
+        wm::store_matrix_sync(&tile.c[wc*NC+j*16][wr*16],acc[j],NR,wm::mem_col_major);
     }
     __syncthreads();
     for (unsigned i = tid; i < NR*NT; i += 256) {
-        const unsigned row = r0+i/NT, item = t0+i%NT;
+        const unsigned row = r0+i%NR, item = t0+i/NR;
         if (row < M && item < count) {
             const unsigned pair = lists[(uint64_t)e*cap+item];
-            out[((uint64_t)(pair/NS)*NO+pair%NS)*M+row] = tile.c[i/NT][i%NT];
+            out[((uint64_t)(pair/NS)*NO+pair%NS)*M+row] = tile.c[i/NR][i%NR];
         }
     }
 #endif
 }
+
+/* Keep the packed Q4_K codes in the warp that consumes them. A 16x8
+ * instruction computes eight gate rows and the matching up rows, or 16
+ * down rows. Only the gathered activations use shared memory. */
+template<bool DOWN, unsigned NT>
+__global__ __launch_bounds__(256) void matrix_q4_register(float *out, const float *x,
+        const char *w0, const char *w1, const int *lists, const int *counts,
+        const unsigned *tiles, unsigned NE, unsigned cap) {
+#if __CUDA_ARCH__ >= 800
+    constexpr unsigned K = DOWN ? 512 : 2048, M = DOWN ? 2048 : 512;
+    constexpr unsigned NR = DOWN ? 128 : 64, cols = M/NR;
+    const unsigned tid = threadIdx.x, warp = tid/32, lane = tid%32;
+    const unsigned job = blockIdx.x/cols;
+    if (job >= tiles[NE]) return;
+    unsigned e = 0, end = NE;
+    while (e < end) {
+        const unsigned mid = (e+end)/2;
+        if (tiles[mid+1] <= job) e=mid+1; else end=mid;
+    }
+    const unsigned count = counts[e], t0 = (job-tiles[e])*NT;
+    const int *list = lists + (uint64_t)e*cap;
+    const unsigned r = blockIdx.x%cols*NR + warp*(NR/8) + lane/4;
+    constexpr unsigned rb = (K/256)*sizeof(cuda_block_q4_K);
+    const char *rows[2] = {w0 + ((uint64_t)e*M+r)*rb,
+        (DOWN ? w0 : w1) + ((uint64_t)e*M+r+(DOWN?8:0))*rb};
+    __shared__ __align__(32) __half act[NT][72];
+    float acc[NT/8][4] = {};
+    uint4 header[2];
+    // Each group of four lanes shares one weight row. Together they
+    // load 32 bytes and use both nibbles before moving to the next group.
+    unsigned codes[2][4], pairs[NT/16];
+    float4 vec[NT/16];
+    #pragma unroll
+    for (unsigned j = 0; j < NT/16; ++j) {
+        const unsigned item = t0+j*16+tid/16;
+        // Pad with a valid input row. Only real pairs are stored below.
+        pairs[j] = item<count ? list[item] : 0;
+    }
+    auto fetch = [&](unsigned k) {
+        #pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            const char *p = rows[i] + (k/256)*sizeof(cuda_block_q4_K);
+            if (!(k%256)) header[i] = *(const uint4 *)p;
+            #pragma unroll
+            for (unsigned j = 0; j < 4; ++j)
+                codes[i][j] = *(const uint16_t *)(p+16+(k%256/64)*32+j*8+lane%4*2);
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < NT/16; ++j) {
+            const unsigned p = DOWN ? pairs[j] : pairs[j]/8;
+            vec[j] = *(const float4 *)(x+(uint64_t)p*K+k+tid%16*4);
+        }
+    };
+    fetch(0);
+    for (unsigned k = 0; k < K; k += 64) {
+        uint4 h[2]={header[0],header[1]};
+        unsigned q[2][4];
+        memcpy(q,codes,sizeof(q));
+        #pragma unroll
+        for (unsigned j = 0; j < NT/16; ++j) {
+            const float4 v=vec[j];
+            __half *p=&act[j*16+tid/16][tid%16*4];
+            *(__half2 *)p = __floats2half2_rn(v.x,v.y);
+            *(__half2 *)(p+2) = __floats2half2_rn(v.z,v.w);
+        }
+        __syncthreads();
+        if (k+64<K) fetch(k+64);
+        #pragma unroll
+        for (unsigned side=0;side<2;side++) {
+            const unsigned shift = ((k/32+side)%4)*8;
+            uint32_t av[2][4];
+            #pragma unroll
+            for (unsigned i = 0; i < 2; i++) {
+                const unsigned low = h[i].y>>shift, high = h[i].z>>shift, packed = h[i].w>>shift;
+                const unsigned sc = k%256<128 ? low&63 : (packed&15) | ((low>>6 & 3)<<4);
+                const unsigned mn = k%256<128 ? high&63 : (packed>>4&15) | ((high>>6 & 3)<<4);
+                const float scale = dev_f16_to_f32(h[i].x) * sc;
+                const float offset = dev_f16_to_f32(h[i].x>>16) * mn;
+                #pragma unroll
+                for (unsigned j=0;j<4;j++) {
+                    const unsigned bits = q[i][j]>>(side*4);
+                    __half2 v = __floats2half2_rn(scale*(bits&15)-offset,scale*((bits>>8)&15)-offset);
+                    memcpy(&av[j/2][(j%2)*2+i], &v, sizeof(v));
+                }
+            }
+            #pragma unroll
+            for (unsigned d=0;d<2;d++) {
+                #pragma unroll
+                for (unsigned j=0;j<NT/8;j++) {
+                    uint32_t bv[2];
+                    tt_ldmatrix_x2(bv, &act[j*8+lane%8][side*32+d*16+((lane%16)/8)*8]);
+                    tt_mma_m16n8k16_f16_f32(acc[j],av[d],bv);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (unsigned i=0;i<NT/8;i++) {
+        #pragma unroll
+        for (unsigned j=0;j<2;j++) {
+            const unsigned t=t0+i*8+lane%4*2+j;
+            if (t<count) {
+                float *o=out+(uint64_t)list[t]*M+r;
+                if (DOWN) { o[0]=acc[i][j]; o[8]=acc[i][j+2]; }
+                else o[0]=silu(acc[i][j])*acc[i][j+2];
+            }
+        }
+    }
+#endif
+}
+
 
 static int matrix_dispatch(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, unsigned type, unsigned NE, unsigned T,
@@ -1159,18 +1273,38 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     const uint64_t rb = expert_row_bytes(type, K);
     if (ds4_cuda_attn_tokentile_arch_ok() && !getenv("DS4_CUDA_NO_TF32")) {
         if (lists && !g_quality_mode && (type == 16 || type == 10 || type == 12 || type == 39)) {
-            const unsigned nt = T < 2048 ? 32 : type == 12 ? 96 : 64;
+            /* The 35B routes eight slots over 256 experts. At 1536 tokens
+             * and up, 64x64 tiles balance token padding and weight reuse. */
+            const bool q4_35b = type == 12 && NE == 256 && NS == 8;
+            const unsigned nt = q4_35b ? (T < 1536 ? 32 : 64) :
+                                T < 2048 ? 32 : type == 12 ? 96 : 64;
             unsigned *tiles = (unsigned *)cuda_tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tiles");
             if (!tiles) return 0;
             expert_tiles<<<1,1,0,cuda_decode_stream()>>>(tiles,counts,NE,nt);
             if (!launched()) return 0;
             /* Wider rows reuse activations; Q2_K down is faster at 64 rows. */
-            const unsigned nr = nt == 64 && type != 10 ? 128 : 64;
+            const bool reg = q4_35b && NO == 8 &&
+                !(((uintptr_t)x | (uintptr_t)w0 | (uintptr_t)w1) & 15) &&
+                (down ? K == 512 && M == 2048 : K == 2048 && M == 512);
+            const unsigned nr = reg ? (down ? 128 : 64) :
+                nt == 64 && type != 10 && type != 12 ? 128 : 64;
             const uint64_t blocks = (((uint64_t)T*NS+nt-1)/nt+NE)*((M+nr-1)/nr);
             if (blocks > INT_MAX) return 0;
+            if (reg) {
+#define QWEN_Q4(DOWN, NT) matrix_q4_register<DOWN,NT><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,cap)
+                if (down) {
+                    if (nt == 64) QWEN_Q4(true,64);
+                    else QWEN_Q4(true,32);
+                } else {
+                    if (nt == 64) QWEN_Q4(false,64);
+                    else QWEN_Q4(false,32);
+                }
+#undef QWEN_Q4
+                return launched();
+            }
 #define QWEN_HALF(TYPE, DOWN) \
             if (TYPE == 12 && nt == 96) matrix_half_tile<12,DOWN,96><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
-            else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,(TYPE == 10 ? 64 : 128)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
+            else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,(TYPE == 10 || TYPE == 12 ? 64 : 128)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
             else matrix_half_tile<TYPE,DOWN,32><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb)
 #define QWEN_HALF_TYPE(TYPE) case TYPE: if (down) { QWEN_HALF(TYPE,true); } else { QWEN_HALF(TYPE,false); } break
             switch (type) { QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(39); }
@@ -1266,6 +1400,30 @@ __global__ void matvec_rows(float *out, const char *w, const float *x,
     for (unsigned t = 0; t < ROWS; t++) if (t < T) {
         const float v = sum(a[t]);
         if (!lane) out[(uint64_t)t*M+row] = v;
+    }
+}
+
+/* Qwen4-35B projections. Issue several independent BF16 loads together.
+ * A two-token verification reads each weight once for both rows. */
+template<unsigned K, unsigned T>
+__global__ void matvec_bf16(float *out, const char *w, const float *x, unsigned M) {
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= M) return;
+    const char *wr = w + (uint64_t)row * K * 2;
+    float acc[T] = {};
+    #pragma unroll 4
+    for (unsigned i = (threadIdx.x & 31) * 4; i < K; i += 128) {
+        const float4 b = value4<30>(wr, i, NULL, NULL);
+        #pragma unroll
+        for (unsigned t = 0; t < T; ++t) {
+            const float4 v = *(const float4 *)(x + t * K + i);
+            acc[t] += b.x*v.x; acc[t] += b.y*v.y; acc[t] += b.z*v.z; acc[t] += b.w*v.w;
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < T; ++t) {
+        const float v = sum(acc[t]);
+        if (!(threadIdx.x & 31)) out[(uint64_t)t * M + row] = v;
     }
 }
 
@@ -1418,6 +1576,18 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     const dim3 grid((M + 3) / 4, T);
     const uint64_t stride = row_bytes(type, K);
     if (!stride) return 0;
+    if (type == 30 && T <= 2 && !((uintptr_t)x & 15) && !((uintptr_t)w & 7)) {
+#define QWEN_BF16_WIDTH(N) case N: \
+        if (T == 1) matvec_bf16<N,1><<<(M+3)/4,128,0,cuda_decode_stream()>>>(out, w, x, M); \
+        else matvec_bf16<N,2><<<(M+3)/4,128,0,cuda_decode_stream()>>>(out, w, x, M); \
+        return launched()
+        switch (K) {
+        QWEN_BF16_WIDTH(2048);
+        QWEN_BF16_WIDTH(4096);
+        QWEN_BF16_WIDTH(8192);
+        }
+#undef QWEN_BF16_WIDTH
+    }
     if (type == 8 && T <= 8 && !((uintptr_t)x&15)) {
 #define QWEN_Q8_ROWS(N) matvec_q8<N><<<(M+3)/4,128,0,cuda_decode_stream()>>>(out,w,x,T,K,M,stride)
         if (T == 1) { QWEN_Q8_ROWS(1); }
@@ -1942,72 +2112,7 @@ __global__ void hc_rows(float *dst, const float *up, const float *xn, unsigned E
 
 namespace qwen4_cuda {
 
-/* Save the three input rows crossing each tile boundary before the
- * in-place convolution overwrites them. Only the last tile updates history. */
-static constexpr unsigned conv_tile = 64;
-__global__ void conv_boundary(float *halo, const float *x, const float *history, unsigned C) {
-    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    const unsigned start = blockIdx.y * conv_tile;
-    const float *src = start ? x + (uint64_t)(start - 3) * C : history;
-    for (unsigned i = 0; i < 3; i++)
-        halo[((uint64_t)blockIdx.y * 3 + i) * C + c] = src[(uint64_t)i * C + c];
-}
-
-template<bool tiled>
-__global__ void conv(float *x, float *history, const float *w, unsigned T,
-                     unsigned C, unsigned K, bool activate, bool write_state,
-                     float *snap, unsigned snap_t, float *snap2, unsigned snap2_t,
-                     const float *halo) {
-    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    const unsigned start = tiled ? blockIdx.y * conv_tile : 0;
-    const unsigned end = tiled ? start + min(T - start, conv_tile) : T;
-    if (tiled) K = 4;
-    const float *initial = tiled ? halo + (uint64_t)blockIdx.y * 3 * C : history;
-    float win[3], taps[4];
-    for (unsigned i = 0; i < K - 1; i++) win[i] = initial[(uint64_t)i * C + c];
-    for (unsigned i = 0; i < K; i++) taps[i] = w[c * K + i];
-    #pragma unroll (tiled ? 4 : 1)
-    for (unsigned t = start; t < end; t++) {
-        const uint64_t pos = (uint64_t)t * C + c;
-        const float raw = x[pos];
-        float v = taps[K - 1] * raw;
-        /* With four known taps nvcc can fuse the first two products the
-         * other way around. Keep the same rounding as the streaming loop. */
-        for (unsigned i = 0; i < K - 1; i++) {
-            if (tiled) v = __fmaf_rn(taps[i], win[i], v);
-            else v += taps[i] * win[i];
-        }
-        for (unsigned i = 0; i + 2 < K; i++) win[i] = win[i + 1];
-        win[K - 2] = raw;
-        x[pos] = activate ? silu(v) : v;
-        if (!tiled && snap && t == snap_t) for (unsigned i = 0; i < K - 1; i++) snap[(uint64_t)i * C + c] = win[i];
-        if (!tiled && snap2 && t == snap2_t) for (unsigned i = 0; i < K - 1; i++) snap2[(uint64_t)i * C + c] = win[i];
-    }
-    if (end != T || !write_state) return;
-    for (unsigned i = 0; i < K - 1; i++) history[(uint64_t)i * C + c] = win[i];
-}
-
-static int launch_conv(float *x, float *history, const float *w, unsigned T, unsigned C,
-        unsigned K, bool activate, float *snap, unsigned st, float *snap2, unsigned st2,
-        bool write_state = true) {
-    const cudaStream_t stream = cuda_decode_stream();
-    const unsigned tiles = (T - 1) / conv_tile + 1;
-    if (tiles > 1 && tiles <= 65535 && K == 4 && !snap && !snap2 && write_state) {
-        const uint64_t bytes = (uint64_t)tiles * 3 * C * sizeof(float);
-        float *halo = (float *)cuda_tmp_alloc(bytes, "Qwen convolution boundaries");
-        if (halo) {
-            const dim3 grid((C+127)/128, tiles);
-            conv_boundary<<<grid,128,0,stream>>>(halo,x,history,C);
-            if (!launched()) return 0;
-            conv<true><<<grid,128,0,stream>>>(x,history,w,T,C,K,activate,true,NULL,0,NULL,0,halo);
-            return launched();
-        }
-    }
-    conv<false><<<(C+255)/256,256,0,stream>>>(x,history,w,T,C,K,activate,write_state,snap,st,snap2,st2,NULL);
-    return launched();
-}
+#include "ds4_qwen4_conv.cuh"
 
 __global__ void gdn_prep(float *qkv, float *a, float *b, const float *A, const float *bias,
                          unsigned Hk, unsigned Hv, unsigned D) {

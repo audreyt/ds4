@@ -1159,6 +1159,12 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
         return 1;
     }
 
+    if (scored < tokens.len - prefix_len) {
+        fprintf(stderr, "ds4: scoring %d of %d tokens after the %d-token prefix "
+                        "(limited by -n or --ctx)\n",
+                scored, tokens.len - prefix_len, prefix_len);
+    }
+
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "ds4: --perplexity-file requires a graph session backend\n");

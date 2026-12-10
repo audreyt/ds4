@@ -136,36 +136,54 @@ __global__ void idx_expand(int *out, unsigned *count, const int *blocks,
     if (!threadIdx.x) count[t] = K * ratio + pos + 1 - tail;
 }
 
-template<unsigned D>
+/* Neighboring queries share a KV head. For long prefills a wave reads
+ * each K/V pair once for four queries with independent online softmaxes. */
+template<unsigned D, unsigned Q>
 __global__ void attention(float *out, float *partial, const float *q, const float *gate,
         const __half *kc, const __half *vc, const int *sel, const unsigned *counts,
         unsigned H, unsigned Hkv, unsigned pos0, unsigned stride, bool sparse,
         unsigned splits, unsigned per, float scale) {
-    const unsigned h = blockIdx.x * 4 + threadIdx.x / 32, t = blockIdx.y, split = blockIdx.z;
+    const unsigned h = (blockIdx.x * 4 + threadIdx.x / 32) * Q;
     if (h >= H) return;
-    const unsigned lane = threadIdx.x & 31, kh = h / (H / Hkv), n = sparse ? counts[t] : pos0 + t + 1;
-    float qv[D / 32], acc[D / 32] = {}, m = -3e38f, denom = 0;
-    for (unsigned i = 0; i < D / 32; i++) qv[i] = q[((uint64_t)t * H + h) * D + lane + 32 * i] * scale;
+    const unsigned lane = threadIdx.x & 31, kh = h / (H / Hkv);
+    const unsigned t = blockIdx.y, split = blockIdx.z, n = sparse ? counts[t] : pos0 + t + 1;
+    const uint64_t base = ((uint64_t)t * H + h) * D + lane;
+    float qv[Q][D / 32], acc[Q][D / 32] = {}, m[Q], denom[Q] = {};
+    #pragma unroll
+    for (unsigned u = 0; u < Q; ++u) {
+        m[u] = -3e38f;
+        for (unsigned i = 0; i < D / 32; ++i) qv[u][i] = q[base + u * D + 32 * i] * scale;
+    }
     for (unsigned j = split * per; j < min(n, (split + 1) * per); j++) {
         const unsigned p = sparse ? (unsigned)sel[(uint64_t)t * stride + j] : j;
         if (p > pos0 + t) continue;
-        float score = 0;
-        for (unsigned i = 0; i < D / 32; i++) score += qv[i] * __half2float(kc[((uint64_t)p * Hkv + kh) * D + lane + 32 * i]);
-        score = sum(score);
-        const float nm = fmaxf(m, score), correction = expf(m - nm), w = expf(score - nm);
-        denom = denom * correction + w;
-        for (unsigned i = 0; i < D / 32; i++) acc[i] = acc[i] * correction + w * __half2float(vc[((uint64_t)p * Hkv + kh) * D + lane + 32 * i]);
-        m = nm;
-    }
-    if (splits == 1) {
-        for (unsigned i = 0; i < D / 32; i++) {
-            const uint64_t p = ((uint64_t)t * H + h) * D + lane + 32 * i;
-            out[p] = (denom > 0 ? acc[i] / denom : 0) * sigmoid(gate[p]);
+        const uint64_t row = ((uint64_t)p * Hkv + kh) * D + lane;
+        #pragma unroll
+        for (unsigned u = 0; u < Q; ++u) {
+            float score = 0;
+            for (unsigned i = 0; i < D / 32; i++) score += qv[u][i] * __half2float(kc[row + 32 * i]);
+            score = sum(score);
+            const float nm = fmaxf(m[u], score), correction = expf(m[u] - nm), w = expf(score - nm);
+            denom[u] = denom[u] * correction + w;
+            /* Match the original single-head rounding. The previous
+             * accumulator is rescaled before the new value is added. */
+            for (unsigned i = 0; i < D / 32; i++)
+                acc[u][i] = fmaf(w, __half2float(vc[row + 32 * i]), acc[u][i] * correction);
+            m[u] = nm;
         }
-    } else {
-        float *dst = partial + (((uint64_t)t * H + h) * splits + split) * (D + 2);
-        if (!lane) { dst[0] = m; dst[1] = denom; }
-        for (unsigned i = 0; i < D / 32; i++) dst[2 + lane + 32 * i] = acc[i];
+    }
+    #pragma unroll
+    for (unsigned u = 0; u < Q; ++u) {
+        if (Q > 1 || splits == 1) {
+            for (unsigned i = 0; i < D / 32; i++) {
+                const uint64_t p = base + u * D + 32 * i;
+                out[p] = (denom[u] > 0 ? acc[u][i] / denom[u] : 0) * sigmoid(gate[p]);
+            }
+        } else {
+            float *dst = partial + (((uint64_t)t * H + h) * splits + split) * (D + 2);
+            if (!lane) { dst[0] = m[u]; dst[1] = denom[u]; }
+            for (unsigned i = 0; i < D / 32; i++) dst[2 + lane + 32 * i] = acc[u][i];
+        }
     }
 }
 
@@ -752,7 +770,7 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
     }
 }
 
-/* Stage the next gate block in registers while consuming the LDS tile. */
+/* Stage the next expert block in registers while consuming the LDS tile. */
 template<unsigned TYPE, bool DOWN, unsigned NT, unsigned NR = 64>
 __launch_bounds__(256)
 __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char *w0, const char *w1,
@@ -778,10 +796,10 @@ __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char
     }
     float8 acc[NC/16]={}, up[NC/16]={};
     constexpr unsigned NW = NR*64/(256*4), NX = NT*64/256;
-    half16 next_a, next_u;
+    half16 next_a[NW/4], next_u[NW/4];
     const bool vector_b = TYPE == 12 && !((uintptr_t)x & 15);
     half16 next_b[NX/16];
-    static_assert(NW == 4 && NX%16 == 0, "prefetch tile shape");
+    static_assert(NW % 4 == 0 && NX%16 == 0, "prefetch tile shape");
     // Bootstrap iteration stores the first block. Later iterations prefetch
     // the next block into registers while WMMA consumes the shared tile.
     for (unsigned step=0;step<=K;step+=64) {
@@ -805,8 +823,8 @@ __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char
             }
             #pragma unroll
             for (unsigned j=0;j<4;j++) {
-                next_a[slot*4+j]=(_Float16)((float *)&av)[j];
-                if (!DOWN) next_u[slot*4+j]=(_Float16)((float *)&uv)[j];
+                next_a[slot/4][(slot%4)*4+j]=(_Float16)((float *)&av)[j];
+                if (!DOWN) next_u[slot/4][(slot%4)*4+j]=(_Float16)((float *)&uv)[j];
             }
         }
         if (vector_b) {
@@ -854,8 +872,8 @@ __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char
                 const unsigned i=tid*4+slot*256*4;
                 #pragma unroll
                 for (unsigned j=0;j<4;j++) {
-                    a[i/64][i%64+j]=next_a[slot*4+j];
-                    if (!DOWN) u[i/64][i%64+j]=next_u[slot*4+j];
+                    a[i/64][i%64+j]=next_a[slot/4][(slot%4)*4+j];
+                    if (!DOWN) u[i/64][i%64+j]=next_u[slot/4][(slot%4)*4+j];
                 }
             }
             #pragma unroll
@@ -880,6 +898,108 @@ __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char
     }
 }
 
+/* Each wave holds one tile of Q4_K weights in registers. Two half waves
+ * read complementary halves of each 32-byte code group. A gate row and
+ * its matching up row occupy the same matrix fragment. */
+template<bool DOWN, unsigned NT>
+__global__ __launch_bounds__(256) void matrix_q4_register(float *out, const float *x,
+        const char *w0, const char *w1, const int *lists, const int *counts,
+        const unsigned *tiles, unsigned NE, unsigned cap) {
+    static_assert(NT == 16 || NT == 32 || NT == 64, "Q4_K token tile");
+    constexpr unsigned K = DOWN ? 512 : 2048, M = DOWN ? 2048 : 512;
+    constexpr unsigned NR = DOWN ? 128 : 64, cols = M / NR, nvec = NT / 16;
+    const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32, l = lane % 16;
+    const unsigned job = blockIdx.x / cols;
+    if (job >= tiles[NE]) return;
+    unsigned e = 0, end = NE;
+    while (e < end) {
+        const unsigned mid = (e+end)/2;
+        if (tiles[mid+1] <= job) e=mid+1; else end=mid;
+    }
+    const unsigned count = counts[e], t0 = (job - tiles[e])*NT;
+    const int *list = lists + (uint64_t)e * cap;
+    const unsigned r = blockIdx.x%cols*NR + wave*(NR/8) + (DOWN ? l : l%8);
+    const char *row = (!DOWN && l >= 8 ? w1 : w0) +
+        ((uint64_t)e*M+r)*(K/256*sizeof(cuda_block_q4_K));
+    __shared__ _Float16 b[NT][72];
+    float8 acc[nvec] = {};
+    typedef unsigned uintx4 __attribute__((ext_vector_type(4)));
+    uintx4 header, codes;
+    half4 act[nvec];
+    auto fetch = [&](unsigned k) {
+        const char *block = row + (k/256)*sizeof(cuda_block_q4_K);
+        if (!(k % 256)) __builtin_memcpy(&header, block, 16);
+        __builtin_memcpy(&codes, block + 16 + (k%256/64)*32 + lane/16*16, 16);
+        #pragma unroll
+        for (unsigned i = 0; i < nvec; ++i)
+            act[i] = gather_half4<DOWN>(x, list, t0 + tid/16 + i*16, count, 8, 8, K, k + tid%16*4);
+    };
+    fetch(0);
+    for (unsigned k = 0; k < K; k += 64) {
+        const uintx4 h = header, q = codes;
+        #pragma unroll
+        for (unsigned i = 0; i < nvec; ++i)
+            *(half4 *)&b[tid/16 + i*16][tid%16*4] = act[i];
+        __syncthreads();
+        if (k + 64 < K) fetch(k + 64);
+        // WMMA requires the same 16 elements in both halves of a wave.
+        // Shuffle the packed bytes before widening them to half.
+        uintx4 other;
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) other[i] = __shfl_xor(q[i], 16, 32);
+        #pragma unroll
+        for (unsigned half = 0; half < 2; ++half) {
+            // The last four scales and minima share their high bits with
+            // the first four bytes of each scale and minimum field.
+            const unsigned shift = ((k/32 + half)%4)*8;
+            const unsigned low = h[1] >> shift, high = h[2] >> shift, packed = h[3] >> shift;
+            const unsigned sc = k%256 < 128 ? low&63 : (packed&15) | ((low>>6 & 3)<<4);
+            const unsigned mn = k%256 < 128 ? high&63 : (packed>>4&15) | ((high>>6 & 3)<<4);
+            const float scale = qwen_f16_to_f32(h[0]) * sc;
+            const float offset = qwen_f16_to_f32(h[0] >> 16) * mn;
+            #pragma unroll
+            for (unsigned side = 0; side < 2; ++side) {
+                half16 av;
+                const uintx4 v = lane/16 == side ? q : other;
+                #pragma unroll
+                for (unsigned i = 0; i < 16; ++i)
+                    av[i] = (_Float16)(scale*((v[i/4]>>(8*(i%4)+4*half))&15)-offset);
+                #pragma unroll
+                for (unsigned i = 0; i < nvec; ++i) {
+                    half16 bv;
+                    __builtin_memcpy(&bv, b[i*16+l] + 32*half + side*16, sizeof(bv));
+                    acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(bv, av, acc[i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < nvec; ++i) {
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            const unsigned t = t0 + 16*i + 2*j + lane/16;
+            const float a = acc[i][j];
+            const float u = DOWN ? 0.0f : __shfl_xor(a, 8, 32);
+            if ((DOWN || l < 8) && t < count) {
+                float v = a;
+                if (!DOWN && NT == 16) {
+                    // In the small tile the original gate multiplies by up
+                    // before applying the sigmoid denominator. Keep this
+                    // order even when the compiler reassociates products.
+                    const float e = expf(-fabsf(a)), d = 1.0f + e;
+                    const float gu = __fmul_rn(a, u);
+                    v = a >= 0 ? gu / d : __fmul_rn(gu, e) / d;
+                } else if (!DOWN) {
+                    v = silu(a)*u;
+                }
+                out[(uint64_t)list[t]*M+r] = v;
+            }
+        }
+    }
+}
+
+
 static int matrix_dispatch(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, unsigned type, unsigned NE, unsigned T,
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down) {
@@ -889,12 +1009,14 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
             // Keep bulk Q2 prefetch and wide down tiles; group the remaining
             // matrix work by actual expert occupancy instead of padding every
             // expert to the same tile width.
+            const bool reg = type == 12 && NE == 256 && NS == 8 && NO == 8 && !((uintptr_t)x & 15) &&
+                (down ? K == 512 && M == 2048 : K == 2048 && M == 512);
             const bool grouped = T > 256 &&
                 (T < 2048 || (type == 12 && !down && T < 7168));
-            const unsigned passes = grouped ? (down ? 3 : 4) : 1;
+            const unsigned passes = grouped ? (down || reg ? 3 : 4) : 1;
             for (unsigned pass = 0; pass < passes; pass++) {
                 const unsigned nt = grouped ? 16u << pass :
-                    T >= 2048 ? (down ? 64 : 128) : T <= 256 ? 16 : 32;
+                    T >= 2048 ? (down || reg ? 64 : 128) : T <= 256 ? 16 : 32;
                 const unsigned lo = !grouped || pass == 0 ? 0 :
                     pass == 1 ? 16 : pass == 2 ? 64 : 128;
                 const unsigned hi = !grouped || pass + 1 == passes ? UINT_MAX :
@@ -905,14 +1027,30 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
                 else expert_tiles<<<1,1,0,0>>>(tiles,counts,NE,nt);
                 if (!launched()) return 0;
                 /* Wider rows reuse activations; keep Q2_K down at the smaller row tile. */
-                const unsigned nr = down && nt == 64 && type != 10 && type != 16 ? 128 : 64;
+                const unsigned nr = down && (reg || nt == 64) && type != 10 && type != 16 ? 128 : 64;
                 const uint64_t jobs = std::min(((uint64_t)T*NS+nt-1)/nt+NE,
                     (uint64_t)NE * (((uint64_t)hi+nt-1)/nt));
                 const uint64_t blocks = jobs*((M+nr-1)/nr);
                 if (blocks > INT_MAX) return 0;
+                if (reg) {
+#define QWEN_Q4(DOWN, NT) matrix_q4_register<DOWN,NT><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,cap)
+                    if (down) {
+                        if (nt == 64) QWEN_Q4(true,64);
+                        else if (nt == 32) QWEN_Q4(true,32);
+                        else QWEN_Q4(true,16);
+                    } else {
+                        if (nt == 64) QWEN_Q4(false,64);
+                        else if (nt == 32) QWEN_Q4(false,32);
+                        else QWEN_Q4(false,16);
+                    }
+#undef QWEN_Q4
+                    if (!launched()) return 0;
+                    continue;
+                }
 #define QWEN_HALF(TYPE, DOWN) \
                 if (nt == 128 && (TYPE == 16 || TYPE == 12) && !DOWN && !(K%64)) matrix_half_tile_prefetch<TYPE,DOWN,128,64><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
                 else if (nt == 128) matrix_half_tile<TYPE,DOWN,128,64><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
+                else if (nt == 64 && TYPE == 12 && DOWN && !(K%64)) matrix_half_tile_prefetch<TYPE,DOWN,64,128><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
                 else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,((!DOWN || TYPE == 10 || TYPE == 16) ? 64 : 128)><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
                 else if (nt == 16) matrix_half_tile<TYPE,DOWN,16,64,4><<<blocks,128,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
                 else matrix_half_tile<TYPE,DOWN,32><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb)
@@ -992,23 +1130,52 @@ __global__ void matvec_rows(float *out, const char *w, const float *x,
 }
 
 /* These are the input widths of the 35B attention, DeltaNet, output and
- * residual projections. Unrolling advances four aligned loads at a time
- * while retaining the per-lane accumulation and wave reduction of dot(). */
-template<unsigned K>
-__global__ __launch_bounds__(128) void matvec_bf16(float *out, const char *w,
+ * residual projections. One wave per block distributes
+ * narrow matrices across more compute units. Keep eight loads in flight
+ * for each decode or verification row without changing the dot order. */
+template<unsigned K, unsigned T>
+__global__ __launch_bounds__(32) void matvec_bf16(float *out, const char *w,
         const float *x, unsigned M) {
-    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
-    if (row >= M) return;
+#pragma clang fp reassociate(off)
+    const unsigned row = blockIdx.x;
     const char *weights = w + (uint64_t)row * K * 2;
-    float a = 0;
-    #pragma unroll 4
-    for (unsigned i = (threadIdx.x & 31) * 4; i < K; i += 128) {
-        const float4 v = *(const float4 *)(x + i);
+    /* Reuse each weight across the verification rows. */
+    float a[T] = {};
+    #pragma clang loop unroll_count(T == 3 ? 4 : 8)
+    for (unsigned i = threadIdx.x * 4; i < K; i += 128) {
         const float4 b = value4<30>(weights, i, NULL, NULL);
-        a += b.x*v.x; a += b.y*v.y; a += b.z*v.z; a += b.w*v.w;
+        #pragma unroll
+        for (unsigned t = 0; t < T; ++t) {
+            const float4 v = *(const float4 *)(x + t * K + i);
+            a[t] += b.x*v.x; a[t] += b.y*v.y; a[t] += b.z*v.z; a[t] += b.w*v.w;
+        }
     }
-    a = sum(a);
-    if (!(threadIdx.x & 31)) out[row] = a;
+    #pragma unroll
+    for (unsigned t = 0; t < T; ++t) {
+        const float v = sum(a[t]);
+        if (!threadIdx.x) out[(uint64_t)t * M + row] = v;
+    }
+}
+
+/* The 35B router projects 2048 features onto just 256 experts. The
+ * short grid needs several loads in flight per lane. Keep the scalar
+ * dot's stride and reduction order for the top-k decision. */
+template<unsigned T>
+__global__ void router_logits(float *out, const float *w, const float *x) {
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
+    float a[T] = {};
+    #pragma unroll 8
+    for (unsigned i = threadIdx.x & 31; i < 2048; i += 32) {
+        const float v = w[row * 2048 + i];
+        #pragma unroll
+        for (unsigned t = 0; t < T; ++t)
+            a[t] = fmaf(v, x[t * 2048 + i], a[t]);
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < T; ++t) {
+        const float v = sum(a[t]);
+        if (!(threadIdx.x & 31)) out[t * 256 + row] = v;
+    }
 }
 
 template<unsigned ROWS>
@@ -1045,12 +1212,25 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     const dim3 grid((M + 3) / 4, T);
     const uint64_t stride = row_bytes(type, K);
     if (!stride) return 0;
-    if (type == 30 && T == 1 && !((uintptr_t)x & 15) && !((uintptr_t)w & 7)) {
+    if (type == 30 && T <= 3 && !((uintptr_t)x & 15) && !((uintptr_t)w & 7)) {
+#define QWEN_BF16_WIDTH(N) case N: \
+        if (T == 1) matvec_bf16<N,1><<<M,32>>>(out, w, x, M); \
+        else if (T == 2) matvec_bf16<N,2><<<M,32>>>(out, w, x, M); \
+        else matvec_bf16<N,3><<<M,32>>>(out, w, x, M); \
+        return launched()
         switch (K) {
-        case 2048: matvec_bf16<2048><<<grid,128>>>(out,w,x,M); return launched();
-        case 4096: matvec_bf16<4096><<<grid,128>>>(out,w,x,M); return launched();
-        case 8192: matvec_bf16<8192><<<grid,128>>>(out,w,x,M); return launched();
+        QWEN_BF16_WIDTH(2048);
+        QWEN_BF16_WIDTH(4096);
+        QWEN_BF16_WIDTH(8192);
         }
+#undef QWEN_BF16_WIDTH
+    }
+    if (type == 0 && K == 2048 && M == 256 && T <= 3) {
+        const float *gate = (const float *)w;
+        if (T == 1) router_logits<1><<<64,128>>>(out, gate, x);
+        else if (T == 2) router_logits<2><<<64,128>>>(out, gate, x);
+        else router_logits<3><<<64,128>>>(out, gate, x);
+        return launched();
     }
     if (type == 8 && T <= 8 && !((uintptr_t)x&15)) {
 #define QWEN_Q8_ROWS(N) matvec_q8<N><<<(M+3)/4,128,0,0>>>(out,w,x,T,K,M,stride)
@@ -1155,42 +1335,64 @@ static int dense_half_product(float *out, const __half *w, const __half *x,
 
 /* Four waves across rows, two across tokens. With enough work to keep
  * the GPU busy, compute 2x2 fragments per wave and reuse both operands.
- * Halve the depth of each load in that case to keep shared memory bounded.
+ * Fetch the next 64 columns into registers while computing this tile.
+ * Putting the weights on the right makes output stores contiguous.
  * The two BF16 parts still accumulate separately in the same order. */
-template<unsigned F>
+template<unsigned F, bool Full = false>
 __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *x,
         const __bf16 *w, unsigned T, unsigned K, unsigned M) {
     using bfloat16x16 = __bf16 __attribute__((ext_vector_type(16)));
+    using bfloat16x8 = __bf16 __attribute__((ext_vector_type(8)));
     using bfloat16x4 = __bf16 __attribute__((ext_vector_type(4)));
     using float32x4 = float __attribute__((ext_vector_type(4)));
     const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
-    constexpr unsigned rows = 64 * F, tokens = 32 * F, depth = 64 / F;
-    const unsigned r0 = blockIdx.x * rows, t0 = blockIdx.y * tokens;
+    constexpr unsigned rows = 64 * F, tokens = 32 * F, depth = 64;
+    const unsigned r0 = (blockIdx.x + blockIdx.z * gridDim.x) * rows;
+    const unsigned t0 = blockIdx.y * tokens;
     const unsigned wr = (wave % 4) * 16 * F, wt = (wave / 4) * 16 * F;
     __shared__ __bf16 a[rows][depth+8], hi[tokens][depth+8], lo[tokens][depth+8];
     float8 major[F][F] = {}, minor[F][F] = {};
-    for (unsigned k0 = 0; k0 < K; k0 += depth) {
-        for (unsigned i = tid * 4; i < rows * depth; i += 1024) {
-            const unsigned r = i / depth, k = i % depth;
-            bfloat16x4 weights = {};
-            if (r0+r < M) __builtin_memcpy(&weights, w + (uint64_t)(r0+r)*K + k0+k, sizeof(weights));
-            __builtin_memcpy(&a[r][k], &weights, sizeof(weights));
+    constexpr unsigned na = rows * depth / 2048, nb = tokens * depth / 1024;
+    bfloat16x8 aw[na];
+    float32x4 bx[nb];
+    auto fetch = [&](unsigned k0) {
+        #pragma unroll
+        for (unsigned i = 0; i < na; ++i) {
+            const unsigned idx = tid * 8 + i * 2048, r = r0 + idx / depth;
+            aw[i] = {};
+            if (Full || r < M) __builtin_memcpy(&aw[i], w + (uint64_t)r*K + k0 + idx%depth, sizeof(aw[i]));
         }
-        for (unsigned i = tid * 4; i < tokens * depth; i += 1024) {
-            const unsigned t = i / depth, k = i % depth;
-            float32x4 v = {};
-            if (t0+t < T) __builtin_memcpy(&v, x + (uint64_t)(t0+t)*K + k0+k, sizeof(v));
+        #pragma unroll
+        for (unsigned i = 0; i < nb; ++i) {
+            const unsigned idx = tid * 4 + i * 1024, t = t0 + idx / depth;
+            bx[i] = {};
+            if (Full || t < T) __builtin_memcpy(&bx[i], x + (uint64_t)t*K + k0 + idx%depth, sizeof(bx[i]));
+        }
+    };
+    fetch(0);
+    for (unsigned k0 = 0; k0 < K; k0 += depth) {
+        #pragma unroll
+        for (unsigned i = 0; i < na; ++i) {
+            const unsigned idx = tid * 8 + i * 2048;
+            __builtin_memcpy(&a[idx/depth][idx%depth], &aw[i], sizeof(aw[i]));
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < nb; ++i) {
+            const unsigned idx = tid * 4 + i * 1024, t = idx/depth, k = idx%depth;
+            const float32x4 v = bx[i];
             bfloat16x4 high, low;
             #pragma unroll
             for (unsigned j = 0; j < 4; j++) {
-                const float h = __uint_as_float(__float_as_uint(v[j]) & 0xffff0000u);
-                high[j] = (__bf16)h;
+                const unsigned bits = __float_as_uint(v[j]);
+                const float h = __uint_as_float(bits & 0xffff0000u);
+                high[j] = __builtin_bit_cast(__bf16, (uint16_t)(bits >> 16));
                 low[j] = (__bf16)(v[j] - h);
             }
             __builtin_memcpy(&hi[t][k], &high, sizeof(high));
             __builtin_memcpy(&lo[t][k], &low, sizeof(low));
         }
         __syncthreads();
+        if (k0 + depth < K) fetch(k0 + depth);
         #pragma unroll
         for (unsigned k = 0; k < depth; k += 16) {
             bfloat16x16 av[F], high[F], low[F];
@@ -1205,8 +1407,8 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *
             for (unsigned i = 0; i < F; i++) {
                 #pragma unroll
                 for (unsigned j = 0; j < F; j++) {
-                    major[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av[i], high[j], major[i][j]);
-                    minor[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av[i], low[j], minor[i][j]);
+                    major[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(high[j], av[i], major[i][j]);
+                    minor[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(low[j], av[i], minor[i][j]);
                 }
             }
         }
@@ -1216,11 +1418,11 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *
     for (unsigned i = 0; i < F; i++) {
         #pragma unroll
         for (unsigned j = 0; j < F; j++) {
-            const unsigned t = t0 + wt + j*16 + lane%16;
+            const unsigned r = r0 + wr + i*16 + lane%16;
             #pragma unroll
             for (unsigned l = 0; l < 8; l++) {
-                const unsigned r = r0 + wr + i*16 + l*2 + lane/16;
-                if (t<T && r<M) out[(uint64_t)t*M+r] = major[i][j][l] + minor[i][j][l];
+                const unsigned t = t0 + wt + j*16 + l*2 + lane/16;
+                if (Full || (t < T && r < M)) out[(uint64_t)t*M+r] = major[i][j][l] + minor[i][j][l];
             }
         }
     }
@@ -1554,27 +1756,7 @@ __global__ void hc_rows(float *dst, const float *up, const float *xn, unsigned E
 
 namespace qwen4_rocm {
 
-__global__ void conv(float *x, float *history, const float *w, unsigned T,
-                     unsigned C, unsigned K, bool activate,
-                     float *snap, unsigned snap_t, float *snap2, unsigned snap2_t) {
-    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    float win[3], taps[4];
-    for (unsigned i = 0; i < K - 1; i++) win[i] = history[(uint64_t)i * C + c];
-    for (unsigned i = 0; i < K; i++) taps[i] = w[c * K + i];
-    for (unsigned t = 0; t < T; t++) {
-        const uint64_t pos = (uint64_t)t * C + c;
-        const float raw = x[pos];
-        float v = taps[K - 1] * raw;
-        for (unsigned i = 0; i < K - 1; i++) v += taps[i] * win[i];
-        for (unsigned i = 0; i + 2 < K; i++) win[i] = win[i + 1];
-        win[K - 2] = raw;
-        x[pos] = activate ? silu(v) : v;
-        if (snap && t == snap_t) for (unsigned i = 0; i < K - 1; i++) snap[(uint64_t)i * C + c] = win[i];
-        if (snap2 && t == snap2_t) for (unsigned i = 0; i < K - 1; i++) snap2[(uint64_t)i * C + c] = win[i];
-    }
-    for (unsigned i = 0; i < K - 1; i++) history[(uint64_t)i * C + c] = win[i];
-}
+#include "../ds4_qwen4_conv.cuh"
 
 __global__ void gdn_prep(float *qkv, float *a, float *b, const float *A, const float *bias,
                          unsigned Hk, unsigned Hv, unsigned D) {
@@ -1590,6 +1772,58 @@ __global__ void gdn_prep(float *qkv, float *a, float *b, const float *A, const f
         const uint64_t p = (uint64_t)t * Hv + j;
         a[p] = expf(A[j] * softplus(a[p] + bias[j]));
         b[p] = sigmoid(b[p]);
+    }
+}
+
+/* Keep the recurrent state in registers and fetch more than one
+ * query/key pair before the next dependent state update. */
+__global__ void gdn_prefill(float *out, float *state, const float *qkv,
+        const float *a, const float *b, unsigned T) {
+    constexpr unsigned ROWS = 4, P = 4, D = 128, Hk = 16, Hv = 32, C = (2*Hk + Hv)*D;
+    const unsigned dv = (blockIdx.x * 4 + threadIdx.x/32)*ROWS;
+    const unsigned h = blockIdx.y, kh = h%Hk, k0 = (threadIdx.x%32)*4;
+    const unsigned idx = (h*D + dv)*D + k0;
+    float s[ROWS][4];
+    #pragma unroll
+    for (unsigned r = 0; r < ROWS; r++) {
+        #pragma unroll
+        for (unsigned i = 0; i < 4; i++) s[r][i] = state[idx+r*D+i];
+    }
+    for (unsigned t0 = 0; t0 < T; t0 += P) {
+        float q[P][4], k[P][4], v[P][ROWS], decay[P], beta[P];
+        #pragma unroll
+        for (unsigned j = 0; j < P; j++) {
+            const unsigned t = t0+j;
+            const float *base = qkv + (uint64_t)t*C;
+            const float4 qv = *(const float4 *)(base + kh*D + k0);
+            const float4 kv = *(const float4 *)(base + (kh+Hk)*D + k0);
+            memcpy(q[j], &qv, sizeof(qv));
+            memcpy(k[j], &kv, sizeof(kv));
+            decay[j] = a[(uint64_t)t*Hv+h];
+            beta[j] = b[(uint64_t)t*Hv+h];
+            #pragma unroll
+            for (unsigned r = 0; r < ROWS; r++) v[j][r] = base[(2*Hk+h)*D+dv+r];
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < P; j++) {
+            #pragma unroll
+            for (unsigned r = 0; r < ROWS; r++) {
+                float u = 0;
+                #pragma unroll
+                for (unsigned i = 0; i < 4; i++) { s[r][i] *= decay[j]; u += s[r][i]*k[j][i]; }
+                const float delta = (v[j][r]-sum(u))*beta[j];
+                float o = 0;
+                #pragma unroll
+                for (unsigned i = 0; i < 4; i++) { s[r][i] += k[j][i]*delta; o += s[r][i]*q[j][i]; }
+                o = sum(o);
+                if (!(threadIdx.x&31)) out[((uint64_t)(t0+j)*Hv+h)*D+dv+r] = o;
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned r = 0; r < ROWS; r++) {
+        #pragma unroll
+        for (unsigned i = 0; i < 4; i++) state[idx+r*D+i] = s[r][i];
     }
 }
 
@@ -1701,9 +1935,8 @@ extern "C" int ds4_gpu_qwen4_conv_stream_tensor(ds4_gpu_tensor *x, ds4_gpu_tenso
     if (!T || !C || K < 2 || K > 4 || !tensor(x, (uint64_t)T * C * 4) || !tensor(history, (uint64_t)(K - 1) * C * 4)) return 0;
     const char *w = weight(map, size, offset, (uint64_t)C * K * 4);
     if (!w) return 0;
-    conv<<<(C + 255) / 256, 256, 0, 0>>>((float *)x->ptr, (float *)history->ptr,
+    return launch_conv((float *)x->ptr, (float *)history->ptr,
         (const float *)w, T, C, K, activate, NULL, UINT_MAX, NULL, UINT_MAX);
-    return launched();
 }
 
 extern "C" int ds4_gpu_qwen4_gdn_prep_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tensor *a, ds4_gpu_tensor *b,
@@ -1737,6 +1970,11 @@ extern "C" int ds4_gpu_qwen4_gdn_scan_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
         T,Hk,Hv,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2)
 #define QWEN_GDN_DIM(DIM) case DIM: if (T > 8) { QWEN_GDN(4,DIM); } else { QWEN_GDN(1,DIM); } break
     if (D == 128 && Hk == 16 && Hv == 32 && T > 8 && ds4_rocm_is_gfx1151()) {
+        if (T >= 64 && !(T % 4) && !snap && !snap2 && !((uintptr_t)qkv->ptr & 15)) {
+            gdn_prefill<<<dim3(8,Hv),128,0,0>>>((float *)out->ptr, (float *)state->ptr,
+                (const float *)qkv->ptr, (const float *)a->ptr, (const float *)b->ptr, T);
+            return launched();
+        }
         /* Two rows per wave keep twice as many waves working on the recurrent state. */
         QWEN_GDN(2,128);
     } else {
@@ -1961,7 +2199,13 @@ extern "C" int ds4_gpu_qwen4_dense_mm_tensor(ds4_gpu_tensor *out, const ds4_gpu_
     const uint64_t bf16_tiles = ((uint64_t)M + 63) / 64 * (((uint64_t)T + 63) / 64);
     if (type == 30 && T >= 32 && M >= 32 && bf16_tiles >= 8 && !(K % 64) &&
         ds4_rocm_is_gfx1151() && !g_quality_mode) {
-        if (T >= 64 && M >= 128 && bf16_tiles >= 128) {
+        if (!(T % 64) && !(M % 128) && bf16_tiles >= 128) {
+            /* Sweep the tokens before moving to the next 2048 output
+             * rows of a wide projection, while the weights are hot. */
+            const unsigned groups = M > 4096 && !(M % 2048) ? M / 2048 : 1;
+            dense_bf16_wmma<2,true><<<dim3(M/128/groups, T/64, groups),256,0,0>>>(
+                (float *)out->ptr, (const float *)x->ptr, (const __bf16 *)w, T, K, M);
+        } else if (T >= 64 && M >= 128 && bf16_tiles >= 128) {
             dense_bf16_wmma<2><<<dim3((M+127)/128, (T+63)/64),256,0,0>>>(
                 (float *)out->ptr, (const float *)x->ptr, (const __bf16 *)w, T, K, M);
         } else {
@@ -2134,9 +2378,9 @@ extern "C" int ds4_gpu_qwen4_gdn_front_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tenso
     const char *w = weight(map,size,co,C*CK*4);
     if (!w || !ds4_gpu_qwen4_dense_mm_tensor(ga,mixed,map,size,ao,type,T,K,Hv) ||
               !ds4_gpu_qwen4_dense_mm_tensor(gb,mixed,map,size,bo,type,T,K,Hv)) return 0;
-    conv<<<(C+255)/256,256,0,0>>>((float *)qkv->ptr,(float *)state->ptr,(const float *)w,
-        T,C,CK,true,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2);
-    return launched() && ds4_gpu_qwen4_gdn_prep_tensor(qkv,ga,gb,map,size,so,dto,T,Hk,Hv,D);
+    return launch_conv((float *)qkv->ptr,(float *)state->ptr,(const float *)w,
+        T,C,CK,true,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2) &&
+        ds4_gpu_qwen4_gdn_prep_tensor(qkv,ga,gb,map,size,so,dto,T,Hk,Hv,D);
 }
 
 extern "C" int ds4_gpu_qwen4_decode_fusions_enabled(void) { return 1; }
@@ -2306,14 +2550,18 @@ extern "C" int ds4_gpu_qwen4_attn_decode_tensor(ds4_gpu_tensor *out, const ds4_g
     const unsigned keys = sparse ? stride : pos0 + T;
     const unsigned splits = partial ? std::min(64u, (keys + 31) / 32) : 1;
     if (partial && !tensor(partial, (uint64_t)T * H * splits * (D + 2) * 4)) return 0;
-    const dim3 grid((H + 3) / 4, T, splits);
-#define QWEN_ATTN(DIM) attention<DIM><<<grid, 128, 0, 0>>>((float *)out->ptr, \
+    const bool grouped = splits == 1 && T >= 64 && D == 256 && (H / Hkv) % 4 == 0 &&
+                         ds4_rocm_is_gfx1151() && !getenv("DS4_QWEN4_NO_ATTN_MM");
+    const unsigned heads = grouped ? 16 : 4;
+    const dim3 grid((H + heads - 1) / heads, T, splits);
+#define QWEN_ATTN(DIM, Q) attention<DIM, Q><<<grid, 128, 0, 0>>>((float *)out->ptr, \
         partial ? (float *)partial->ptr : NULL, (const float *)q->ptr, (const float *)gate->ptr, \
         (const __half *)kc->ptr, (const __half *)vc->ptr, sparse ? (const int *)sel->ptr : NULL, \
         sparse ? (const unsigned *)count->ptr : NULL, H, Hkv, pos0, stride, sparse, splits, (keys + splits - 1) / splits, scale)
-    if (D == 32) { QWEN_ATTN(32); }
-    else if (D == 128) { QWEN_ATTN(128); }
-    else { QWEN_ATTN(256); }
+    if (D == 32) { QWEN_ATTN(32, 1); }
+    else if (D == 128) { QWEN_ATTN(128, 1); }
+    else if (grouped) { QWEN_ATTN(256, 4); }
+    else { QWEN_ATTN(256, 1); }
 #undef QWEN_ATTN
     if (!launched()) return 0;
     if (splits > 1) attn_merge<<<dim3(H, T), D, 0, 0>>>((float *)out->ptr,

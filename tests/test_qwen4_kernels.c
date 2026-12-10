@@ -937,6 +937,10 @@ static void test_attn_mm_keys(uint32_t T, uint32_t pos0, bool sparse, uint32_t k
     unsetenv("DS4_QWEN4_NO_ATTN_MM");
     require_ok(ds4_gpu_qwen4_attn_decode_tensor(go_new, gq, ggate, gk, gv, gsel, gcnt, partial, T, H, Hkv, D, pos0, sparse, sel_stride, 0.0625f), "attn mm");
     float *ref = download(go_ref, qn), *got = download(go_new, qn);
+#ifdef DS4_ROCM_BUILD
+    if (!split && T >= 64 && (H / Hkv) % 4 == 0)
+        require_ok(!memcmp(got, ref, qn * sizeof(*got)), "grouped attention must match one head at a time");
+#endif
     double worst = 0.0, scale = 0.0;
     for (uint64_t i = 0; i < qn; i++) {
         require_ok(isfinite(got[i]) && isfinite(ref[i]), "finite attention output");
@@ -1125,6 +1129,10 @@ static void test_attn_groups(void) {
     test_attn_mm_keys(2, 8193, true, 511, 24, true);
     test_attn_mm_keys(8, 8193, true, 511, 32, true);
     test_attn_mm_keys(2, 32769, false, 6, 24, true);
+#ifdef DS4_ROCM_BUILD
+    test_attn_mm_keys(64, 73, false, 6, 16, false);
+    test_attn_mm_keys(67, 8193, true, 511, 24, false);
+#endif
 }
 #endif
 
@@ -2362,18 +2370,31 @@ static void test_mv_ext_groups(arena_t *a) {
 /* The grouped decode-batch kernels must reproduce the per-token kernels bit
  * for bit under heavy expert reuse (sixteen rows over eight experts). */
 #ifdef __APPLE__
-/* These native session-batch APIs currently have a Metal implementation only. */
-static void test_moe_grouped(arena_t *a) {
-    const uint32_t NE = 8, slots = 6, E = 2560, F = 640, T = 16, cap = 64;
+/* Grouped expert projections must match per-token dots for every routed
+ * pair, including the last partial group of each expert. */
+static void test_moe_grouped(arena_t *a, uint32_t down_type) {
+    const uint32_t NE = 8, slots = 6, E = down_type == 12u ? 2048u : 2560u;
+    const uint32_t F = down_type == 12u ? 512u : 640u, T = down_type == 12u ? 56u : 16u, cap = 64u;
     double *gate_w, *up_w, *down_w;
     const uint64_t gate_off = arena_q4_K(a, (uint64_t)NE * F, E, &gate_w, 0.05f);
     const uint64_t up_off = arena_q4_K(a, (uint64_t)NE * F, E, &up_w, 0.05f);
-    const uint64_t down_off = arena_mxfp4(a, (uint64_t)NE * E, F, &down_w);
+    const uint64_t down_off = down_type == 12u ? arena_q4_K(a, (uint64_t)NE * E, F, &down_w, 0.05f) :
+        arena_mxfp4(a, (uint64_t)NE * E, F, &down_w);
     free(gate_w); free(up_w); free(down_w);
+    if (down_type == 12u) {
+        /* Give each expert a block with distinct FP16 scale and minimum. */
+        const uint16_t minimum = f32_to_f16(0.001f);
+        const size_t expert_bytes = (size_t)E * (F / 256u) * 144u;
+        for (size_t e = 0; e < NE; e++) {
+            memcpy(a->base + down_off + e * expert_bytes + 2u, &minimum, sizeof(minimum));
+        }
+    }
     float *x = rand_vec((uint64_t)T * E, 1.0f);
     int32_t *sel = malloc((uint64_t)T * slots * 4);
     for (uint32_t t = 0; t < T; t++) {
-        for (uint32_t s = 0; s < slots; s++) sel[t * slots + s] = (int32_t)((t * 7u + s * 3u) % NE);
+        /* Uneven Q4_K routes cover one-, two- and three-pair tails. */
+        const uint32_t route = down_type == 12u ? t + t / 3u : t;
+        for (uint32_t s = 0; s < slots; s++) sel[t * slots + s] = (int32_t)((route * 7u + s * 3u) % NE);
     }
     ds4_gpu_tensor *gx = upload(x, (uint64_t)T * E);
     ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)T * slots * 4);
@@ -2383,18 +2404,18 @@ static void test_moe_grouped(arena_t *a) {
     require_ok(gsel && glists && gcounts && ds4_gpu_tensor_write(gsel, 0, sel, (uint64_t)T * slots * 4), "grouped sel");
     require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid[0], gx, gsel, a->base, a->size, gate_off, up_off, 12u, NE, T, slots, E, F,
                                             0, 0, UINT32_MAX), "grouped: per-token mid");
-    require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart[0], gmid[0], gsel, a->base, a->size, down_off, 39u, NE, T, slots, F, E,
+    require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart[0], gmid[0], gsel, a->base, a->size, down_off, down_type, NE, T, slots, F, E,
                                              0, UINT32_MAX), "grouped: per-token down");
     require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, T, slots, NE, cap), "grouped: lists");
     require_ok(ds4_gpu_qwen4_moe_mid_grouped_tensor(gmid[1], gx, gsel, glists, gcounts, cap, a->base, a->size, gate_off,
                                                     up_off, 12u, NE, T, slots, E, F), "grouped: mid");
     require_ok(ds4_gpu_qwen4_moe_down_grouped_tensor(gpart[1], gmid[0], gsel, glists, gcounts, cap, a->base, a->size,
-                                                     down_off, 39u, NE, T, slots, F, E), "grouped: down");
+                                                     down_off, down_type, NE, T, slots, F, E), "grouped: down");
     const uint64_t nm = (uint64_t)T * slots * F, np = (uint64_t)T * slots * E;
     float *am = download(gmid[0], nm), *bm = download(gmid[1], nm);
     float *ap = download(gpart[0], np), *bp = download(gpart[1], np);
     check_exact_f32("grouped Q4_K mid", bm, am, nm);
-    check_exact_f32("grouped MXFP4 down", bp, ap, np);
+    check_exact_f32(down_type == 12u ? "grouped Q4_K down" : "grouped MXFP4 down", bp, ap, np);
     printf("  MoE grouped kernels: mid and down byte-exact against the per-token kernels under expert reuse\n");
     free(bp); free(ap); free(bm); free(am);
     for (int i = 0; i < 2; i++) { ds4_gpu_tensor_free(gpart[i]); ds4_gpu_tensor_free(gmid[i]); }
@@ -3497,7 +3518,7 @@ static void test_mtp(arena_t *a, uint32_t E, uint32_t hc) {
     free(R_ref); free(cat); free(proj); free(R); free(e); free(g_e); free(g_h);
 }
 
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+#ifndef __APPLE__
 /* A one-token final tile needs two history rows from its predecessor.
  * Compare with the serial convolution, including the exact rounding. */
 static void test_conv_tiles(arena_t *a) {
@@ -3549,7 +3570,9 @@ static void test_gdn_prefill_dispatch(uint32_t Hv, uint32_t boundary) {
                    ds4_gpu_tensor_fill_f32(gb, 0.25f, (uint64_t)T * Hv), "GDN prefill gates");
         free(qkv);
         float *ref_out = NULL, *ref_state = NULL, *ref_snap = NULL;
-        for (uint32_t mode = 0; mode < 2u; mode++) {
+        /* Also exercise the full prefill path with no snapshot request. */
+        const unsigned modes = boundary == 64u ? 3u : 2u;
+        for (uint32_t mode = 0; mode < modes; mode++) {
             require_ok(ds4_gpu_tensor_write(gs, 0, initial, S * sizeof(float)), "GDN prefill reset");
             const uint32_t chunk = mode == 0u ? T - 2u : T;
             for (uint32_t pos = 0; pos < T; pos += chunk) {
@@ -3560,17 +3583,17 @@ static void test_gdn_prefill_dispatch(uint32_t Hv, uint32_t boundary) {
                 ds4_gpu_tensor *o = ds4_gpu_tensor_view(go, pos * V * sizeof(float), n * V * sizeof(float));
                 require_ok(q && a && b && o, "GDN prefill views");
                 require_ok(ds4_gpu_qwen4_gdn_scan_tensor(o, gs, q, a, b, n, Hk, Hv, D,
-                                                       pos == 0u ? gsnap : NULL, 0u, NULL, 0u), "GDN prefill scan");
+                                                       mode != 2u && pos == 0u ? gsnap : NULL, 0u, NULL, 0u), "GDN prefill scan");
                 ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(a);
                 ds4_gpu_tensor_free(b); ds4_gpu_tensor_free(o);
             }
-            float *out = download(go, T * V), *state = download(gs, S), *snap = download(gsnap, S);
+            float *out = download(go, T * V), *state = download(gs, S), *snap = mode != 2u ? download(gsnap, S) : NULL;
             if (mode == 0u) {
                 ref_out = out; ref_state = state; ref_snap = snap;
             } else {
                 require_ok(memcmp(out, ref_out, T * V * sizeof(float)) == 0 &&
                            memcmp(state, ref_state, S * sizeof(float)) == 0 &&
-                           memcmp(snap, ref_snap, S * sizeof(float)) == 0,
+                           (!snap || memcmp(snap, ref_snap, S * sizeof(float)) == 0),
                            "GDN prefill byte-exact output/state/snapshot");
                 free(out); free(state); free(snap);
             }
@@ -4229,6 +4252,41 @@ static void bench_dispatch(arena_t *a) {
 }
 
 /* four projections of one input, mixed weight types (q8_0, bf16, q4_0, f16) */
+/* Compare the two- and three-token verification projections with single
+ * steps on the same backend. Odd row counts also exercise the last wave. */
+static void test_verify_gemv(arena_t *a, uint32_t K, uint32_t M, uint32_t type) {
+    double *shadow;
+    const uint64_t off = type == 30 ? arena_bf16(a, (uint64_t)K * M, &shadow, 0.05f)
+                                   : arena_f32(a, (uint64_t)K * M, &shadow, -0.05f, 0.05f);
+    free(shadow);
+    float *x = rand_vec(3 * K, 1.0f);
+    ds4_gpu_tensor *gx = upload(x, 3 * K), *go = upload(NULL, 3 * M);
+    float *single = malloc(3 * M * sizeof(float));
+    require_ok(single != NULL, "verification reference allocation");
+    for (unsigned t = 0; t < 3; t++) {
+        ds4_gpu_tensor *v = ds4_gpu_tensor_view(gx, t * K * sizeof(float), K * sizeof(float));
+        require_ok(v && ds4_gpu_qwen4_multi_gemv_tensor(v, 1, K, 1, &go, a->base, a->size,
+                                                       &off, &type, &M), "single-row projection");
+        float *row = download(go, M);
+        memcpy(single + t * M, row, M * sizeof(float));
+        free(row);
+        ds4_gpu_tensor_free(v);
+    }
+    for (unsigned T = 2; T <= 3; T++) {
+        require_ok(ds4_gpu_qwen4_multi_gemv_tensor(gx, T, K, 1, &go, a->base, a->size,
+                                                  &off, &type, &M), "verification projection");
+        float *batch = download(go, T * M);
+        require_ok(!memcmp(batch, single, T * M * sizeof(float)),
+                   "verification and single-row projections must agree");
+        free(batch);
+    }
+    printf("  verify type=%u K=%u M=%u: byte-exact projections for T=1,2,3\n", type, K, M);
+    ds4_gpu_tensor_free(go);
+    ds4_gpu_tensor_free(gx);
+    free(single);
+    free(x);
+}
+
 static void test_multi_gemv(arena_t *a, uint32_t E, uint32_t T) {
     const uint32_t rows[4] = { 64, 48, 32, 16 };
     const uint32_t types[4] = { E % 256 == 0 ? 12u : 8u, 30u, 2u, 1u };
@@ -6192,7 +6250,8 @@ int main(void) {
     test_hc_pair_groups(&arena);
     test_mv_ext_groups(&arena);
 #ifdef __APPLE__
-    test_moe_grouped(&arena);
+    test_moe_grouped(&arena, 39u);
+    test_moe_grouped(&arena, 12u);
 #endif
     test_hc_mix_prefetch(&arena);
     test_m1_reuse(&arena, false, NULL);
@@ -6316,6 +6375,13 @@ int main(void) {
     test_dense_mm(&arena, 64, 32, 70, 0u);
     test_dense_mm(&arena, 72, 33, 65, 30u);
     test_dense_mm(&arena, 512, 211, 131, 30u);
+#ifdef __APPLE__
+    /* Full Metal tensor tiles followed by a partial token tile. */
+    test_dense_mm(&arena, 256, 2048, 64, 30u);
+    test_dense_mm(&arena, 256, 2048, 65, 30u);
+    test_dense_mm(&arena, 256, 1024, 145, 30u);
+#endif
+    test_dense_mm(&arena, 64, 8192, 128, 30u); /* four groups of full ROCm tiles */
     test_dense_mm(&arena, 128, 961, 449, 30u); /* partial row and token tiles on the large ROCm path */
 #ifndef __APPLE__
     for (uint32_t t = 1; t <= 8; t *= 2) test_dense_mm(&arena, 2048, 41, t, 30u);
@@ -6334,12 +6400,19 @@ int main(void) {
     test_mtp(&arena, 64, 4);
     test_hc_norm_reuse(&arena);
     test_gdn_prefill_dispatch(32u, 9u);
+#ifdef DS4_ROCM_BUILD
+    test_gdn_prefill_dispatch(32u, 64u);
+#endif
     test_gdn_prefill_dispatch(48u, 8192u);
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+#ifndef __APPLE__
     test_conv_tiles(&arena);
 #endif
     test_pr4_suite(&arena);
     test_pr6_suite(&arena);
+    test_verify_gemv(&arena, 2048, 41, 30);
+    test_verify_gemv(&arena, 4096, 41, 30);
+    test_verify_gemv(&arena, 8192, 41, 30);
+    test_verify_gemv(&arena, 2048, 256, 0);
     printf("all qwen4 kernel tests passed\n");
     return 0;
 }
