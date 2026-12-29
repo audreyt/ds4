@@ -8,7 +8,14 @@ import tempfile
 
 
 def main():
+    if len(sys.argv) != 2:
+        print("usage: recheck_ledger.py <dir>", file=sys.stderr)
+        sys.exit(2)
     directory = Path(sys.argv[1]).resolve()
+    script = directory / "stockctl.py"
+    if not script.is_file():
+        print(f"recheck_ledger: missing {script}", file=sys.stderr)
+        sys.exit(2)
     opening = {"item": "tea", "delta": 3}
     transfer = {"id": "x", "src": "tea", "dst": "coffee", "qty": 3}
     change = {**transfer, "qty": 2}

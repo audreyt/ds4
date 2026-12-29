@@ -131,13 +131,21 @@ def assignment_sentence(name: str, word: str) -> str:
     )
 
 
+SCENE_COUNT = 190
+
+
 def make_story() -> str:
     rng = random.Random(20260513)
     names = [name for name, _, _ in FACTS]
     fact_by_scene = {7 + i * 11: fact for i, fact in enumerate(FACTS)}
+    overflow = [idx for idx in fact_by_scene if idx < 0 or idx >= SCENE_COUNT]
+    if overflow:
+        raise ValueError(
+            f"FACTS schedule out of range for {SCENE_COUNT} scenes: {overflow}"
+        )
     scenes: list[str] = []
 
-    for scene_index in range(190):
+    for scene_index in range(SCENE_COUNT):
         lead = rng.choice(names)
         friend = rng.choice([n for n in names if n != lead])
         template = SCENE_TEMPLATES[scene_index % len(SCENE_TEMPLATES)]
