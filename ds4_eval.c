@@ -3032,14 +3032,156 @@ static char find_answer_letter(const char *generated, int nchoices) {
 
 static void normalize_integer_answer(const char *p, size_t len,
                                      char *dst, size_t dstlen) {
+    if (dstlen == 0) return;
+    bool neg = false;
+    if (len > 0 && (*p == '+' || *p == '-')) {
+        neg = (*p == '-');
+        p++;
+        len--;
+    }
     while (len > 1 && *p == '0') {
         p++;
         len--;
     }
-    if (dstlen == 0) return;
-    size_t n = len < dstlen - 1 ? len : dstlen - 1;
-    memcpy(dst, p, n);
-    dst[n] = '\0';
+    if (len == 1 && *p == '0') neg = false;
+    size_t pos = 0;
+    if (neg && pos + 1 < dstlen) dst[pos++] = '-';
+    size_t avail = dstlen - 1 - pos;
+    size_t n = len < avail ? len : avail;
+    memcpy(dst + pos, p, n);
+    dst[pos + n] = '\0';
+}
+
+static bool has_prefix_bounded(const char *s, const char *e, const char *lit) {
+    size_t n = strlen(lit);
+    return (size_t)(e - s) >= n && memcmp(s, lit, n) == 0;
+}
+
+static bool has_suffix_bounded(const char *s, const char *e, const char *lit) {
+    size_t n = strlen(lit);
+    return (size_t)(e - s) >= n && memcmp(e - n, lit, n) == 0;
+}
+
+static const char *find_matching_brace(const char *open, const char *end) {
+    if (open >= end || *open != '{') return NULL;
+    int depth = 0;
+    for (const char *p = open; p < end; p++) {
+        if (*p == '{') depth++;
+        else if (*p == '}') {
+            depth--;
+            if (depth == 0) return p;
+        }
+    }
+    return NULL;
+}
+
+static bool balanced_outer_pair(const char *s, const char *e, char open_ch, char close_ch) {
+    if (e - s < 2 || *s != open_ch || e[-1] != close_ch) return false;
+    int depth = 0;
+    for (const char *p = s; p < e; p++) {
+        if (*p == open_ch) depth++;
+        else if (*p == close_ch) {
+            depth--;
+            if (depth == 0) return p == e - 1;
+        }
+    }
+    return false;
+}
+
+static void strip_math_wrappers(const char **start_io, const char **end_io) {
+    const char *s = *start_io;
+    const char *e = *end_io;
+    bool changed = true;
+    while (changed && s < e) {
+        changed = false;
+        while (s < e && (isspace((unsigned char)*s) || *s == '$' || *s == '*' || *s == '`')) {
+            s++;
+            changed = true;
+        }
+        while (e > s && (isspace((unsigned char)e[-1]) || e[-1] == '$' || e[-1] == '*' || e[-1] == '`')) {
+            e--;
+            changed = true;
+        }
+        if (e > s && (e[-1] == '.' || e[-1] == ';')) {
+            e--;
+            changed = true;
+            continue;
+        }
+        if (has_prefix_bounded(s, e, "\\(") && has_suffix_bounded(s, e, "\\)")) {
+            s += 2;
+            e -= 2;
+            changed = true;
+            continue;
+        }
+        if (has_prefix_bounded(s, e, "\\[") && has_suffix_bounded(s, e, "\\]")) {
+            s += 2;
+            e -= 2;
+            changed = true;
+            continue;
+        }
+        if (has_prefix_bounded(s, e, "\\left(") && has_suffix_bounded(s, e, "\\right)")) {
+            s += 6;
+            e -= 7;
+            changed = true;
+            continue;
+        }
+        if (has_prefix_bounded(s, e, "\\left[") && has_suffix_bounded(s, e, "\\right]")) {
+            s += 6;
+            e -= 7;
+            changed = true;
+            continue;
+        }
+        static const char *const brace_cmds[] = {"\\boxed", "\\text", "\\mathrm"};
+        for (size_t i = 0; i < sizeof(brace_cmds) / sizeof(brace_cmds[0]); i++) {
+            size_t clen = strlen(brace_cmds[i]);
+            if (has_prefix_bounded(s, e, brace_cmds[i])) {
+                const char *p = s + clen;
+                while (p < e && isspace((unsigned char)*p)) p++;
+                const char *close = find_matching_brace(p, e);
+                if (close == e - 1) {
+                    s = p + 1;
+                    e = close;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (changed) continue;
+        if (balanced_outer_pair(s, e, '(', ')') || balanced_outer_pair(s, e, '{', '}')) {
+            s++;
+            e--;
+            changed = true;
+        }
+    }
+    *start_io = s;
+    *end_io = e;
+}
+
+static bool parse_signed_digits(const char *s, const char *e,
+                                bool allow_sign, bool *neg_out,
+                                const char **digits_start, size_t *digits_len) {
+    while (s < e && isspace((unsigned char)*s)) s++;
+    while (e > s && isspace((unsigned char)e[-1])) e--;
+    bool neg = false;
+    if (allow_sign && s < e && (*s == '+' || *s == '-')) {
+        neg = (*s == '-');
+        s++;
+    }
+    if (s >= e) return false;
+    for (const char *p = s; p < e; p++) {
+        if (!isdigit((unsigned char)*p)) return false;
+    }
+    if (neg_out) *neg_out = neg;
+    *digits_start = s;
+    *digits_len = (size_t)(e - s);
+    return true;
+}
+
+static bool is_all_zero_digits(const char *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] != '0') return false;
+    }
+    return len > 0;
 }
 
 static bool scan_first_integer(const char *start, const char *end,
@@ -3258,31 +3400,122 @@ static void normalize_ordered_answer(const char *src, char *dst, size_t dstlen) 
 
 static void normalize_rational_answer(const char *src, char *dst, size_t dstlen) {
     if (dstlen == 0) return;
-    const char *frac = strstr(src, "\\frac");
-    if (frac) {
-        const char *a = strchr(frac, '{');
-        const char *a_end = a ? strchr(a + 1, '}') : NULL;
-        const char *b = a_end ? strchr(a_end + 1, '{') : NULL;
-        const char *b_end = b ? strchr(b + 1, '}') : NULL;
-        if (a && a_end && b && b_end) {
-            size_t n = 0;
-            for (const char *p = a + 1; p < a_end && n + 1 < dstlen; p++)
-                if (!isspace((unsigned char)*p)) dst[n++] = *p;
-            if (n + 1 < dstlen) dst[n++] = '/';
-            for (const char *p = b + 1; p < b_end && n + 1 < dstlen; p++)
-                if (!isspace((unsigned char)*p)) dst[n++] = *p;
-            dst[n] = '\0';
+    const char *s = src;
+    const char *e = src + strlen(src);
+    strip_math_wrappers(&s, &e);
+    if (s >= e) {
+        dst[0] = '\0';
+        return;
+    }
+
+    bool outer_neg = false;
+    bool had_outer_sign = false;
+    if (*s == '+' || *s == '-') {
+        outer_neg = (*s == '-');
+        had_outer_sign = true;
+        s++;
+        while (s < e && isspace((unsigned char)*s)) s++;
+    }
+    if (s >= e) {
+        snprintf(dst, dstlen, "?");
+        return;
+    }
+
+    size_t frac_len = 0;
+    if (has_prefix_bounded(s, e, "\\frac")) frac_len = 5;
+    else if (has_prefix_bounded(s, e, "\\dfrac")) frac_len = 6;
+    else if (has_prefix_bounded(s, e, "\\tfrac")) frac_len = 6;
+
+    if (frac_len > 0) {
+        const char *p = s + frac_len;
+        while (p < e && isspace((unsigned char)*p)) p++;
+        const char *a_close = find_matching_brace(p, e);
+        if (!a_close) {
+            snprintf(dst, dstlen, "?");
             return;
         }
+        const char *q = a_close + 1;
+        while (q < e && isspace((unsigned char)*q)) q++;
+        const char *b_close = find_matching_brace(q, e);
+        if (!b_close) {
+            snprintf(dst, dstlen, "?");
+            return;
+        }
+        const char *tail = b_close + 1;
+        while (tail < e && isspace((unsigned char)*tail)) tail++;
+        if (tail != e) {
+            snprintf(dst, dstlen, "?");
+            return;
+        }
+
+        bool num_neg = false, den_neg = false;
+        const char *num_s = NULL, *den_s = NULL;
+        size_t num_len = 0, den_len = 0;
+        if (!parse_signed_digits(p + 1, a_close, true, &num_neg, &num_s, &num_len) ||
+            !parse_signed_digits(q + 1, b_close, true, &den_neg, &den_s, &den_len)) {
+            snprintf(dst, dstlen, "?");
+            return;
+        }
+
+        bool total_neg = (outer_neg ^ num_neg ^ den_neg) && !is_all_zero_digits(num_s, num_len);
+        size_t n = 0;
+        if (total_neg && n + 1 < dstlen) dst[n++] = '-';
+        for (size_t i = 0; i < num_len && n + 1 < dstlen; i++) dst[n++] = num_s[i];
+        if (n + 1 < dstlen) dst[n++] = '/';
+        for (size_t i = 0; i < den_len && n + 1 < dstlen; i++) dst[n++] = den_s[i];
+        dst[n] = '\0';
+        return;
+    }
+
+    const char *slash = memchr(s, '/', (size_t)(e - s));
+    if (slash) {
+        bool num_neg = false, den_neg = false;
+        const char *num_s = NULL, *den_s = NULL;
+        size_t num_len = 0, den_len = 0;
+        if (!parse_signed_digits(s, slash, !had_outer_sign, &num_neg, &num_s, &num_len) ||
+            !parse_signed_digits(slash + 1, e, true, &den_neg, &den_s, &den_len)) {
+            snprintf(dst, dstlen, "?");
+            return;
+        }
+        bool total_neg = (outer_neg ^ num_neg ^ den_neg) && !is_all_zero_digits(num_s, num_len);
+        size_t n = 0;
+        if (total_neg && n + 1 < dstlen) dst[n++] = '-';
+        for (size_t i = 0; i < num_len && n + 1 < dstlen; i++) dst[n++] = num_s[i];
+        if (n + 1 < dstlen) dst[n++] = '/';
+        for (size_t i = 0; i < den_len && n + 1 < dstlen; i++) dst[n++] = den_s[i];
+        dst[n] = '\0';
+        return;
+    }
+
+    const char *p = s;
+    if (!isdigit((unsigned char)*p)) {
+        snprintf(dst, dstlen, "?");
+        return;
+    }
+    bool all_zero = true;
+    while (p < e && isdigit((unsigned char)*p)) {
+        if (*p != '0') all_zero = false;
+        p++;
+    }
+    if (p < e && *p == '.') {
+        p++;
+        if (p >= e || !isdigit((unsigned char)*p)) {
+            snprintf(dst, dstlen, "?");
+            return;
+        }
+        while (p < e && isdigit((unsigned char)*p)) {
+            if (*p != '0') all_zero = false;
+            p++;
+        }
+    }
+    if (p != e) {
+        snprintf(dst, dstlen, "?");
+        return;
     }
 
     size_t n = 0;
-    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
-        if (isdigit(*p) || *p == '-' || *p == '+' || *p == '/' || *p == '.') {
-            if (n + 1 < dstlen) dst[n++] = (char)*p;
-        }
-    }
-    while (n > 0 && dst[n - 1] == '.') n--;
+    if (outer_neg && !all_zero && n + 1 < dstlen) dst[n++] = '-';
+    for (const char *q = s; q < e && n + 1 < dstlen; q++) dst[n++] = *q;
     dst[n] = '\0';
 }
 
@@ -3337,6 +3570,38 @@ static void find_case_answer(const eval_case *tc, const char *generated,
     }
 }
 
+static void find_strict_integer_answer(const char *line, char *dst, size_t dstlen) {
+    if (dstlen == 0) return;
+    snprintf(dst, dstlen, "?");
+    const char *payload = answer_payload(line);
+    if (!payload) return;
+
+    const char *end = payload + strlen(payload);
+    const char *eq = NULL;
+    for (const char *r = payload; r < end; r++) {
+        if (*r == '=') eq = r;
+    }
+    const char *s = eq ? eq + 1 : payload;
+    const char *e = end;
+    strip_math_wrappers(&s, &e);
+
+    bool neg = false;
+    const char *digits = NULL;
+    size_t dlen = 0;
+    if (!parse_signed_digits(s, e, true, &neg, &digits, &dlen)) return;
+
+    if (neg && !is_all_zero_digits(digits, dlen)) {
+        if (dstlen < 2) {
+            dst[0] = '\0';
+            return;
+        }
+        dst[0] = '-';
+        normalize_integer_answer(digits, dlen, dst + 1, dstlen - 1);
+    } else {
+        normalize_integer_answer(digits, dlen, dst, dstlen);
+    }
+}
+
 static bool find_case_answer_strict(const eval_case *tc, const char *generated,
                                     char *dst, size_t dstlen) {
     if (dstlen == 0) return false;
@@ -3360,7 +3625,10 @@ static bool find_case_answer_strict(const eval_case *tc, const char *generated,
         free(line);
         return false;
     }
-    find_case_answer(tc, line, dst, dstlen);
+    if (eval_case_answer_kind(tc) == EVAL_ANSWER_INTEGER)
+        find_strict_integer_answer(line, dst, dstlen);
+    else
+        find_case_answer(tc, line, dst, dstlen);
     free(line);
     return true;
 }
@@ -3767,6 +4035,20 @@ static int extractor_strict_self_test_case(const char *name, const eval_case *tc
     return 1;
 }
 
+static int extractor_strict_reject_self_test_case(const char *name, const eval_case *tc,
+                                                  const char *generated,
+                                                  const char *expected_extract) {
+    char got[EVAL_ANSWER_MAX];
+    bool complete = find_case_answer_strict(tc, generated, got, sizeof(got));
+    if (complete && !strcmp(got, expected_extract) && !answer_matches(tc, got)) return 0;
+
+    fprintf(stderr,
+            "ds4-eval: strict reject self-test failed: %s "
+            "(complete %d, got %s, expected %s, match %d)\n",
+            name, complete, got, expected_extract, complete && answer_matches(tc, got));
+    return 1;
+}
+
 static int trace_copy_self_test_case(void) {
     const char *prompt_output =
         "Prompt text may mention\n"
@@ -3905,6 +4187,28 @@ static int run_extractor_self_tests(void) {
         "</think>The result is 82.\n**Answer:** 082\n",
         true, "82");
     failed += extractor_strict_self_test_case(
+        "strict integer accepts explicit plus and arithmetic equality",
+        &integer,
+        "</think>Answer: 80+2 = +082",
+        true, "82");
+    failed += extractor_strict_self_test_case(
+        "strict integer accepts boxed presentation",
+        &integer,
+        "</think>Answer: $\\boxed{082}$",
+        true, "82");
+    failed += extractor_strict_reject_self_test_case(
+        "strict integer rejects negated answer",
+        &integer, "</think>Answer: -082", "-82");
+    failed += extractor_strict_reject_self_test_case(
+        "strict integer rejects negated equality result",
+        &integer, "</think>Answer: 2-84 = -82", "-82");
+    failed += extractor_strict_reject_self_test_case(
+        "strict integer rejects decimal tail",
+        &integer, "</think>Answer: 82.7", "?");
+    failed += extractor_strict_reject_self_test_case(
+        "strict integer rejects unevaluated fraction",
+        &integer, "</think>Answer: 82/2", "?");
+    failed += extractor_strict_self_test_case(
         "strict grading rejects incidental answer prose",
         &integer,
         "</think>The answer is 82, but the generation was truncated.",
@@ -3924,8 +4228,47 @@ static int run_extractor_self_tests(void) {
         "rational accepts LaTeX fraction",
         &rational, "Reasoning.\nAnswer: \\frac{25}{2}", true, "25/2");
     failed += extractor_strict_self_test_case(
+        "rational accepts boxed LaTeX fraction",
+        &rational, "Reasoning.\nAnswer: $\\boxed{\\frac{25}{2}}$", true, "25/2");
+    failed += extractor_strict_self_test_case(
         "rational accepts declared decimal alias",
         &rational, "Reasoning.\nAnswer: 12.5", true, "12.5");
+    failed += extractor_strict_reject_self_test_case(
+        "rational rejects negated LaTeX fraction",
+        &rational, "Reasoning.\nAnswer: $-\\frac{25}{2}$", "-25/2");
+    failed += extractor_strict_reject_self_test_case(
+        "rational rejects negative numerator LaTeX fraction",
+        &rational, "Reasoning.\nAnswer: $\\frac{-25}{2}$", "-25/2");
+    failed += extractor_strict_reject_self_test_case(
+        "rational rejects trailing arithmetic after LaTeX fraction",
+        &rational, "Reasoning.\nAnswer: $\\frac{25}{2}+1$", "?");
+    failed += extractor_strict_reject_self_test_case(
+        "rational keeps trailing decimal zeros distinct",
+        &rational, "Reasoning.\nAnswer: 12.50", "12.50");
+    failed += extractor_strict_reject_self_test_case(
+        "rational keeps unreduced fraction distinct",
+        &rational, "Reasoning.\nAnswer: 50/4", "50/4");
+
+    const eval_case neg_rational = {
+        .answer = "-25/2",
+        .alias[0] = "-12.5",
+        .answer_kind = EVAL_ANSWER_RATIONAL,
+    };
+    failed += extractor_strict_self_test_case(
+        "negative rational accepts leading minus before LaTeX fraction",
+        &neg_rational, "Reasoning.\nAnswer: $-\\frac{25}{2}$", true, "-25/2");
+    failed += extractor_strict_self_test_case(
+        "negative rational accepts negative numerator in LaTeX fraction",
+        &neg_rational, "Reasoning.\nAnswer: $\\frac{-25}{2}$", true, "-25/2");
+    failed += extractor_strict_self_test_case(
+        "negative rational accepts negative decimal alias",
+        &neg_rational, "Reasoning.\nAnswer: -12.5", true, "-12.5");
+    failed += extractor_strict_reject_self_test_case(
+        "negative rational rejects positive LaTeX fraction",
+        &neg_rational, "Reasoning.\nAnswer: $\\frac{25}{2}$", "25/2");
+    failed += extractor_strict_reject_self_test_case(
+        "negative rational rejects trailing arithmetic",
+        &neg_rational, "Reasoning.\nAnswer: $-\\frac{25}{2}+1$", "?");
 
     const eval_case exact = {
         .answer = "2n-2",
