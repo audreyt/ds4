@@ -155,6 +155,58 @@ int main(void) {
                   strstr(out, "auto=true") != NULL);
     }
 
+    /* 13: duplicate device indices rejected */
+    {
+        ds4_gpu_config cfg = (ds4_gpu_config){0};
+        bool skip = false;
+        err[0] = '\0';
+        int rc = parse_gpu_vram_arg("40,12", "0,0", &cfg, &skip, err, sizeof(err));
+        PASS_FAIL("parse duplicate devices 0,0 errors",
+                  rc != 0 && strstr(err, "duplicate") != NULL);
+    }
+
+    /* 14: zero VRAM budget entries rejected outside exact --gpu-vram 0 */
+    {
+        const char *bad_zeros[] = { "12,0", "0,0", "00", " 0 " };
+        for (size_t i = 0; i < sizeof(bad_zeros) / sizeof(bad_zeros[0]); i++) {
+            ds4_gpu_config cfg = (ds4_gpu_config){0};
+            bool skip = false;
+            err[0] = '\0';
+            int rc = parse_gpu_vram_arg(bad_zeros[i], NULL, &cfg, &skip, err, sizeof(err));
+            PASS_FAIL("parse zero-budget entry rejected", rc != 0 && !skip);
+        }
+        ds4_gpu_config cfg = (ds4_gpu_config){0};
+        bool skip = false;
+        int rc = parse_gpu_vram_arg("00", "0", &cfg, &skip, err, sizeof(err));
+        PASS_FAIL("parse 00 + devices 0 rejected", rc != 0 && !skip);
+    }
+
+    /* 15: signs (-0, +12) and control whitespace (\n12) rejected */
+    {
+        ds4_gpu_config cfg = (ds4_gpu_config){0};
+        bool skip = false;
+        PASS_FAIL("parse -0 vram rejected",
+                  parse_gpu_vram_arg("-0", NULL, &cfg, &skip, err, sizeof(err)) != 0);
+        PASS_FAIL("parse -0 device rejected",
+                  parse_gpu_vram_arg("12", "-0", &cfg, &skip, err, sizeof(err)) != 0);
+        PASS_FAIL("parse +12 vram rejected",
+                  parse_gpu_vram_arg("+12", NULL, &cfg, &skip, err, sizeof(err)) != 0);
+        PASS_FAIL("parse +0 device rejected",
+                  parse_gpu_vram_arg("12", "+0", &cfg, &skip, err, sizeof(err)) != 0);
+        PASS_FAIL("parse newline-prefixed vram rejected",
+                  parse_gpu_vram_arg("\n12", NULL, &cfg, &skip, err, sizeof(err)) != 0);
+    }
+
+    /* 16: spaces around commas still accepted for valid lists */
+    {
+        ds4_gpu_config cfg = (ds4_gpu_config){0};
+        bool skip = false;
+        int rc = parse_gpu_vram_arg("40, 12", "0, 2", &cfg, &skip, err, sizeof(err));
+        PASS_FAIL("parse valid spaced list 40, 12 + 0, 2 succeeds",
+                  rc == 0 && !skip && cfg.n_gpus == 2 &&
+                  cfg.device_indices[0] == 0 && cfg.device_indices[1] == 2);
+    }
+
     if (failed > 0) {
         fprintf(stderr, "test_gpu_args: %d test(s) FAILED\n", failed);
         return 1;

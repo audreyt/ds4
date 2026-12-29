@@ -46,6 +46,7 @@ static int parse_csv_int_list(const char *s,
                               long       *out,
                               int        *out_count,
                               int         max_count,
+                              long        min_value,
                               long        max_value,
                               char       *errbuf,
                               size_t      errbuflen,
@@ -57,8 +58,13 @@ static int parse_csv_int_list(const char *s,
     }
     const char *p = s;
     while (*p) {
-        /* Disallow leading whitespace inside the list. */
         while (*p == ' ' || *p == '\t') p++;
+        /* Require unsigned ASCII decimal digits so strtol cannot accept
+         * signs ('+12', '-0') or non-space/tab whitespace ('\n', '\r'). */
+        if (*p < '0' || *p > '9') {
+            errbuf_setf(errbuf, errbuflen, "%s: not an unsigned integer: '%s'", what, p);
+            return 1;
+        }
         char *end = NULL;
         errno = 0;
         long v = strtol(p, &end, 10);
@@ -66,10 +72,10 @@ static int parse_csv_int_list(const char *s,
             errbuf_setf(errbuf, errbuflen, "%s: not a number: '%s'", what, p);
             return 1;
         }
-        if (errno != 0 || v < 0 || v > max_value) {
+        if (errno != 0 || v < min_value || v > max_value) {
             errbuf_setf(errbuf, errbuflen,
-                        "%s: out-of-range value: '%s' (allowed 0..%ld)",
-                        what, p, max_value);
+                        "%s: out-of-range value: '%s' (allowed %ld..%ld)",
+                        what, p, min_value, max_value);
             return 1;
         }
         if (*out_count >= max_count) {
@@ -119,10 +125,21 @@ int parse_gpu_vram_arg(const char     *vram_arg,
     if (devices_arg) {
         if (parse_csv_int_list(devices_arg, dev_list, &dev_count,
                                 DS4_MAX_GPUS,
+                                0,
                                 DS4_GPU_ARGS_MAX_DEVICE_INDEX,
                                 errbuf, errbuflen,
                                 "--gpu-devices") != 0) {
             return 1;
+        }
+        for (int i = 0; i < dev_count; i++) {
+            for (int j = i + 1; j < dev_count; j++) {
+                if (dev_list[i] == dev_list[j]) {
+                    errbuf_setf(errbuf, errbuflen,
+                                "--gpu-devices: duplicate device index %ld",
+                                dev_list[i]);
+                    return 1;
+                }
+            }
         }
     }
 
@@ -175,6 +192,7 @@ int parse_gpu_vram_arg(const char     *vram_arg,
     int  vram_count = 0;
     if (parse_csv_int_list(vram_arg, vram_list, &vram_count,
                             DS4_MAX_GPUS,
+                            1,
                             DS4_GPU_ARGS_MAX_VRAM_GB,
                             errbuf, errbuflen,
                             "--gpu-vram") != 0) {
